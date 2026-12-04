@@ -31,7 +31,9 @@ jobs:
   tests:
     # macOS because the widget is a macOS status-bar app: rumps and pyobjc
     # only install here, and `render.py` builds real NSAttributedStrings.
-    runs-on: macos-14
+    # macos-26 since 2026-12-04: GitHub retired the macos-14 image, and every run from 2026-11-10 on was
+    # cancelled before it started ("The configuration 'macos-14-arm64-us-default' is not supported").
+    runs-on: macos-26
     timeout-minutes: 20
     env:
       # The runner has a window server, and the claude-swap venv proved that
