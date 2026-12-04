@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable, Sequence
 
+from .bridge import ns
+
 try:  # AppKit is optional at import time: the text layouts need none of it.
     import objc
     from AppKit import (
@@ -410,7 +412,7 @@ class Pen:
         attrs = {NSFontAttributeName: font, NSForegroundColorAttributeName: color}
         if kern is not None:
             attrs[NSKernAttributeName] = kern
-        return NSAttributedString.alloc().initWithString_attributes_(s, attrs)
+        return NSAttributedString.alloc().initWithString_attributes_(ns(s), attrs)
 
     def width(
         self,
@@ -871,7 +873,7 @@ if _APPKIT:
             view = cls.alloc().initWithFrame_(NSMakeRect(0, 0, width, block.height))
             view.block = block
             if block.tooltip:
-                view.setToolTip_(block.tooltip)
+                view.setToolTip_(ns(block.tooltip))  # ns: the item gets this text too (bridge.py)
             # A spacer or rule has nothing to say: hidden from VoiceOver, so
             # it does not stop on blank elements between the cards.
             view.setAccessibilityElement_(bool(block.label))
@@ -879,7 +881,7 @@ if _APPKIT:
                 NSAccessibilityButtonRole if block.selectable else NSAccessibilityStaticTextRole
             )
             if block.label:
-                view.setAccessibilityLabel_(block.label)
+                view.setAccessibilityLabel_(ns(block.label))  # ns: the label is also the item's title
             return view
 
         def isFlipped(self) -> bool:
@@ -1060,11 +1062,13 @@ def menu_items_for(blocks: Sequence[Block], *, width: float = W) -> list[Any]:
         if block.action is not None:
             def callback(_sender: Any, _action: Callable[[], Any] = block.action) -> None:
                 _action()
-        item = rumps.MenuItem(fit_menu_title(block.label or " "), callback=callback)
+        # ns: one label can be the title of two blocks in one rebuild, and the same str object
+        # crossing twice is what leaks (bridge.py).
+        item = rumps.MenuItem(ns(fit_menu_title(block.label or " ")), callback=callback)
         view = BlockView.viewForBlock_width_(block, width)
         item._menuitem.setView_(view)
         if block.tooltip:
-            item._menuitem.setToolTip_(block.tooltip)
+            item._menuitem.setToolTip_(ns(block.tooltip))
         if block.is_visible is not None and not block.is_visible():
             item._menuitem.setHidden_(True)
         items.append(item)
@@ -1080,8 +1084,9 @@ def fit_menu_title(text: str, maxw: float = MENU_TITLE_W) -> str:
     font = NSFont.menuFontOfSize_(0)
 
     def width(s: str) -> float:
+        # ns: the caller goes on to use *text* as a title or a tooltip (bridge.py).
         return float(NSAttributedString.alloc().initWithString_attributes_(
-            s, {NSFontAttributeName: font}).size().width)
+            ns(s), {NSFontAttributeName: font}).size().width)
 
     if width(text) <= maxw:
         return text
@@ -1116,7 +1121,7 @@ def apply_native_title(menu_item: Any, segments: Iterable[tuple[str, str]]) -> b
                 continue
             out.appendAttributedString_(
                 NSAttributedString.alloc().initWithString_attributes_(
-                    text, {NSFontAttributeName: font, NSForegroundColorAttributeName: _role(role)}
+                    ns(text), {NSFontAttributeName: font, NSForegroundColorAttributeName: _role(role)}
                 )
             )
         native.setAttributedTitle_(out)

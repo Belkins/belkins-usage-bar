@@ -32,6 +32,7 @@ import re
 import textwrap
 from typing import Any, Iterable, Sequence
 
+from .bridge import ns
 from .contracts import ATTENTION_PCT
 
 # Bars are drawn with block glyphs so they align in any monospaced font and
@@ -661,7 +662,7 @@ def attributed(segments: Iterable[tuple[str, str | None]]) -> Any | None:
             if col is not None:
                 attrs[AppKit.NSForegroundColorAttributeName] = col
             out.appendAttributedString_(
-                AppKit.NSAttributedString.alloc().initWithString_attributes_(text, attrs)
+                AppKit.NSAttributedString.alloc().initWithString_attributes_(ns(text), attrs)
             )
         return out
     except Exception:
@@ -972,7 +973,7 @@ def title_attributed(tokens: Iterable[Sequence[tuple[str, str | None]]]) -> Any 
                     if col is not None:
                         attrs[AppKit.NSForegroundColorAttributeName] = col
                 out.appendAttributedString_(
-                    AppKit.NSAttributedString.alloc().initWithString_attributes_(text, attrs)
+                    AppKit.NSAttributedString.alloc().initWithString_attributes_(ns(text), attrs)
                 )
         return out
     except Exception:
@@ -1050,7 +1051,7 @@ def set_badge(item: Any, text: str) -> bool:
     if badge_cls is None or not _responds(native, "setBadge:"):
         return False
     try:
-        native.setBadge_(badge_cls.alloc().initWithString_(text))
+        native.setBadge_(badge_cls.alloc().initWithString_(ns(text)))
         return True
     except Exception:
         return False
@@ -1111,7 +1112,7 @@ def set_tooltip(item: Any, text: str) -> bool:
     if native is None or not text or not _responds(native, "setToolTip:"):
         return False
     try:
-        native.setToolTip_(text)
+        native.setToolTip_(ns(text))
         return True
     except Exception:
         return False
@@ -1147,7 +1148,7 @@ if _rumps is not None:
             if factory is None:
                 return
             try:
-                native = factory(title)
+                native = factory(ns(title))  # ns: rumps took *title* a line above (bridge.py)
             except Exception:
                 return
             if native is None:

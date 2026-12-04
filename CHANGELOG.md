@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 — v1.3.2: Menu Rebuild Memory Leak Fix
+
+- **Every Menu Rebuild Left Its Strings Behind (`bridge.py`, `card_base.py`, `render.py`, `app.py`, `tests/test_bridge.py`):**
+  - Fixed the panel's remaining slow growth after v1.3.1. It was found in a development build that grew about 23 MB an hour over five hours; on this tree one rebuild of the default layout left 94.6 KB behind (figures below). PyObjC keeps a Python `str` for the life of the process when the SAME object is passed to Objective-C a second time before the autorelease pool drains, whether or not the callee keeps it. Reproduced with Foundation alone on PyObjC 11.1, 12.2.2, 13.0 and 13.1 (Python 3.13): one 4,000-character string added to an `NSMutableArray` twice leaves 4.2 KB behind each time; added once, or as two equal strings, or with the pool drained in between, it leaves nothing.
+  - A rebuild did that to every block: its tooltip went to its view and to its menu item, its label was measured, used as the item's title and set as the accessibility label, a native row's text was measured and then set as title and tooltip, and a section header's title built two items. Present since the card layouts of 2026-09-25.
+  - Added `bridge.ns()`: an `NSString` built from the text's UTF-8 bytes, which cross as a C buffer with no proxy, so the Python string never crosses and the result can be handed over any number of times. Used in `Pen._astr()`, `fit_menu_title()`, `apply_native_title()`, `BlockView.viewForBlock_width_()`, `menu_items_for()`, `render.set_tooltip()`, `render._SectionHeader` and the attributed titles of `render.py`.
+  - Measured in a fresh process on this tree, per rebuild of the whole menu (500 rebuilds after 100 to warm up, the Cards suite's snapshot): the default layout left 94.6 KB and 169 strings before and 0.8 KB and 0.1 after; Cards 7.7 KB and 17 before, 1.2 KB and 0.1 after; Glance 2.8 KB and 4 before, 1.7 KB and 0.1 after.
+  - Added `tests/test_bridge.py`: the helper, a block's tooltip and label, a text that is measured and then a title and a tooltip, a section header, drawing, and every layout rebuilt forty times with Python's own allocation count held under 8 per rebuild. Those six tests fail without the fix. A seventh, `test_every_text_set_on_a_native_object_goes_through_ns_or_is_written_in_place`, reads the source: every `setToolTip_`, `setAccessibilityLabel_`, `initWithString_attributes_` and `initWithString_` call in `app.py`, `card_base.py` and `render.py` passes `ns(...)` or a text written in place, because a site whose text crosses once with the test's data moves no measurement when its `ns()` is taken away.
+  - Update with `bswap update`. A panel that has been running for days holds the leaked memory until it restarts, which the update does.
+
 ## 2026-12-04 — v1.3.1: Menu-Bar Memory Leak Fix
 
 - **Title-Fit Probe No Longer Leaks the Window List (`menubar.py`, `tests/test_regressions.py`):**

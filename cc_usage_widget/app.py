@@ -79,6 +79,7 @@ from typing import Any, Callable, Final, Iterable, Iterator, NamedTuple, Sequenc
 import rumps
 
 from . import fleet, menubar, notify as notify_mod, render, statebackup
+from .bridge import ns as _ns
 from .contracts import (
     ALERT_ACCOUNT_QUARANTINED,
     ALERT_ALL_EXHAUSTED,
@@ -7207,7 +7208,7 @@ class CCUsageWidgetApp(rumps.App):
             item = _info(title)
             full = row.get("tooltip") or ""
             if full and full != title:
-                item._menuitem.setToolTip_(full)
+                item._menuitem.setToolTip_(_ns(full))
             return item
         if kind == "cost":
             return _submenu(title, self._cost_items(snapshot)[1:])
