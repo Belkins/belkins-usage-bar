@@ -33,6 +33,23 @@ a visible bar clears this on any Mac."""
 
 _cg_window_list: Any = None
 
+_WINDOW_LIST_SPEC: tuple[Any, ...] = (
+    "CGWindowListCopyWindowInfo",
+    b"^{__CFArray=}II",
+    "",
+    {"retval": {"already_cfretained": True}},
+)
+"""How :func:`_window_list` binds ``CGWindowListCopyWindowInfo``.
+
+A Core Foundation *Copy* function hands its caller an owned (+1) array. Bound
+with the bare ``(name, signature)`` pair, PyObjC takes the result for a
+borrowed one: it adds its own reference and later drops only that, so the
+array the call returned is never freed. The title-fit check runs once per
+``TITLE_FIT_CHECK_SECONDS`` and each call left the whole window list behind:
+about 320 KB with 757 windows (2026-12-04), which took a widget up 21 h 37 min
+to 9,015 MB of physical footprint, nearly all of it compressed and so absent
+from ``ps`` RSS. ``already_cfretained`` tells PyObjC the reference is ours."""
+
 
 def _window_list() -> Any:
     global _cg_window_list
@@ -42,9 +59,7 @@ def _window_list() -> Any:
 
         found: dict[str, Any] = {}
         bundle = NSBundle.bundleWithIdentifier_("com.apple.CoreGraphics")
-        objc.loadBundleFunctions(
-            bundle, found, [("CGWindowListCopyWindowInfo", b"^{__CFArray=}II")]
-        )
+        objc.loadBundleFunctions(bundle, found, [_WINDOW_LIST_SPEC])
         _cg_window_list = found["CGWindowListCopyWindowInfo"]
     return _cg_window_list
 

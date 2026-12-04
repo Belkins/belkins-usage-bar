@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 — v1.3.1: Menu-Bar Memory Leak Fix
+
+- **Title-Fit Probe No Longer Leaks the Window List (`menubar.py`, `tests/test_regressions.py`):**
+  - Fixed a native leak in `menubar._window_list()`, present since the 2026-09-30 title-fit fallback: `CGWindowListCopyWindowInfo` was bound through `objc.loadBundleFunctions` with the bare `(name, signature)` pair, so PyObjC never released the owned (+1) array a Core Foundation *Copy* function returns. `_check_title_fits()` calls it once per `TITLE_FIT_CHECK_SECONDS` (`2.0`), and every call left the whole window list behind: about 320 KB per call with 757 windows. A widget up 21 h 37 min measured 9,015 MB of physical footprint against the README's 55–85 MB; 8,786 MB of it was compressed, so `ps` RSS showed only about 170–230 MB.
+  - The binding now declares `{"retval": {"already_cfretained": True}}` (`_WINDOW_LIST_SPEC`). Measured in a fresh process with the runtime interpreter: 300 calls grew the footprint by 93.8 MB before the fix and by 0.0 MB after it, and 3,000 calls after it stayed flat.
+  - Added `test_window_list_is_bound_as_an_owned_copy_result` (the binding metadata, with stub `objc`/`Foundation` modules) and `test_window_list_result_carries_one_reference_fewer_than_a_bare_binding` (the real window server, against a deliberately bare control binding).
+  - Update with `bswap update`. A panel that has been running for days holds the leaked memory until it restarts, which the update does.
+- **Reset Radar CLI Tests No Longer Depend on the Date or the Hour (`tests/test_resets_cli.py`):**
+  - `FIXED_NOW` was pinned to 2026-11-21, so `test_bswap_status_and_doctor_reset_radar_integration` failed on every later day; it is now today at 10:00 local. The radar engine also fell back to the wall clock where a caller passed no `now`, which made the same test pass only before 12:54 local time; `_isolated_env` now pins that clock too (`_PinnedClock`). Test-only: no shipped behaviour changes.
+
 ## 2026-11-21 — Unified Fleet Reset Radar, Banked Codex Reset Credits & 7-Day Capacity Forecast
 
 - **Pure Zero-I/O Fleet Reset Radar Engine (`resets.py`):**

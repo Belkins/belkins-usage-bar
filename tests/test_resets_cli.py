@@ -48,9 +48,9 @@ from cc_usage_widget.contracts import VENDOR_CLAUDE, VENDOR_CODEX, AccountRow  #
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-# Deterministic local midday anchor so +2h is ALWAYS TODAY, +26h is ALWAYS TOMORROW,
-# and +74h is ALWAYS THIS WEEK regardless of the host wall-clock hour.
-FIXED_NOW = dt.datetime(2026, 11, 21, 10, 0, 0).timestamp()
+# Deterministic local midday anchor relative to today's date so +2h is ALWAYS TODAY,
+# +26h is ALWAYS TOMORROW, and +74h is ALWAYS THIS WEEK on any calendar date & hour.
+FIXED_NOW = dt.datetime.now().replace(hour=10, minute=0, second=0, microsecond=0).timestamp()
 
 EMAIL_CANARY_CLAUDE = "secret.claude.founder@belkins-private.example"
 EMAIL_CANARY_CODEX = "secret.codex.owner@belkins-private.example"
@@ -260,6 +260,20 @@ def _write_codex_fixture(widget_dir: Path, auth_path: Path, *, now: float = FIXE
     )
 
 
+class _PinnedClock:
+    """The real ``time`` module with ``time()`` pinned; every other attribute passes through."""
+
+    def __init__(self, real: Any, now: float) -> None:
+        self._real = real
+        self._now = float(now)
+
+    def time(self) -> float:
+        return self._now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
 @contextlib.contextmanager
 def _isolated_env(
     root: Path,
@@ -292,6 +306,11 @@ def _isolated_env(
     orig_create_src = accounts_mod.create_account_source
     orig_collect = fleet_mod.collect
     orig_sessions_env = os.environ.get("CC_USAGE_WIDGET_SESSIONS_DIR")
+    try:
+        from cc_usage_widget import resets as resets_mod
+    except Exception:  # pragma: no cover - the radar engine is optional for the CLI
+        resets_mod = None  # type: ignore[assignment]
+    orig_resets_time = getattr(resets_mod, "time", None)
 
     try:
         bswap_cli.WIDGET_DIR = widget_dir
@@ -300,6 +319,11 @@ def _isolated_env(
         bswap_cli._claude_config_path = lambda _src=None: claude_cfg  # type: ignore[assignment]
         bswap_cli._codex_auth_path = lambda: codex_auth  # type: ignore[assignment]
         bswap_cli._now_ts = lambda: now  # type: ignore[assignment]
+        if orig_resets_time is not None:
+            # The radar's helpers fall back to the wall clock when a caller passes no `now`
+            # (resets.parse_reset_epoch and friends). Unpinned, the +2 h 54 min fixture below reads as
+            # already reset on any run after 12:54 local time, and the unlock this module asserts vanishes.
+            resets_mod.time = _PinnedClock(orig_resets_time, now)  # type: ignore[union-attr]
         os.environ["CC_USAGE_WIDGET_SESSIONS_DIR"] = str(sessions_dir)
 
         if fake_source is not None:
@@ -323,6 +347,8 @@ def _isolated_env(
         bswap_cli._claude_config_path = orig_claude_cfg
         bswap_cli._codex_auth_path = orig_codex_auth
         bswap_cli._now_ts = orig_now_ts
+        if orig_resets_time is not None:
+            resets_mod.time = orig_resets_time  # type: ignore[union-attr]
         accounts_mod.create_account_source = orig_create_src
         fleet_mod.collect = orig_collect
         if orig_sessions_env is None:

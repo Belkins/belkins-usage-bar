@@ -7564,5 +7564,96 @@ def test_seven_day_only_claude_accounts_render_in_title_and_room_count() -> None
         app._worker.stop(timeout=2.0)
 
 
+
+# ---------------------------------------------------------------------------
+# 2026-12-04 - the title-fit probe left the whole window list behind per call
+# ---------------------------------------------------------------------------
+
+
+def test_window_list_is_bound_as_an_owned_copy_result() -> None:
+    """``CGWindowListCopyWindowInfo`` follows Core Foundation's Copy rule: the
+    caller owns the array it returns. Bound through ``objc.loadBundleFunctions``
+    with the bare ``(name, signature)`` pair, PyObjC treated the array as
+    borrowed and never freed it, once per title-fit check (every 2 s): a widget
+    up 21 h 37 min held 9,015 MB (2026-12-04). The binding must declare the
+    result as already retained. Stub modules stand in for PyObjC, so this pins
+    the binding on any machine."""
+    import types
+
+    from cc_usage_widget import menubar
+
+    captured: list[Any] = []
+
+    class _Bundle:
+        @staticmethod
+        def bundleWithIdentifier_(identifier: str) -> str:
+            return identifier
+
+    def _load(_bundle: Any, found: dict[str, Any], specs: list[Any]) -> None:
+        captured.extend(specs)
+        for spec in specs:
+            found[spec[0]] = lambda *_args: ()
+
+    fake_objc = types.ModuleType("objc")
+    fake_objc.loadBundleFunctions = _load  # type: ignore[attr-defined]
+    fake_foundation = types.ModuleType("Foundation")
+    fake_foundation.NSBundle = _Bundle  # type: ignore[attr-defined]
+    saved_modules = {name: sys.modules.get(name) for name in ("objc", "Foundation")}
+    saved_binding = menubar._cg_window_list
+    try:
+        sys.modules["objc"] = fake_objc
+        sys.modules["Foundation"] = fake_foundation
+        menubar._cg_window_list = None
+        menubar._window_list()
+    finally:
+        menubar._cg_window_list = saved_binding
+        for name, module in saved_modules.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    assert len(captured) == 1, captured
+    spec = captured[0]
+    assert spec[0] == "CGWindowListCopyWindowInfo", spec
+    assert spec[1] == b"^{__CFArray=}II", spec
+    assert len(spec) == 4 and spec[3] == {"retval": {"already_cfretained": True}}, spec
+
+
+def test_window_list_result_carries_one_reference_fewer_than_a_bare_binding() -> None:
+    """The behaviour itself, against the real window server. A control binding
+    made here with the bare pair (the pre-fix shape, leaking one small array
+    once, on purpose) shows what an unreleased Copy result looks like on this
+    PyObjC; the widget's own binding must hold exactly one reference fewer.
+    Measured 2026-12-04 with 757 windows: 2 against 1, and 320 KB of growth
+    per call against none over 3,000 calls."""
+    import objc
+    from Foundation import NSBundle
+
+    from cc_usage_widget import menubar
+
+    bare: dict[str, Any] = {}
+    objc.loadBundleFunctions(
+        NSBundle.bundleWithIdentifier_("com.apple.CoreGraphics"),
+        bare,
+        [("CGWindowListCopyWindowInfo", b"^{__CFArray=}II")],
+    )
+    saved_binding = menubar._cg_window_list
+    try:
+        menubar._cg_window_list = None
+        ours = menubar._window_list()(1, 0)  # kCGWindowListOptionOnScreenOnly
+    finally:
+        menubar._cg_window_list = saved_binding
+    control = bare["CGWindowListCopyWindowInfo"](1, 0)
+    if ours is None or control is None or len(ours) == 0 or len(control) == 0:
+        # No window server session to ask (a headless login): an empty list can
+        # be a shared constant whose count says nothing. The binding test above
+        # still pins the fix here.
+        return
+    assert ours.retainCount() == control.retainCount() - 1, (
+        ours.retainCount(),
+        control.retainCount(),
+    )
+
 if __name__ == "__main__":
     raise SystemExit(main())
