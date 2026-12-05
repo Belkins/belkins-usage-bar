@@ -744,10 +744,16 @@ SENTENCE = "Start another: tight, +3 by free memory but memory pressure is high"
 # two-line, whole-word sentence; it is not a particular font's choice of which space wins.
 
 
-def _assert_sentence_lines(lines: Sequence[str]) -> None:
-    actual = tuple(str(line).strip() for line in lines)
+def _assert_sentence_lines(lines: Sequence[str], *, first_prefix: str, continuation_prefix: str) -> None:
+    actual = tuple(str(line) for line in lines)
     assert len(actual) == 2, lines
-    assert " ".join(actual) == SENTENCE, lines
+    for line, prefix in zip(actual, (first_prefix, continuation_prefix)):
+        assert line.startswith(prefix), lines
+        assert not line[len(prefix):].startswith(" "), lines
+    content = tuple(line[len(prefix):].strip() for line, prefix in zip(
+        actual, (first_prefix, continuation_prefix)
+    ))
+    assert " ".join(content) == SENTENCE, lines
 
 
 def _room() -> Any:
@@ -804,7 +810,7 @@ def test_glance_and_the_tail_list_the_joined_rows_under_the_sentence() -> None:
     with _app() as app:
         glance = dict(app._glance_sections(snap))["capacity"]
         titles = _titles(glance)
-        _assert_sentence_lines(titles[1:3])
+        _assert_sentence_lines(titles[1:3], first_prefix="  ", continuation_prefix="    ")
         assert _tooltip(dict((str(i.title), i) for i in glance)[titles[1]]) == SENTENCE
         assert "  Sessions · 2" in titles and not any("Sessions by footprint" in t for t in titles), titles
         assert ORBIT_ROW in titles and NOTES_ROW in titles and HELPERS_LINES[0] in titles, titles
@@ -817,7 +823,7 @@ def test_glance_and_the_tail_list_the_joined_rows_under_the_sentence() -> None:
 
         tail = _layout_text(app, "tail", snap)
         # tail[0] is the tail row itself, tail[1] the submenu's head, then the sentence.
-        _assert_sentence_lines(tail[2:4])
+        _assert_sentence_lines(tail[2:4], first_prefix="", continuation_prefix="  ")
         assert f"  {ORBIT_ROW}" in tail and f"  {NOTES_ROW}" in tail, tail
         assert "Sessions · 2" in tail and f"  {HELPERS_LINES[0]}" in tail, tail
         assert not any("Sessions by footprint" in t for t in tail), tail
@@ -841,7 +847,7 @@ def test_classic_session_items_are_the_joined_rows_and_keep_their_pin_choices() 
     with _app() as app:
         items = app._session_items(snap)
         titles = [str(i.title) for i in items]
-        _assert_sentence_lines(titles[1:3])
+        _assert_sentence_lines(titles[1:3], first_prefix="  ", continuation_prefix="    ")
         assert f"  {ORBIT_ROW}" in titles and f"  {NOTES_ROW}" in titles, titles
         assert titles.index(f"  {ORBIT_ROW}") < titles.index(f"  {NOTES_ROW}"), "the model's order"
         assert f"  {HELPERS_LINES[0]}" in titles, titles
