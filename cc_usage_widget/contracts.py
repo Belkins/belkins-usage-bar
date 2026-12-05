@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import math
 import os
 import selectors
 import shutil
@@ -482,6 +483,14 @@ and any switch, a menu click included, parks that login in ``cswap unclaimed``,
 from which nothing restores it (2026-09-30: a new Team seat lost twice that
 way). The remedy is ``cswap add`` while the login is live."""
 
+ALERT_ACCOUNT_CHOICE: Final[str] = "account_choice"
+"""OURS - the widget just moved the default login while live default-profile
+Claude Code sessions (followers) were running. From Claude Code 2.1.333 each of
+them will ask which account to use on its next message ("This session belongs
+to another account"), unless ``account_dialog_off`` is on AND every follower
+runs a build that honours ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` (2.1.337+).
+Raised once per switch episode, never for a switch with no followers."""
+
 ALERT_KINDS: Final[tuple[str, ...]] = (
     ALERT_ALL_EXHAUSTED,
     ALERT_ACCOUNT_QUARANTINED,
@@ -490,6 +499,7 @@ ALERT_KINDS: Final[tuple[str, ...]] = (
     ALERT_NO_TARGET,
     ALERT_GHOST_FLIP,
     ALERT_UNMANAGED_LOGIN,
+    ALERT_ACCOUNT_CHOICE,
 )
 """Every autoswitch verdict the menu bar renders as a standing alert.
 
@@ -749,7 +759,7 @@ group/world-readable files are refused). Never stored in ``settings.json``."""
 APP_BRAND: Final[str] = "Belkins Usage Panel"
 """Canonical user-facing product name across CLI, menu-bar UI, and notifications."""
 
-WIDGET_VERSION: Final[str] = "1.4.1"
+WIDGET_VERSION: Final[str] = "1.5.0"
 """Canonical semantic version of this Belkins Usage Panel build."""
 
 APP_REPO: Final[str] = "Belkins/belkins-usage-bar"
@@ -2980,8 +2990,13 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "belkins_hub_view": "luxury",
     "belkins_thinking_guard": True,
     "belkins_fable_guard": True,
+    "pinned_admission_max_pct": 85.0,
+    "pinned_admission_min_eta_min": 45.0,
     "belkins_native_tail": False,
-    "belkins_slim_hero": False,
+    "belkins_slim_hero": True,
+    # --- session ownership (Claude Code 2.1.333+ account prompt) ----------
+    "account_dialog_off": False,
+    "compaction_early_window_pct": 10.0,
     # --- smart fleet & ROI upgrades --------------------------------------
     "codex_autoswitch_enabled": False,
     "expiring_quota_alert_enabled": True,
@@ -3209,7 +3224,7 @@ drops unknown keys, so a vendor setting added only in ``app.py`` would be
 silently discarded on the next save.
 """
 
-SETTINGS_BOUNDS: dict[str, tuple[int, int]] = {
+SETTINGS_BOUNDS: dict[str, tuple[int | float, int | float]] = {
     "lookback_days": (1, 365),
     "ui_interval_seconds": (15, 3600),
     "cost_interval_seconds": (30, 86_400),
@@ -3222,6 +3237,9 @@ SETTINGS_BOUNDS: dict[str, tuple[int, int]] = {
     "notification_threshold_pct": (50, 100),
     "unpriced_alert_min_tokens": (0, 1_000_000_000),
     "monthly_subscription_usd": (0, 100_000),
+    "pinned_admission_max_pct": (40.0, 99.0),
+    "pinned_admission_min_eta_min": (5.0, 240.0),
+    "compaction_early_window_pct": (0.0, 25.0),
 }
 """Inclusive clamps for the integer settings.
 
@@ -3312,7 +3330,16 @@ def normalize_settings(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
             low, high = SETTINGS_BOUNDS[key]
-            out[key] = min(max(int(value), low), high)
+            out[key] = min(max(int(value), int(low)), int(high))
+            continue
+        if isinstance(default, float):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            val = float(value)
+            if not math.isfinite(val):
+                continue
+            low, high = SETTINGS_BOUNDS[key]
+            out[key] = min(max(val, float(low)), float(high))
             continue
         if key == "worktree_root":
             out[key] = normalize_worktree_root(value)

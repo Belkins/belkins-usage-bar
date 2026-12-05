@@ -1150,14 +1150,17 @@ def test_an_unchanged_worktree_is_not_read_again() -> None:
     (a / "README.md").write_text("moved\n")
     _git(a, "commit", "-q", "-am", "moved")
     eng.read_slice(100.0)
-    again = set(cwds[first:])
+    # Its reading and its verdict (now unmerged, it is judged for a tier: SPEC 15.2) run in its
+    # own folder; the verdict also reads the default branch through the repository's git folder.
+    again = set(cwds[first:]) - {str(repo.main / ".git")}
     assert again == {str(a)}, again
 
 
 def test_the_slice_resumes_where_it_stopped() -> None:
     repo = _Repo()
     for n in range(5):
-        repo.add(f".worktrees/lane-{n}", caches=False)  # not offerable: no judge calls in the count
+        lane = repo.add(f".worktrees/lane-{n}", caches=False)
+        _git(repo.main, "worktree", "lock", str(lane))  # a locked row needs no verdict: no judge in the count
     clock = _Clock()
     read: list[str] = []
 
@@ -1243,26 +1246,41 @@ def test_a_clone_counts_nothing_and_a_copy_its_size() -> None:
     assert worktrees.private_size(str(top / "copy.bin")) >= 3_000_000
 
 
-def test_an_offered_folder_reads_at_least_its_private_size_and_resumes() -> None:
-    """Measured for offered folders only, a few files per pass, partial until the walk ends."""
+def test_every_row_reads_at_least_its_private_size_safe_first_and_resumes() -> None:
+    """SPEC 15.5: every row is sized, a few entries per pass, partial until its walk ends, and
+    the ``safe`` row before the one made by hand (``yours``). A row the walk has not reached
+    reads no figure (never a zero), and ``sizes_left`` counts the rows still due."""
     repo = _Repo()
     path = repo.add(".claude/worktrees/lane-a")
-    repo.add(".worktrees/lane-b")
+    hand = repo.add(".worktrees/lane-b")
     for n in range(6):
         (path / "node_modules" / "pkg" / f"f{n}.bin").write_bytes(os.urandom(100_000))
+        (hand / "node_modules" / "pkg" / f"f{n}.bin").write_bytes(os.urandom(50_000))
     if worktrees.private_size(str(path / "README.md")) is None:
         print("  skipped: this volume is not APFS (no private size)")
         return
     eng = repo.engine(size_files_per_pass=3)
-    first = _item(eng.read_slice(100.0), "lane-a")
-    assert first.offered and first.size_partial, first
-    for _ in range(10):
-        item = _item(eng.read_slice(100.0), "lane-a")
-        if not item.size_partial:
+    snap = eng.read_slice(100.0)
+    a, b = _item(snap, "lane-a"), _item(snap, "lane-b")
+    assert (a.tier, b.tier) == ("safe", "yours"), (a.tier, b.tier)
+    assert a.size_min is None and b.size_min is None and snap.sizes_left == 2, (a, b, snap.sizes_left)
+    eng.walk_sizes(100.0)
+    snap = eng.read_slice(100.0)
+    a, b = _item(snap, "lane-a"), _item(snap, "lane-b")
+    assert a.size_partial and a.size_min is not None and b.size_min is None, (a, b)
+    for _ in range(40):
+        eng.walk_sizes(100.0)
+        if not _item(eng.read_slice(100.0), "lane-a").size_partial:
             break
-    assert item.size_min is not None and item.size_min >= 600_000 and not item.size_partial, item
-    other = _item(eng.read_slice(100.0), "lane-b")
-    assert other.size_min is None and not other.offered, other
+    a = _item(eng.read_slice(100.0), "lane-a")
+    assert a.size_min is not None and a.size_min >= 600_000 and not a.size_partial, a
+    for _ in range(40):
+        if eng.walk_sizes(100.0) == 0:
+            break
+    snap = eng.read_slice(100.0)
+    b = _item(snap, "lane-b")
+    assert b.size_min is not None and b.size_min >= 300_000 and not b.size_partial, b
+    assert snap.sizes_left == 0, snap.sizes_left
 
 
 # ---------------------------------------------------------------------------
@@ -1309,7 +1327,15 @@ def test_no_path_branch_lock_text_or_file_name_reaches_anything_published() -> N
     results.append(worktrees_trash.put_back(_token(side), engine=eng, log=lines.append))
     assert {w.name for w in snapshot.items} == {"lane-s", "lane-l", "lane-i", "lane-o"}, snapshot
     assert _item(snapshot, "lane-o").offered and verdicts and results and lines
-    assert _leaks([snapshot, verdicts, results, lines]) == [], _leaks([snapshot, verdicts, results, lines])
+    # SPEC 15.2: the ignored file's own name (the last path part, nothing above it) is the one
+    # string a row and a verdict may carry, in ``local_names``, for one folder's sheet and ``why``.
+    # It never reaches a result, a log line, or any other field.
+    own = f"{CANARY}.log"
+    assert _item(snapshot, "lane-i").local_names == (own,), _item(snapshot, "lane-i")
+    bare = [replace(w, local_names=()) for w in snapshot.items]
+    bare_verdicts = [replace(v, local_names=()) for v in verdicts]
+    assert all(set(_leaks(w.local_names)) <= {own} for w in snapshot.items), snapshot
+    assert _leaks([bare, bare_verdicts, results, lines]) == [], _leaks([bare, bare_verdicts, results, lines])
     # The negative control: a field that did carry a path is caught by the same check.
     leaky = replace(_item(snapshot, "lane-s"), evidence=str(side))
     assert _leaks(leaky) == [str(side)], "the canary check must see a leak"

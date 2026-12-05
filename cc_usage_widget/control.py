@@ -36,11 +36,14 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, Sequence
 
 from .capacity import (
+    KIND_RESIDENT,
     STATE_CPU,
     STATE_CRITICAL,
     STATE_FEW_LEFT,
     STATE_HEAT,
     STATE_SWAPPING,
+    WALL_AT,
+    WALL_NEAR,
     fmt_size,
     place_for,
 )
@@ -53,7 +56,9 @@ REASONS = (
     "memory_critical",
     "quota_full",
     "swapping",
+    "memory_wall",
     "no_headroom",
+    "wall_near",
     "pressure_warning",
     "few_left",
     "heat",
@@ -105,10 +110,36 @@ NOTE_MEMORY_UNKNOWN = "memory not read"
 NOTE_SPEND_OFF = "spend not counted"
 """A room note: the spend store is off or holds another day."""
 
+END_IDLE_SECONDS = 900.0
+"""A session may be ended once it has been ``idle`` this long (SPEC 15.6). Under it the
+person may be reading the last answer and about to type."""
+
+END_NOTES: Mapping[str, str] = {
+    "helper": "a helper session",
+    "credits": "out of credits",
+    "limit": "at a limit",
+    "waiting": "waiting for you",
+    "working": "working",
+    "background": "a background task runs",
+    "shell": "a shell runs",
+    "young": "idle for under 15 minutes",
+    "unread": "not read",
+    "process": "its process not read",
+}
+"""Why a row may not be ended, in plain words (:attr:`SessionLine.end_note`)."""
+
+SAVER_APP_FLOOR = 4 * 1024 * 1024 * 1024
+"""Another app is a memory saver from this footprint up (SPEC 15.7)."""
+
+_WALL_NEAR = WALL_NEAR
+_WALL_AT = WALL_AT
+"""``capacity.WALL_NEAR`` and ``capacity.WALL_AT`` (SPEC 15.7): one source for both lines, so the
+answer and the Capacity state cross them at the same share."""
+
 _MIB = 1024 * 1024
 _UNKNOWN_MACHINE = ("capacity_off", "machine_unknown", "machine_stale")
-_MACHINE_NO = ("memory_critical", "swapping", "no_headroom")
-_MACHINE_TIGHT = ("pressure_warning", "few_left", "heat", "cpu")
+_MACHINE_NO = ("memory_critical", "swapping", "memory_wall", "no_headroom")
+_MACHINE_TIGHT = ("wall_near", "pressure_warning", "few_left", "heat", "cpu")
 _TIGHT_STATES = {STATE_FEW_LEFT: "few_left", STATE_HEAT: "heat", STATE_CPU: "cpu"}
 _PRESSURE_HIGH = ("warning", "critical")
 _PREFIX = "Start another: "
@@ -187,6 +218,28 @@ class SessionLine:
     hit_rate_limit: bool = False
     latched_credits: bool = False
     org_shifted: bool = False
+    can_end: bool = False
+    """Whether the person may end it from the panel (SPEC 15.6): ``idle`` for at least
+    :data:`END_IDLE_SECONDS`, not a helper, its identity known (pid, the registry's
+    ``procStart`` and a process start read from the process table). Only an
+    offer: :func:`cc_usage_widget.session_end.end` reads everything again before it acts."""
+    end_note: str = ""
+    """Why it may not be ended, one of :data:`END_NOTES`' words; ``""`` when it may."""
+
+
+@dataclass(frozen=True)
+class Saver:
+    """One thing that would give memory back, the largest first (SPEC 15.7). A saver with
+    no action is a fact the person acts on elsewhere."""
+
+    key: str
+    """``idle_sessions``, ``leftovers``, ``helpers``, ``app:<key>`` or ``system:<name>``."""
+    title: str
+    figure: str
+    """Its memory through :func:`capacity.fmt_size`; ``""`` when it was not read."""
+    bytes: int | None
+    action: str = ""
+    """``sessions`` (end idle sessions), ``stop_all`` (the leftovers' Stop), or ``""``."""
 
 
 @dataclass(frozen=True)
@@ -220,6 +273,9 @@ class ControlRoom:
     """The helpers' memory as drawn: held like a row's (:data:`MEMORY_HOLD`), ``None`` when
     any helper's memory was not read. A room made by hand without it (a test, an older
     reader) falls back to the sum of its helper lines (:func:`helpers_memory`)."""
+    savers: tuple[Saver, ...] = ()
+    """What would give memory back, the largest first (SPEC 15.7). A figure that was not
+    read is left out, never drawn as zero."""
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +334,60 @@ def duration_bucket(seconds: Any) -> str:
     if value < 48 * 3600:
         return f"{int(value // 3600)}h"
     return f"{int(value // 86400)}d"
+
+
+def end_check(
+    state: str,
+    since: Any,
+    *,
+    now: float,
+    helper: bool,
+    pid: Any,
+    start_us: Any,
+    proc_start: Any,
+) -> tuple[bool, str]:
+    """``(can_end, end_note)`` for one session (SPEC 15.6): the first reason for no that
+    holds, in the words of :data:`END_NOTES`, else ``(True, "")``.
+
+    A session may be ended only when its state is ``idle`` and has been for at least
+    :data:`END_IDLE_SECONDS`, it is not a helper, and its identity is known: a pid above
+    zero, the registry's own ``procStart``, and *start_us* read from the process table for
+    the same pid (a matched Capacity load) that agrees with ``procStart`` to within
+    :data:`START_TOLERANCE_SECONDS`. Without the registry's start nothing ties the row to
+    the process a signal would reach, and a pid recycled since the record was written would
+    be a stranger. Without a start read from the table there is nothing :func:`end` could
+    match: ``procStart`` is whole seconds and the table's start is microseconds, so a start
+    rebuilt from the registry would be refused as another process (review S2). That case
+    is ``its process not read``. A state or a stamp that could not be read is ``not read``,
+    never a yes. :func:`cc_usage_widget.session_end.end` asks the same question again, at
+    the moment it would act."""
+    if helper:
+        return False, END_NOTES["helper"]
+    note = {
+        "credits": "credits",
+        "limit": "limit",
+        "waiting": "waiting",
+        "working": "working",
+        "background": "background",
+        "shell": "shell",
+    }.get(str(state or ""))
+    if note is not None:
+        return False, END_NOTES[note]
+    if state != "idle":
+        return False, END_NOTES["unread"]
+    stamp = _finite(since)
+    if stamp is None or now - stamp < 0:
+        return False, END_NOTES["unread"]
+    if now - stamp < END_IDLE_SECONDS:
+        return False, END_NOTES["young"]
+    for value in (pid, proc_start):
+        number = _finite(value)
+        if number is None or number <= 0:
+            return False, END_NOTES["unread"]
+    start = _finite(start_us)
+    if start is None or start <= 0 or abs(start / 1_000_000.0 - float(proc_start)) > START_TOLERANCE_SECONDS:
+        return False, END_NOTES["process"]
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -363,8 +473,20 @@ def _line_for(
         start_us = 0
     place = place_for(str(getattr(row, "cwd", "") or "") or None)
     name = str(getattr(row, "name", "") or "") or place
+    pid = int(getattr(row, "pid", 0) or 0)
+    # Only a start read from the process table for this pid may be offered for an end: the
+    # one rebuilt above from the registry's whole seconds would never match end()'s reading.
+    can_end, end_note = end_check(
+        state,
+        since,
+        now=now,
+        helper=helper,
+        pid=pid,
+        start_us=start_us if load is not None else 0,
+        proc_start=proc_start,
+    )
     return SessionLine(
-        pid=int(getattr(row, "pid", 0) or 0),
+        pid=pid,
         start_us=start_us,
         session_id=str(getattr(row, "session_id", "") or ""),
         name=name,
@@ -390,6 +512,8 @@ def _line_for(
         hit_rate_limit=limited,
         latched_credits=latched,
         org_shifted=bool(getattr(row, "org_shifted", False)),
+        can_end=can_end,
+        end_note=end_note,
     )
 
 
@@ -547,6 +671,12 @@ def _machine_half(
         return "unknown", "machine_stale", None
     headroom = getattr(capacity, "headroom", None)
     state = str(getattr(capacity, "state", "") or "")
+    wall = _wall_share(getattr(capacity, "machine", None))
+    # The wall first: from WALL_AT the Capacity state is critical too (the memory lane makes it
+    # so), and "compressed memory is at 93% of what macOS allows" says more than "memory is
+    # critical". A critical state that the wall did not cause keeps its own reason.
+    if wall is not None and wall >= _WALL_AT:
+        return "no", "memory_wall", headroom
     if state == STATE_CRITICAL:
         return "no", "memory_critical", headroom
     if state == STATE_SWAPPING:
@@ -557,11 +687,39 @@ def _machine_half(
     headroom = int(headroom)
     if headroom <= 0:
         return "no", "no_headroom", headroom
+    if wall is not None and wall >= _WALL_NEAR:
+        return "tight", "wall_near", headroom
     if _pressure_high(capacity):
         return "tight", "pressure_warning", headroom
     if state in _TIGHT_STATES:
         return "tight", _TIGHT_STATES[state], headroom
     return "yes", "", headroom
+
+
+def _wall_share(machine: Any) -> float | None:
+    """How full macOS's compressed-memory store is: ``wall_used / wall_limit`` (SPEC 15.1,
+    15.7), or ``None`` when either counter was not read. macOS ends processes when that
+    store runs out (4,259 of them on 4 December at 93.5 to 94.4 %), which no headroom figure
+    sees coming. Read with ``getattr``: the counters are the memory lane's fields, and an
+    unread counter changes nothing. The same figure as ``capacity.wall_share``, read with
+    ``getattr`` so a machine made by hand without the two counters (an older reader, a test)
+    reads as unknown instead of raising."""
+    if machine is None:
+        return None
+    used = getattr(machine, "wall_used", None)
+    limit = getattr(machine, "wall_limit", None)
+    for value in (used, limit):
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+    if limit <= 0 or used < 0:
+        return None
+    return min(1.0, used / limit)
+
+
+def _wall_pct(capacity: Any) -> int | None:
+    """The share as a whole percent, rounded down: a store at 89.7 % is not called 90 %."""
+    share = _wall_share(getattr(capacity, "machine", None))
+    return None if share is None else int(math.floor(share * 100))
 
 
 def _pressure_high(capacity: Any) -> bool:
@@ -606,7 +764,9 @@ def _rooms_text(gate: QuotaGate, noun: str = "") -> str:
     return f"{words} {noun} {have} room" if noun else f"{words} have room"
 
 
-def _tight_words(reason: str, number: int | None) -> str:
+def _tight_words(reason: str, number: int | None, wall: int | None = None) -> str:
+    if reason == "wall_near":
+        return f"tight, room for {number} but {_wall_words(wall)}"
     return {
         "pressure_warning": f"tight, +{number} by free memory but memory pressure is high",
         "few_left": f"tight, {number} more {'fits' if number == 1 else 'fit'}",
@@ -615,14 +775,30 @@ def _tight_words(reason: str, number: int | None) -> str:
     }[reason]
 
 
-def _sentence(verdict: str, reasons: tuple[str, ...], number: int | None, machine: str, quota: str, gate: QuotaGate) -> str:
-    """The words every surface prints (SPEC 13.4's table)."""
+def _wall_words(wall: int | None) -> str:
+    """``compressed memory is at 92% of what macOS allows``; the share was read whenever a
+    wall reason is given, and a missing one says so rather than printing a number."""
+    share = "an unread share" if wall is None else f"{wall}%"
+    return f"compressed memory is at {share} of what macOS allows"
+
+
+def _sentence(
+    verdict: str,
+    reasons: tuple[str, ...],
+    number: int | None,
+    machine: str,
+    quota: str,
+    gate: QuotaGate,
+    wall: int | None = None,
+) -> str:
+    """The words every surface prints (SPEC 13.4's table, and 15.7's wall)."""
     first = reasons[0] if reasons else ""
     if verdict == "no":
         if first in _MACHINE_NO:
             body = {
                 "memory_critical": "no, memory is critical",
                 "swapping": "no, the Mac is swapping",
+                "memory_wall": f"no, {_wall_words(wall)}, and macOS ends processes at the limit",
                 "no_headroom": "no, no free memory for one more",
             }[first]
         elif gate.rooms is not None:
@@ -649,14 +825,14 @@ def _sentence(verdict: str, reasons: tuple[str, ...], number: int | None, machin
         # pass). The machine half was read, and saying what it found is more use than
         # "unknown": the verdict stays unknown, the sentence says which half it speaks for.
         tight_reason = next((r for r in reasons if r in _MACHINE_TIGHT), "")
-        words = _tight_words(tight_reason, number) if tight_reason else f"yes, room for {number}"
+        words = _tight_words(tight_reason, number, wall) if tight_reason else f"yes, room for {number}"
         return _PREFIX + f"by memory alone, {words} · accounts not read"
     if verdict == "tight":
         machine_reason = next((r for r in reasons if r in _MACHINE_TIGHT), "")
         switch = f"{_alias(gate)} is full, switch first ({_rooms_text(gate)})"
         if not machine_reason:
             return _PREFIX + f"tight, room for {number} · {switch}"
-        body = _tight_words(machine_reason, number)
+        body = _tight_words(machine_reason, number, wall)
         if quota == "tight":
             body += f" · {switch}"
         return _PREFIX + body
@@ -707,7 +883,8 @@ def start_another(
         verdict=verdict,
         number=number,
         reasons=reasons,
-        sentence=_sentence(verdict, reasons, number, machine, quota_state, gate),
+        sentence=_sentence(verdict, reasons, number, machine, quota_state, gate,
+                           _wall_pct(capacity) if machine_reason in ("memory_wall", "wall_near") else None),
         machine=machine,
         quota=quota_state,
     )
@@ -803,6 +980,8 @@ def build(
     # (holding a sum of held figures would let each helper's 49 MB add up).
     fresh_total = _helpers_footprint(tuple(line for _row, line in pairs if line.helper))
     drawn_total = _held(fresh_total, None if previous is None else helpers_memory(previous))
+    sessions = tuple(line for line in lines if not line.helper)
+    savers = build_savers(sessions, helpers, drawn_total, capacity if current else None)
     notes: list[str] = []
     if not current:
         notes.append(NOTE_MEMORY_UNKNOWN)
@@ -810,13 +989,94 @@ def build(
         notes.append(NOTE_SPEND_OFF)
     return ControlRoom(
         built_at=float(now),
-        sessions=tuple(line for line in lines if not line.helper),
+        sessions=sessions,
         helpers=helpers,
         start=start_another(capacity, quota, now=now, settings=settings, read_at=capacity_read_at),
         spend_day="" if spend is None else str(getattr(spend, "day", "") or ""),
         notes=tuple(notes),
         helpers_footprint=drawn_total,
+        savers=savers,
     )
+
+
+def _count(count: int, one: str, many: str) -> str:
+    return f"{count} {one if count == 1 else many}"
+
+
+def _size(value: Any) -> int | None:
+    """A byte figure that was read, or ``None``. A bool, a text or a negative is not one."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return int(value)
+
+
+def _saver(key: str, title: str, nbytes: int | None, action: str = "", *, partial: bool = False) -> Saver:
+    figure = "" if nbytes is None else fmt_size(nbytes)
+    if figure and partial:
+        figure = f"at least {figure}"
+    return Saver(key=key, title=title, figure=figure, bytes=nbytes, action=action)
+
+
+def build_savers(
+    sessions: Sequence[SessionLine],
+    helpers: Sequence[SessionLine],
+    helpers_footprint: int | None,
+    capacity: Any,
+) -> tuple[Saver, ...]:
+    """What would give memory back (SPEC 15.7), the largest first.
+
+    * ``idle_sessions``: the rows that may be ended, their count and their memory
+      (``at least`` when one of them was not read); action ``sessions``.
+    * ``leftovers``: the reading's leftovers, their count and summed trees; ``stop_all``.
+    * ``helpers``: the helper sessions and their drawn memory; no action.
+    * ``app:<key>``: each AI tool or other app holding :data:`SAVER_APP_FLOOR` or more.
+    * ``system:<name>``: each row of the reading's ``system_big`` (root's and other users'
+      processes); no action.
+
+    *capacity* is a reading the caller judged current, else ``None``: nothing is drawn from
+    an old or failed pass. A saver with no action and no figure says nothing and is left
+    out; a figure that was not read is never drawn as zero."""
+    out: list[Saver] = []
+    idle = [line for line in sessions if line.can_end]
+    if idle:
+        known = [int(line.footprint) for line in idle if line.footprint is not None]
+        total = sum(known) if known else None
+        out.append(_saver("idle_sessions", _count(len(idle), "idle session", "idle sessions"), total,
+                          "sessions", partial=bool(known) and len(known) < len(idle)))
+    if capacity is not None:
+        lefts = tuple(getattr(capacity, "leftovers", ()) or ())
+        if lefts:
+            sizes = [_size(getattr(left, "footprint", None)) for left in lefts]
+            known_sizes = [size for size in sizes if size is not None]
+            total = sum(known_sizes) if known_sizes else None
+            out.append(_saver("leftovers", _count(len(lefts), "process left behind", "processes left behind"),
+                              total, "stop_all", partial=bool(known_sizes) and len(known_sizes) < len(sizes)))
+    if helpers and helpers_footprint is not None:
+        out.append(_saver("helpers", _count(len(helpers), "helper session", "helper sessions"),
+                          int(helpers_footprint)))
+    if capacity is not None:
+        seen: set[str] = set()
+        groups = tuple(getattr(capacity, "tools", ()) or ()) + tuple(getattr(capacity, "other_apps", ()) or ())
+        for group in groups:
+            if str(getattr(group, "kind", "") or "") == KIND_RESIDENT:
+                continue  # resident, not a footprint: system_big's own rows say it (13.10)
+            size = _size(getattr(group, "footprint", None))
+            key = str(getattr(group, "key", "") or "")
+            if size is None or size < SAVER_APP_FLOOR or not key:
+                continue
+            key = "app:" + (key[4:] if key.startswith("app:") else key)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(_saver(key, str(getattr(group, "label", "") or key[4:]), size))
+        for row in tuple(getattr(capacity, "system_big", ()) or ()):
+            name = str(getattr(row, "name", "") or "")
+            size = _size(getattr(row, "footprint", None))
+            if not name or size is None:
+                continue
+            out.append(_saver(f"system:{name}", name, size))
+    out.sort(key=lambda saver: (saver.bytes is None, -(saver.bytes or 0)))
+    return tuple(out)
 
 
 def _step(value: Any, step: float) -> int | None:
@@ -850,6 +1110,8 @@ def _line_key(line: SessionLine, at: float) -> tuple[Any, ...]:
         line.hit_rate_limit,
         line.latched_credits,
         line.org_shifted,
+        line.can_end,
+        line.end_note,
     )
 
 
@@ -886,6 +1148,10 @@ def display_key(room: ControlRoom | None) -> tuple[Any, ...] | None:
         (len(room.helpers), helpers_memory(room)),
         room.spend_day,
         room.notes,
+        # Savers to 100 MB: a leftover's or an app's raw footprint moves a few MB on most
+        # passes, and the room drawn before (its figures included) is kept until a step passes.
+        tuple((saver.key, saver.title, saver.action, saver.figure.startswith("at least"),
+               _step(saver.bytes, DISPLAY_MEMORY_STEP)) for saver in room.savers),
     )
 
 
@@ -972,6 +1238,7 @@ def to_json(room: ControlRoom | None) -> dict[str, Any]:
                 "spend_note": str(line.spend_note),
                 "flags": _flags(line),
                 "session_id": str(line.session_id),
+                "can_end": bool(line.can_end),
             }
             for line in room.sessions
         ],
@@ -979,6 +1246,15 @@ def to_json(room: ControlRoom | None) -> dict[str, Any]:
             "count": len(room.helpers),
             "footprint": helpers_memory(room),
         },
+        "savers": [
+            {
+                "key": str(saver.key),
+                "title": str(saver.title),
+                "bytes": None if saver.bytes is None else int(saver.bytes),
+                "action": str(saver.action),
+            }
+            for saver in room.savers
+        ],
     }
 
 

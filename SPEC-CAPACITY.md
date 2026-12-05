@@ -1,6 +1,11 @@
 # cc-usage-widget — Capacity (machine headroom and the live AI fleet)
 
-**Status: proposed, not built.** Design of 2026-12-04, revised the same day after an adversarial
+**Status: built.** Phase 0 (§11), the Stop slice (§12.9), the control room (§13.10), worktrees (§14.10), the
+widget (§15.10, §15.11) and wave 4 with 4b (§16.5 to §16.8) are built and merged; where an "as built" section
+differs from the design text before it, the "as built" section is what the code does. The paragraph below is the
+status of the first draft, kept as written.
+
+**First draft: proposed, not built.** Design of 2026-12-04, revised the same day after an adversarial
 review by two readers on another model (§10 lists what they changed). It follows the shape of
 `SPEC-CODEX.md`: evidence first, then the traps (each becomes a fixture test), then the deltas to
 the code that exists, then a definition of done per phase. One fix found on the way is shipped and
@@ -1018,8 +1023,11 @@ fields of the answer (`machine`, `quota`), for a reader that has no accounts.
 
 ### 13.5 The Mac tab (default layout)
 
-* An eighth tab, `("mac", "Mac")`, in second place: Hub, Mac, Claude, Codex, AGY, Evo, Vault, Settings. Widths
-  36, 36, 50, 46, 37, 33, 41, 57 (sum 336; every label keeps its measured need plus at least 2 pt). Icon
+* An eighth tab, `("mac", "Mac")`, in fourth place: Hub, Claude, Codex, Mac, AGY, Evo, Vault, Settings
+  (`themes/belkins.py` `ALL_TABS`). Since the 5-tab overhaul only the first five (`PRIMARY_TABS`) are drawn in the
+  bar, with widths 58, 74, 70, 62, 72 (`_TAB_WIDTHS`, sum 336); Evo and Vault open from the header pills and
+  Settings from the dock's gear. (Wave 1 shipped Mac in second place, Hub, Mac, Claude, Codex, AGY, Evo, Vault,
+  Settings, with widths 36, 36, 50, 46, 37, 33, 41, 57; the 5-tab overhaul, fdd5079, moved it to fourth.) Icon
   `memorychip`. No new colour.
 * Card A, always there: the tab's head with the figure and the state pill, the sentence of 13.4, one machine
   line (a click on it opens Activity Monitor) and one holders line. With Capacity off, or a failed reading, the
@@ -1383,3 +1391,416 @@ place of two), and the re-read found no route to the Trash and three smaller thi
 line moved (it says to drag the folder back). **Not verified on a real screen:** that a group row on the tab
 opens its rows when pointed at (a view-based menu row with a native submenu); the native menus and the command
 line list the same rows.
+
+## 15. The widget, wave 3: decisions for the build (5 December 2026)
+
+The owner's ask, with his panel's Worktrees side and the SwiftBar plugin's menu beside it: a better design and
+better usability, "widget like", better navigation, "features to close, kill worktrees", and every improvement
+about memory in place beside the widget. The panel of 4 December read 275 worktrees and offered none. This
+section fixes the data and the actions first (15.2 to 15.7, built by three lanes on disjoint files); the drawing
+is decided on rendered images after a design panel and is recorded in 15.8.
+
+### 15.1 Measured before the build (this Mac, 4 and 5 December 2026; files in `.research/probes/`)
+
+* `worktree-tiers.txt`: 273 worktrees in 23 of 85 repositories, every state read in 51 s, 255 rows judged in
+  216 s. By state: unmerged 186, changes 37, merged 22, gone 18, recent 4, only here 3, locked 2, unknown 1. By
+  maker: unknown 143, Claude Code 118, Codex 12. Every rule of 14.4 holds for 1 folder made by Claude Code and,
+  but for rule 2, for 9 made elsewhere. With rule 5 as the only rule that fails (HEAD on a branch that stays):
+  9 more made by Claude Code (the tip of 7 is on a remote) and 44 made elsewhere (20 on a remote). What keeps
+  the others, a row counted once per rule: ignored files that are not caches 183, changes 40, changed in the
+  last two hours 6, locked or kept by the app 3. Private size, at least: 0.3 GB (1 folder), 0.8 GB (9), 2.0 GB
+  (44); 597,051 entries walked for those 54 folders inside the probe's 150 s.
+* `worktree-ignored-names.txt`: 212 of 275 worktrees are clean. 64 of them hold only caches of 14.4's list. The
+  ignored entries that keep the others, by how many clean worktrees hold each: `dist` 94, `.vercel` 81,
+  `.astro` 76, `shots` 42, `.local` 24, `media` 19, `.data` 18, `.nuxt` 10, `.output` 9, husky's generated hook
+  files 6, `build` 4, `.env` 3, `.env.local` 2, `.secrets` 1.
+* The SwiftBar plugin's rule, read as data and never run: a worktree under `.claude/worktrees` that the app's
+  registry does not list, with no session's folder at or under it and an empty `git status --porcelain`, is
+  "lost"; one confirmation moves them all to the Trash with the words "Their branches stay in git", then it
+  prunes. It reads no ignored file and does not ask whether HEAD is on a branch.
+* `session-end-probe.txt`: SIGTERM sent to a throwaway interactive session the probe started itself (one prompt
+  answered first): gone after 1.32 s with exit code 143, both of its child processes gone within 3 s, its last
+  screen printed its own resume command, and its transcript held 55 records, every line parsable.
+* The wall: `sysctl vm.compressor.segment.total vm.compressor.segment.limit` read 394,016 of 1,234,882 (32%)
+  at 00:07 on 5 December, half an hour after a restart. The Mac-load recorder of another session (its rows:
+  `~/.claude/state/mac-load/<UTC day>.jsonl`, `s` rows with `mem.seg` and `mem.seg_limit`) read 93.5 to 94.4% at
+  a peak on 4 December, the evening macOS ended 4,259 processes when that store ran out.
+
+### 15.2 Tiers: what may be moved, and by which action
+
+Rule 2 (the maker) and rule 5 (merged) no longer decide whether a folder may go; they decide which group it
+is in and what its sheet says. `offered` keeps its meaning (all ten rules of 14.4 hold) so every older reader
+stays right; a row's `tier` is new.
+
+```python
+WORKTREE_TIERS = ("safe", "yours", "local", "work")     # "" means kept
+```
+
+The tier comes from one fresh verdict, the first line that holds:
+
+| | When | Tier |
+|---|---|---|
+| a | rule 1, 3, 7, 8, 9 or 10 fails or could not be read | `""` |
+| b | rule 4 could not be read (status failed, or a tracked file hides its edits) | `""` |
+| c | rule 4 fails: uncommitted or untracked files | `work` |
+| d | whether HEAD is on a branch could not be read, or the ignored list could not be read | `""` |
+| e | HEAD is on no branch and no branch or remote ref holds it | `work` |
+| f | some ignored entry is not regenerable (15.3) | `local` |
+| g | made by Claude Code | `safe` |
+| h | made by anything else (Codex, by hand, unknown) | `yours` |
+
+A folder the app's registry lists is kept by rule 3 before any of this. `Worktree` and `WorktreeVerdict` gain,
+all with defaults: `tier: str = ""`, `on_branch: bool | None = None`, `local_count: int = 0` (ignored entries
+that are not regenerable) and `local_names: tuple[str, ...] = ()` (at most three of them, the last path part
+only, at most 32 characters each). The names reach a single folder's sheet and `bswap worktrees why`, and
+nothing else: no log line, no notification, no JSON.
+
+| Tier | Action |
+|---|---|
+| `safe` | one action for the whole group, after one sheet |
+| `yours` | one action for its group, after its own sheet, which says who made them |
+| `local` | one action for its group, after its own sheet, which says they hold ignored files that are not caches |
+| `work` | one folder at a time, after a sheet that says what only that folder holds |
+| kept | none |
+
+### 15.3 Regenerable names (rule 6, widened)
+
+14.4's list, plus build outputs and tool caches by an ignored entry's own name: `dist`, `build`, `.vercel`,
+`.astro`, `.nuxt`, `.output`, `.svelte-kit`, `.cache`, `.parcel-cache`, `.vite`, `.swc`, `.eslintcache`,
+`.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.gradle`, `.dart_tool`, `Pods`, `.wrangler`, `.expo`,
+`storybook-static`, `.nyc_output`, `.ipynb_checkpoints`, `.venv`, `venv`, `target`, `.temp`, `*.egg-info`, and
+every entry under `.husky/_/`. Left out on purpose, because they can be work or secrets: `out`, `tmp`, `logs`,
+`*.log`, `.local`, `.data`, `shots`, `media`, every `.env*`, `.secrets`.
+
+### 15.4 The move by tier
+
+`worktrees_trash.trash(token, *, engine, allow=("safe",), trasher=None, log=None)`: every rule is read again,
+and the folder moves only when the fresh verdict's tier is in `allow`; otherwise it is refused with the
+verdict's own refusal, or `tier_changed` when the folder is now in another tier than the person agreed to.
+The job's `trash` request takes `TrashAsk(tokens, allow=("safe",))`; a bare tuple of tokens still means
+`allow=("safe",)`. `work` is honoured only for an ask that names exactly one token. While a batch runs the
+snapshot carries `moving=(done, total)`, published at most once a second; `trash_stop` ends a batch after the
+folder in hand. Put back, the record and "git's registration is left alone" are as in 14.5. One log line per
+folder: repository name, folder name, tier, outcome. On the command line: `bswap worktrees` lists the groups by
+tier with their sizes, `bswap worktrees trash <token>` works for any tier and says what the folder holds, and
+`bswap worktrees trash --tier safe|yours|local` moves a group after one `[y/N]` on a terminal: no `--yes`,
+never `work`.
+
+### 15.5 Sizes for every row
+
+The walk of 14.7 reaches every row in time: queued `safe`, `yours`, `local`, `work`, then kept rows; at most
+2 s of walking in any 10 s; none while Capacity's state is critical or swapping (as built, 15.10: a "no" reached
+by zero headroom alone does not hold the walk; `app._worktree_hold`). Results live in
+`worktree_sizes.json` in the data home, keyed by token, with the row's state key, bytes, entries and the time:
+no path and no name. A size is walked again when its key changes or after 24 hours. `WorktreeSnapshot` gains
+`sizes_left: int = 0` and `moving: tuple[int, int] | None = None`. A group's figure is the sum of its sized
+rows and says "at least" while a row in it is unsized or partial.
+
+### 15.6 Ending an idle session (this replaces the last line of 13.5 for idle sessions only)
+
+A row may be ended when its state is `idle`, has been for at least 900 s, it is not a helper, and its identity
+(pid and process start) is known. `SessionLine.can_end: bool = False` and `end_note: str = ""` (why not, in
+plain words: `working`, `a background task runs`, `waiting for you`, `idle for under 15 minutes`, `at a
+limit`, `not read`). `cc_usage_widget/session_end.py`, standard library only, in the pattern of
+`capacity_stop.py`: `end(pid, start_us, *, sessions, table, killer=None, log=None)` reads the registry and
+the process table again, refuses unless the process is the same one (pid and start), is a session root of this
+user, and is still idle for 900 s, then sends SIGTERM once. It never sends a second signal and never SIGKILL.
+Outcomes `sent`, `refused`, `suppressed`, `failed`; refusals `gone`, `changed`, `not_a_session`, `not_idle`,
+`not_mine`. With no killer given, a process under the test switch sends nothing. The app: command
+`session_end` with payload `(pid, start_us)`, `ThemeActions.session_end(line)` (ask, then end) and
+`themes.session_end_sheet(line)`. The sheet says the conversation is saved and how to resume it. No batch, no
+end by age. `bswap capacity end <name>` asks `[y/N]` on a terminal and has no `--yes`.
+
+### 15.7 Memory: the wall, the holders, the savers
+
+* `Machine.wall_used` and `Machine.wall_limit` (`int | None`, the two counters of 15.1, read each pass;
+  `None` on a Mac that lacks them), `capacity.wall_share(machine) -> float | None`, `WALL_NEAR = 0.80`,
+  `WALL_AT = 0.90`. At `WALL_AT` the state is `critical`, with a reason that says compressed memory is at N% of
+  what macOS allows and that macOS ends processes at the limit. From `WALL_NEAR` a new soft state, `wall`.
+  Before it ships the rule is replayed on the recorder's rows of 4 December and the number of notifications it
+  would have sent is written in 15.10: a rule tried only on the incident it was written for floods on ordinary
+  traffic (4.6).
+* The answer of 13.4: the machine half is `no` at `WALL_AT` (reason `memory_wall`) and `tight` from
+  `WALL_NEAR` (reason `wall_near`).
+* `CapacitySnapshot.system_big`: processes of root and of other users that hold 1 GB or more, which libproc
+  cannot read: one bounded `top -l 1 -o mem` at most every 300 s, off the UI thread, names only. The cost of
+  one call is measured and written in 15.10.
+* `ControlRoom.savers: tuple[Saver, ...]`, `Saver(key, title, figure, bytes, action)`, the largest first:
+  `idle_sessions` (action `sessions`), `leftovers` (action `stop_all`), `helpers`, `app:<key>` for another
+  app holding 4 GB or more, `system:<name>` for a row of `system_big`. A saver with no action is a fact the
+  person acts on elsewhere. The notice is the existing `capacity_notifications_enabled`; the widget shows its
+  switch.
+
+### 15.8 The view (decided on rendered pictures, 5 December 2026)
+
+Three directions were drawn with the panel's own drawing code from this Mac's data and judged on 35 pictures each by
+three judges (the owner, a visual designer, the person blamed when a click loses work). Totals: Tiles 136, Free up
+134, Rows 120; two judges ranked Free up first, one Tiles. The build takes Tiles' answer and pages, Free up's action
+cards and Rows' quiet risky moves (`.research/build/widget-design-decision.md`, with the pictures).
+
+* **Overview.** The answer card: a large figure in the state's colour (`+4`, `No`, `-` when unknown) beside the verdict
+  words (`Room for N more`, `Tight, room for N`, `Full`, `Not now`) and at most two reasons; a memory bar of measured
+  parts (sessions, other apps with AI tools, everything else, free) against a tick at the RAM, with its key; the
+  compressed-memory line from 80%. `Memory you can get back`: the idle sessions that can be ended, each with `End…`,
+  what was left behind with `Stop…`, the gain, how far it goes when more is claimed than the RAM holds, and the biggest
+  holder as text. `Disk you can get back`: the safe group's size with its one filled button and a chevron to the rest;
+  it folds to one line while the machine half says no. A pages row: `Sessions N`, `Worktrees N`, `Memory`.
+* **Pages**, each with a back pill and a one-line answer: Sessions (grouped by what a person can do, `End…` only where
+  `can_end`, the Left behind card below); Worktrees (the groups `Can go`, `Made by you or Codex`, `Hold local files`,
+  `Hold work`, `Stay`, with count, size and plain line; only `Can go` has a button here); one page per group (rows
+  largest first; the yours and local moves are quiet buttons at the end of their own page; each work row has its own
+  `Move…`); Memory (the bar, swap, the compressed-memory bar marked at 80% and 90%, the one sentence about claimed
+  memory, holders with system processes in plain words and no action, the savers that act, the heavy-check queue,
+  the notice switch, Activity Monitor).
+* **One filled button per screen**, only for the safe group. A running batch replaces its group's button with progress
+  and Stop and dims every other move. Every page fits 760 pt in every state by folding, never by shrinking.
+* **Local file names on rows.** A local or work row says what it keeps (`keeps .env, media and 2 more`): at most three
+  last path parts, cut at 32 characters. This widens 15.2, which kept them to a folder's sheet and `why`: a person
+  deciding on a group needs to see what is in it, and the names are file names of the kind the rows already show for
+  folders. They still reach no log line, notification or JSON.
+* **Sizes** always read `at least X` (14.7): a size counts only the files that folder alone holds.
+
+### 15.10 As built: the data and the actions (5 December 2026)
+
+Three lanes built 15.2 to 15.7 on disjoint files (126 new tests; 124 planted bugs, each killed by a test) and were
+joined on one branch. What differs from the text above, and why:
+
+* **The move.** `trash(token, *, engine, allow=None, ...)`: with no `allow` it keeps 14.5's rule exactly (all ten
+  rules), so a bare call never moves more than it did; an explicit `allow` uses the tier. `TrashAsk` defaults to
+  `allow=("safe",)` as written. A fourth worker command, `worktree_trash_stop` (payload `None`), ends a batch after
+  the folder in hand. A row with no tier says why it is kept with the code of the 15.2 line that keeps it (a
+  hand-made locked folder says `locked`, not `maker`), and an offer also needs the branch and the ignored-list
+  reads to have succeeded. `TRASH_REFUSALS` gained `tier_changed` at the end.
+* **Verdicts and sizes.** Every row in `merged`, `unmerged`, `changes` or `only_here` is judged, clean rows first.
+  An offered row is judged again after 600 s, a row that offers nothing after six hours (`VERDICT_RECHECK_SECONDS
+  = 21600`): measured read-only on this Mac with the joined build, the first full read judged 69 rows in 388 s and
+  214 s of CPU (each judge walks its whole folder), and every later slice with nothing changed took 0.0 s. Sizes
+  are walked by `WorktreeEngine.walk_sizes(budget_seconds)`, paced by the job (2 s in any 10 s, none while
+  Capacity is critical or swapping); the cache key is a 16-hex hash of the row's key without the default branch's
+  tip, so a commit on main walks nothing again. `worktree_sizes.json` is ignored by git, removed by uninstall
+  and refused by the packaging leak guard.
+* **The memory limit.** `STATE_PRECEDENCE` is critical, swapping, wall, heat, cpu, few_left (the wall after
+  swapping, whose answer is no while the wall's is tight). An unread share counts as below the line for clearing,
+  after the same 120 s window. Percentages are rounded down everywhere (89.9% is drawn 89%). The answer reads
+  the share before the state: from 0.90 it says `memory_wall` even though the state is critical too; a critical
+  state the wall did not cause keeps `memory_critical`. Replayed read-only on the Mac-load recorder's file of
+  4 December (128 rows with the counters, 22:54 to 23:59 UTC, share up to 95.3%) through the engine's own windows:
+  critical by the wall entered once (23:02:17Z to 23:07:18Z), `wall` twice (15.0 and 5.5 minutes); 27.6 minutes of
+  5 December (share 12 to 42%) entered neither. `system_big`: one `top -l 1 -o mem -n 30` measured at 1.86 and
+  2.06 s wall and 1.68 and 1.90 s of CPU (load 13 to 39), every 300 s from the panel's second pass; after two failed
+  or slow calls the list is empty with a note. It overlaps the ps-based `(resident)` rows: a surface draws one.
+* **Ending a session.** Identity needs the registry's own `procStart`, not a start lent by Capacity for the same
+  pid. `end()` takes `now=` for tests and the CLI. A refused or failed end is told with the existing `Could not stop`
+  marker so the refused-Stop path replaces and expires it. Notes: `out of credits`, `a shell runs`, `a helper
+  session`, `not read`. Run end to end on a throwaway interactive session the harness started itself
+  (`.research/build/session_end_harness.py`): refused with a wrong start time, refused for a process that is not a
+  session, refused while idle under 15 minutes, then after 15 minutes of idle sent, exited with 143 within 10 s,
+  children gone, transcript intact: 10 of 10.
+* **Savers.** `leftovers` counts every leftover; `Stop all` stops the proven ones only, so a surface opens the list
+  from this saver rather than stopping everything. The JSON carries key, title, bytes and action.
+* **Checked with the real Trash on throwaway repositories:** `trash_harness.py` 24 of 24, `trash_job_harness.py`
+  20 of 20, and `trash_tier_harness.py` 32 of 32 (every tier moved by its own ask and refused by the default one,
+  `work` only alone, every folder put back with its files, nothing pruned, no branch touched).
+
+### 15.11 What the two reviews and the re-read changed (5 December 2026)
+
+Two five-dimension reviews with adversarial verification, then one focused re-read of every fix:
+
+* **The data and the actions** (7,277 lines): approved with notes, 0 MUST, 4 SHOULD, 10 CONSIDER, 4 refuted. Fixed:
+  the menu's old batch (a bare tuple of offered tokens) had reached the move as `allow=("safe",)`, which does not
+  read rule 5, so a folder the sheet called merged could move after a fresh read where it no longer was; a bare
+  tuple now keeps 14.5's rule. `End` was offered with a start rebuilt from the registry's whole second, which every
+  end refused with a false reason; it now needs a start read from the process table. `bswap worktrees` walked every
+  folder's size before it asked; it now loads the panel's size file and walks only within its wait, only the chosen
+  group for `--tier`. A commit on main judged every row of the repository again; a verdict that offers nothing is
+  now kept without the default branch's tip. Plus the ten smaller points (the one-folder question says when the
+  branch could not be read; one token pattern; `allowed_tiers` public; a name printed cut still ends its session;
+  missing tests).
+* **The widget and its wiring** (5,728 lines): approved with notes, 0 MUST, 11 SHOULD, 10 CONSIDER, 5 refuted.
+  Fixed: the view remembered a move's group on the click, before the sheet was answered, so a declined ask placed a
+  later batch under the wrong group; the batch's group and folders now travel in the snapshot (`moving_tier`,
+  `last_batch`, `last_batch_tier`), set by the job. The tab read an unread queue as `not installed`; it uses the
+  queue module's own words (`not read`). The native menu kept its own copies of the tab's words and answer; it uses
+  the tab's. The sessions page rebuilt its card once per fold candidate; it folds by arithmetic. The queue reader
+  sorted every name of a folder anyone can write before its cap; a flooded lane now reads as not read.
+* **The re-read** closed 31 of 36 routes outright and 5 in part (each part either fixed or dismissed with its
+  reason checked), and found three new problems in the fixes, all fixed with a test each: after a batch every slice
+  was published (the job keyed the raw slice against the stamped one); the CLI's closing read had no budget and
+  called a complete read partial; three page-head keys repeated on every page and broke the whole-panel unique-key
+  checks. Dismissed with their reasons: an unreadable session folder still reads as an empty registry (it fails
+  safe; older than this wave; changed in wave 4b, 16.7: a sessions folder that cannot be listed is now one unreadable
+record, and every hold counts it as a live follower), and a dirty folder whose ignored list timed out does not say so (the verdict has no
+  field for it; the move takes the folder whole and Put back restores it); a second size helper in the themes
+  (`_wt_sized` beside `wt_size_of`) gives the same sums; and the overview's own fold loop is not bounded by a test
+  (the whole tab measured 9.1 to 10.0 ms a rebuild, median of 5, at a load of 20 to 26).
+
+### 15.9 Not in this wave
+
+Forgetting git's record of a folder that is gone; ending several sessions at once or by age; bringing a
+session's terminal to the front; any prune. (The heavy-check queue's row is in: the home session gave its read-only
+contract during the build, and `heavy_queue.py` reads the folder without ever writing there; `not installed` until its
+tool is.)
+
+## 16. Wave 4: a gate for new agents, and Quit or Restart for the big apps (5 December 2026)
+
+The owner chose four things after wave 3: check the widget on the real screen, gate new agents on memory, review the
+ownership work another tool put on main, and add Quit and Restart for the apps that hold the most memory. This section
+is the contract of the two builds. Measured at 11:56 UTC on 5 December: 67 GB claimed against 48 GB of RAM, swap 15.5 GB;
+Dia 35.4 GB in 82 processes, ChatGPT / Codex 7.9 GB in 93, WindowServer 6.4 GB, all Claude sessions 6.3 GB in 21,
+the container VM 4.5 GB in 11, Antigravity 3.6 GB in 23. The apps, not the sessions, hold the memory.
+
+### 16.1 The answer for agents: `room.json` and `bswap room`
+
+* The worker writes `WIDGET_HOME/room.json` after every Capacity pass that built a control room: written to a temporary
+  file beside it and renamed (never half-written), mode 0600. Schema `bswap.room/1`:
+  `{"schema", "written_at", "read_at", "verdict", "machine", "quota", "reasons", "headroom", "wall_pct",
+  "sessions", "helpers", "queue": {"running", "waiting"} | null}`. Counts and words of the answer only: no name, no
+  path, no session id, no account. `written_at` is the wall clock of the write; `read_at` the Capacity reading's.
+* `bswap room [--json] [--wait SECONDS] [--max-age SECONDS]` reads it. A file older than `--max-age` (default 60 s)
+  or missing reads as unknown, never as yes. `--wait` re-reads every 5 s until the machine half is not `no` or the
+  time is up. Exit status: 0 yes, 2 tight, 3 no, 4 unknown. It never starts a Capacity pass of its own.
+
+### 16.2 The gate: `tools/agent_memory_gate.py`
+
+A Claude Code PreToolUse hook for the tools `Agent`, `Task` and `Workflow`, shipped in the repository and run from the
+live install (`~/.claude/cc-usage-widget/tools/agent_memory_gate.py`). Standard library only.
+
+* It reads `room.json` (the path may be set with `AMG_ROOM`). Missing, unreadable, malformed, or older than 60 s:
+  the call goes on, silently. The machine half not `no`: the call goes on, silently.
+* The machine half `no`: it waits, re-reading every 5 s with up to 2 s of random spread, for at most `AMG_WAIT_S`
+  seconds (default 90). When the answer stops being `no` the call goes on, with one line of `additionalContext` saying
+  how long it waited and why. When the time is up the call still goes on, with `additionalContext` saying the Mac is
+  still full, the reason in the answer's own words, and that starting fewer agents helps. **It never denies a call
+  and never waits past its bound**: a gate that blocked would stall every swarm on the Mac.
+* Off: the file `~/.claude/state/agent-memory-gate/OFF` or `AMG_OFF=1`. One line per wait to
+  `~/.claude/state/agent-memory-gate/log.jsonl` (mode 0600): the time, the seconds waited, the outcome, the reason
+  code. No prompt text, no tool input, no name.
+* Installed by the integrator in `~/.claude/settings.json` with `timeout: 120`, behind `test -f <file> || exit 0` so
+  that a removed install never fails a call.
+
+### 16.3 Quit and Restart for the big apps: `cc_usage_widget/apps.py`
+
+* **Which apps.** From the Capacity reading's `tools` and `other_apps` with a footprint of 1 GiB or more, each matched
+  to a running macOS app (a bundle with a regular activation policy) through a seam that lists running apps:
+  bundle id, process id, launch time, name, bundle path. Never offered: an app that hosts a live Claude Code or Codex
+  session (an app process is an ancestor of a session root: Terminal, iTerm, Warp, Ghostty, VS Code, Cursor, the
+  Claude desktop app when it does), Finder, the Dock, any system process, and the panel itself. An app whose
+  identity is not read is not offered.
+* **Quit.** A polite quit (`NSRunningApplication.terminate`): the app may ask to save or say no. Never a force quit.
+  Outcomes `sent`, `refused`, `suppressed`, `failed`; refusals `gone`, `changed` (another process or launch time),
+  `hosts_session`, `not_offered`. Under the test switch nothing is sent.
+* **Restart.** The same quit, then up to 60 s for the app to exit, then it is opened again by its bundle id. If it has
+  not exited by then, nothing is opened and the person is told it may be asking to save. Whether it reopens its
+  windows is the app's own setting: the sheet never promises it.
+* **Container VM.** Its app (Docker Desktop or OrbStack) is offered; the sheet says its containers stop and start
+  again only if their restart policy says so.
+* **History.** For each offered app the panel keeps one point a minute (the highest footprint of that minute) for six
+  hours, in memory only.
+* **Names.** `apps.AppOffer(key, title, bundle_id, pid, launched_at, footprint, procs, can_quit, can_restart, note,
+  history)`; `UiSnapshot.apps: tuple[AppOffer, ...]` (last field); worker commands `app_quit` and `app_restart`
+  with payload `(bundle_id, pid, launched_at)`; `ThemeActions.app_quit(offer)` and `app_restart(offer)`;
+  `themes.app_quit_sheet(offer)` and `app_restart_sheet(offer)`; `bswap apps`, `bswap apps quit|restart <name>`
+  (asks `[y/N]` on a terminal, no `--yes`).
+* **Drawn** on the Memory page only: each holder that is offered gets a quiet `Quit…` and `Restart…` and a six-hour
+  line of its memory. The overview keeps its one line (`Holding most: Dia 35.4 GB`). One filled button per screen
+  still holds.
+
+### 16.4 Not in this wave
+
+Closing a browser's tabs, capping the container VM's memory, ending several apps at once, anything that runs without
+the person's yes.
+
+### 16.5 As built (the wave-4 join, 5 December 2026)
+
+What the lanes and the join settled beyond 16.1 to 16.3. Each point is held by a test.
+
+* **`bswap room`** exits by the machine half (0 yes, 2 tight, 3 no, 4 unknown): `--wait` waits on that half, and an
+  agent shares its parent's account. A usage error exits 1, since 2 means tight here. `--wait` takes 0 to 3600 s and
+  `--max-age` 1 to 86400 s. It prints no update notice: agents poll it.
+* **The gate** prints no `permissionDecision` at all, only `additionalContext` after it waited. An `allow` would
+  skip the person's own permission prompt for that Agent or Workflow call (found at the join; the lane had followed
+  16.2's word "allow"). `AMG_WAIT_S` is clamped to 0 to 100 s, under the hook's 120 s timeout. `AMG_STATE_DIR`
+  moves the off file and the log for tests. The default answer file is the install's `room.json`; `AMG_ROOM`
+  overrides it. An answer that becomes missing or stale mid-wait ends the wait (outcome `unread`). Log lines hold
+  `at`, `waited_s`, `outcome`, `reason` and `subagent`, never tool input. `package.sh` ships `tools/` when present.
+* **Apps hosting a session.** Session roots are the registry's sessions and every Claude Code or Codex CLI process,
+  plus a codex binary inside an app bundle **while it runs a process of its own**. Seen live: ChatGPT's codex ran a
+  second codex with zsh, Python, node and 19 railway processes, and the lane's first rule (an in-bundle codex is
+  never a session) offered ChatGPT for Quit. Terminals (Terminal, iTerm2, Warp, Ghostty, kitty, Alacritty,
+  WezTerm) are never offered: a session in iTerm need not descend from the app. A root process's parent the kernel
+  will not give is read with one `ps` call.
+* **Matching.** The container VM's app is matched by bundle name (Docker, Docker Desktop, OrbStack); when that app
+  also has its own row, only the first row carries the buttons. A launch time AppKit does not know (Docker Desktop
+  has none) is the kernel's process start.
+* **Restart** waits up to 60 s for the exit on its own thread; an app still running then, or one that does not
+  reopen, ends as `failed` (`quit_sent`, `reopened` say which). A second restart while one runs is refused as busy.
+  `quit()` and `restart()` also take `hosts`, `panel_pid` and `wait_seconds`; `offers()` takes the host pids from
+  `session_hosts()`, plus `parent_of` and `panel_pid`.
+* **Drawn.** Quit… then Restart…, the Restart… pill at the right edge. Every holder row keeps its figure left of
+  the widest row's pills, so the figures stay one column, and a row with neither button draws a few words of why
+  there (`apps.short_note`: "session inside", "part of macOS", "a terminal"). The six-hour line has no label of its
+  own: the section head reads "memory, last 6 h" while a line is drawn, each line's tooltip gives its span, points,
+  low, high and latest, and it is drawn in the "Other apps" colour, never the accent. A minute not read splits a
+  line. A holder row's figure may use the room a short title leaves (the queue line "3 running, 0 waiting" was cut
+  at a fixed 110 pt on the real screen).
+
+### 16.6 After the review of wave 4 (5 December 2026)
+
+The review (0 MUST, 5 SHOULD, 12 CONSIDER) and a re-read of the ownership fixes settled these. Each is held by a test.
+
+* **An offer's figure is what its quit reaches.** With the process table, an offer's footprint and procs are the app's
+  own tree (its pid and every descendant, summed from each process's footprint; a process whose memory cannot be read
+  adds nothing and is not counted). Only `container_vm` keeps its group's figure: the VM is launched by launchd for the
+  app, not a descendant. A matched app whose tree is under 1 GiB, or cannot be read, gets no offer. The holder row
+  still draws the Capacity group's figure; the sheet says what the quit reaches.
+* **Cost.** The worker keeps one process table for the apps (built once) and reads the session hosts only when a group
+  of 1 GiB or more names a running app, and at most once a minute for the drawing. Quit and Restart read the hosts
+  fresh right before anything is sent, so a minute-old drawing never lets a send through. Measured on this Mac over
+  20 calls: 23.9 ms median per pass before, 1.8 ms on a pass that reuses the hosts, 21.6 ms on one that reads them.
+* **One rule each.** `apps.valid_bundle_id` (fullmatch) and `apps.as_identity` (a launch time that is not finite is
+  refused) serve the engine, the opener and the worker's payload check. `bswap apps quit|restart <name>` acts on the
+  one same-titled offer that allows the verb and refuses as ambiguous only when several do; its fresh hosts come from
+  the process table and the fleet rows alone. The archive upgrade (`_TARBALL_SYNC_ITEMS`) copies `tools/`.
+* **Drawn.** The column right of the holder figures is the widest of the row pills and the rows' short reasons, so a
+  page with no button still says why. The click map and the tooltips follow `APP_QUIT_LABEL` and `APP_RESTART_LABEL`.
+  One control room is built per Capacity pass, for the publish and `room.json` alike. The gate's freshness constants
+  (`MAX_AGE_S`, `FUTURE_SLACK_S`, `VERDICTS`, `READ_MAX_BYTES`) are pinned to `room.py`'s by a test.
+* **Ownership, from the re-read.** `accounts.follower_dialog_off` is the one proof that a follower will not be asked
+  when the default login moves: its registry version honours `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` AND that pid's own
+  start-up environment carries the variable (E8). The panel's alert and the CLI's rotation refusal both use it. A
+  follower at a permission prompt holds the compaction switch however long it has waited; only `busy` records take
+  the Thinking Guard's 5-minute freshness rule. The CLI hands `fleet.unreadable_records` to `fleet.followers_by_owner`
+  like the panel: one parser for the note, one restore rule.
+* **Left as written, with the reason.** The CLI judges dialog-off support by the installed Claude Code (will a session
+  it launches now honour the variable), the panel by each follower's recorded version (does this running session):
+  two questions, one gate function. `app.py` keeps using two private names of `apps` (one package, no behaviour at
+  stake). Six CONSIDER-level points of the re-read were listed for the owner in the build notes, not fixed in this
+wave; wave 4b fixed all six (16.7).
+
+### 16.7 Wave 4b (5 December 2026, live as 789e57e)
+
+The six CONSIDER points of the ownership re-read, and the same defects wherever else they occurred.
+
+* **An unreadable registry holds every switch.** `fleet.read_registry` lists the folder with `os.scandir`: a sessions
+  folder that exists but cannot be listed is one unreadable record (a missing folder is still no sessions). The
+  compaction hold, the default-login rotation under followers, the Thinking Guard and the armed turn-boundary switch
+  all count an unreadable record as a live, busy follower; the armed switch does not even run the tick under one.
+* **A scan that read nothing is unknown.** `bswap roi`, `bswap dashboard` and the panel's ownership re-read count say
+  unknown (the dashboard leaves the row out) when the crossings scanner read no transcript, never a 0.
+* **The command line.** `/handoff` outside git writes `~/.claude/handoffs/belkins-handoff-<session id>-<time>.md`, and
+  `bswap handoff <id>` finds that note by its exact id (the git folder first); `--install-skill` replaces this tool's
+  own two earlier skill texts (matched by SHA-256) and still refuses any other file; `bswap fix-thinking` labels an
+  owner guessed from the newest transcript "(guess)" and pins nothing from it; `bswap claude` refuses with exit 1 when
+  no seat qualifies, no default login is known and no slot was named, instead of launching on slot 1.
+* Checked: suite 102 modules / 2,008 tests and CI mirror 102 / 2,001, 0 failed; 39 planted bugs, each caught by its
+  own test (24 + 11 in the lanes, 4 at the join).
+
+### 16.8 Leftover Stop and live Codex or Gemini work (5 December 2026)
+
+Found by Codex in the "what is left to build" check and confirmed by a fixture run of the engine: the never row of
+section 12.3 knew Claude Code, terminals and shared daemons only, so a detached Codex run got a Stop pill whose Force
+stop would have ended live Codex work. The leftover rules now follow app Quit's (16.5). A Codex or Gemini command-line
+session (the binary, or a runtime running its script, outside an app bundle) is a session wherever it sits in a tree:
+at the root it refuses as `session_root`, below it the tree refuses as `in_use_below`. The codex or gemini binary
+inside an app bundle counts only while it runs a process of its own; an idle app engine does not take a tree out.
+No such tree existed on this Mac when it was checked.

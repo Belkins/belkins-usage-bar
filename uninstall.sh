@@ -96,6 +96,8 @@ rm -f \
     "$HERE/.bswap_last_switch.json" \
     "$HERE/.widget_wake.json" \
     "$HERE/attribution.json" \
+    "$HERE/worktree_sizes.json" \
+    "$HERE/room.json" \
     "$HERE/audit_state.json" \
     "$HERE/notify_state.json" \
     "$HERE/dashboard.html" \

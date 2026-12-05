@@ -385,7 +385,9 @@ def test_the_modules_import_bare_with_warnings_as_errors() -> None:
         "import sys\n"
         "sys.modules['claude_swap'] = None\n"
         "sys.modules['rumps'] = None\n"
-        "from cc_usage_widget import capacity, capacity_stop, procs\n"
+        "from cc_usage_widget import apps, capacity, capacity_stop, heavy_queue, procs, room, session_end\n"
+        "assert 'AppKit' not in sys.modules and 'objc' not in sys.modules, 'apps loaded AppKit at import'\n"
+        "assert 'cc_usage_widget.app' not in sys.modules, 'an engine module pulled in the app'\n"
         "print('ok', capacity.STATE_PRECEDENCE[0])\n"
     )
     done = subprocess.run(

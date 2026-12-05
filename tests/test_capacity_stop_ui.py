@@ -234,7 +234,7 @@ def test_an_attention_leftover_raises_the_alert_surfaces() -> None:
         assert [r.leftover for r in view.card_rows() if r.group == "leftovers"] == [left], view.card_rows()
         assert view.card_heading == "Left behind", view.card_heading
         drawn, _block = _strip_text(_snap(_cap(left)))
-        assert any(t.startswith(f"Mac +4 · {left.label} · {word}") for t in drawn), drawn
+        assert any(t.startswith(f"Mac · 4 slots · {left.label} · {word}") for t in drawn), drawn
         assert "calm" not in drawn, drawn
     two = themes.capacity_view(_cap(PROVEN, LIKELY))
     assert two.alert_line == "node vitest · left behind · +1 more", two.alert_line

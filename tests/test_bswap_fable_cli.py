@@ -772,7 +772,7 @@ def test_bswap_sessions_surfaces_latched_resume_and_never_restores_non_fable() -
             out = _plain(buf.getvalue())
             assert rc == 0, out
             assert "⚡ LATCHED (credits)" in out, out
-            assert "cd /work/crm && claude --resume abc-latched-77" in out, out
+            assert "cd /work/crm && bswap claude 2 -- --resume abc-latched-77" in out, out
             assert "Fable Guard skipped restoring onto non-Fable seat(s): #4 (work1)" in out, out
             assert "restore Slot #4" not in out, out
             assert not (env.backup_dir / "settings.json").exists(), "Read-only sessions must not write settings.json"

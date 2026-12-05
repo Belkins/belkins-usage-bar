@@ -315,6 +315,44 @@ def test_a_tree_with_something_in_use_under_it_is_never_a_leftover() -> None:
     assert late.judge(600).refusal == "in_use_below", late.judge(600)
 
 
+def test_a_tree_holding_live_codex_or_gemini_work_is_never_a_leftover() -> None:
+    """Found by Codex on 5 Dec 2026 and confirmed by a fixture run of this engine: the never row
+    knew Claude Code, terminals and shared daemons only, so a detached Codex run got a Stop pill
+    whose Force stop would have ended live Codex work. The leftover rules now follow app Quit's
+    (SPEC 16.5): a Codex or Gemini command-line session is a session wherever it sits, the root
+    included; the codex inside an app bundle only while it runs a process of its own."""
+    codex_cli = "/opt/homebrew/bin/codex"
+    codex_app = "/Applications/Codex.app/Contents/Resources/codex"
+    codex_js = "/opt/node/lib/node_modules/@openai/codex/bin/codex.js"
+    gemini_js = "/opt/node/lib/node_modules/@google/gemini-cli/bundle/gemini.js"
+
+    def tree(under: dict[int, dict[str, Any]] | None = None, **root: Any) -> dict[int, dict[str, Any]]:
+        return {PANEL: _panel(), 600: _left(mb=300, **root),
+                601: _row(600, 200, ("node", "/work/orbit/worker.js"), NODE), **(under or {})}
+
+    below = {
+        "a codex CLI under the runner": {610: _row(601, 400, ("codex", "exec", "fix the build"), codex_cli)},
+        "node running codex.js under the runner": {610: _row(601, 400, ("node", codex_js, "exec"), NODE)},
+        "an app's codex that runs a shell": {
+            610: _row(601, 300, ("codex", "app-server"), codex_app), 611: _row(610, 5, ("/bin/zsh", "-c", "pytest"), "/bin/zsh")},
+        "a gemini CLI under the runner": {610: _row(601, 300, ("node", gemini_js), NODE)},
+    }
+    for name, under in below.items():
+        mac = Mac(tree(under))
+        snap = mac.step(0)
+        assert 600 not in mac.by_pid(snap), (name, snap.leftovers)
+        verdict = mac.judge(600)
+        assert (verdict.stoppable, verdict.refusal) == (False, "in_use_below"), (name, verdict)
+    # The npm wrapper at the root itself: a session's root, never a leftover.
+    wrapper = Mac(tree(argv=("node", codex_js, "exec", "--full-auto")))
+    assert 600 not in wrapper.by_pid(wrapper.step(0))
+    assert wrapper.judge(600).refusal == "session_root", wrapper.judge(600)
+    # An app's codex that runs nothing of its own is that app's idle engine: the tree stays a leftover.
+    idle = Mac(tree({610: _row(601, 300, ("codex", "app-server"), codex_app)}))
+    assert [l.pid for l in idle.step(0).leftovers] == [600], "an idle app engine took the tree out"
+    assert idle.judge(600).stoppable, idle.judge(600)
+
+
 def test_the_one_gigabyte_line_is_held_for_every_class() -> None:
     """``Leftover.heavy`` is what the notification keys on (SPEC 12.8): 1 GB or more, held
     while the tree keeps 90% of that. It was the big class's own latch only, so a proven tree

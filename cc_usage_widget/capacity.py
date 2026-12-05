@@ -2,9 +2,10 @@
 
 The design record is ``SPEC-CAPACITY.md``. This module is the engine: pure over
 a :class:`~cc_usage_widget.procs.ProcTable`, the fleet's session rows and its
-own previous pass. It touches no file, and the only process it starts is the
-one ``ps`` call a minute of :class:`ForeignScan`, when the live panel gives it a
-runner (SPEC-CAPACITY 13.10).
+own previous pass. It touches no file, and the only processes it starts are the
+one ``ps`` call a minute of :class:`ForeignScan` (SPEC-CAPACITY 13.10) and the one
+``top`` call in five minutes of :class:`SystemBigScan`, on its own thread (15.7),
+when the live panel gives them a runner.
 
 What every caller may rely on (the contract the menu, the CLI and the worker
 are written against):
@@ -41,6 +42,7 @@ from .procs import (
     PRESSURE_NORMAL,
     PRESSURE_WARNING,
     PS_FOREIGN_ARGV,
+    TOP_SYSTEM_BIG_ARGV,
     HostSample,
     ProcInfo,
     ProcTable,
@@ -59,15 +61,24 @@ STATE_SWAPPING = "swapping"
 STATE_CRITICAL = "critical"
 STATE_HEAT = "heat"
 STATE_CPU = "cpu"
+STATE_WALL = "wall"
+"""Compressed memory is near the most macOS allows (SPEC-CAPACITY 15.7): a soft state from
+:data:`WALL_NEAR`. At :data:`WALL_AT` the state is :data:`STATE_CRITICAL` instead."""
 
 STATE_PRECEDENCE: tuple[str, ...] = (
     STATE_CRITICAL,
     STATE_SWAPPING,
+    STATE_WALL,
     STATE_HEAT,
     STATE_CPU,
     STATE_FEW_LEFT,
 )
-"""When several states hold, the one shown is the first of these (SPEC 3.2)."""
+"""When several states hold, the one shown is the first of these (SPEC 3.2).
+
+The wall comes after swapping and before heat (SPEC-CAPACITY 15.7): the answer of 13.4 is
+``no`` while the Mac swaps and only ``tight`` near the wall, so the state shown first is the
+one with the harder answer; and of the tight states the wall is the one tied to macOS ending
+processes, so it is shown before heat, CPU and few left."""
 
 STATE_SEVERITY: Mapping[str, str] = {
     STATE_CALM: "ok",
@@ -75,6 +86,7 @@ STATE_SEVERITY: Mapping[str, str] = {
     STATE_SWAPPING: "warn",
     STATE_HEAT: "warn",
     STATE_CPU: "warn",
+    STATE_WALL: "warn",
     STATE_CRITICAL: "crit",
 }
 """``ok`` / ``warn`` / ``crit``: the three buckets ``render.severity`` already colours."""
@@ -86,7 +98,32 @@ STATE_WORDS: Mapping[str, str] = {
     STATE_CRITICAL: "memory critical",
     STATE_HEAT: "running hot",
     STATE_CPU: "CPU saturated",
+    STATE_WALL: "near the memory limit",
 }
+
+WALL_NEAR = 0.80
+"""From this share of the compressor's limit the soft state :data:`STATE_WALL` holds."""
+WALL_AT = 0.90
+"""From this share the state is critical. On 4 December 2026 the Mac read 93.5 to 94.4% at
+its peak, the evening macOS ended 4,259 processes when that store ran out (SPEC-CAPACITY 15.1)."""
+
+
+def wall_share(machine: "Machine | None") -> float | None:
+    """How full the compressor's store is, from 0 to 1, or ``None`` when either counter is
+    unread (the panel then claims nothing). A reading above the limit is 1: the store is
+    full, and no share above it means more."""
+    if machine is None:
+        return None
+    used, limit = machine.wall_used, machine.wall_limit
+    if used is None or limit is None or limit <= 0 or used < 0:
+        return None
+    return min(1.0, used / limit)
+
+
+def wall_pct(share: float) -> int:
+    """The share as a whole percent, rounded DOWN: 89.6% is drawn 89, never 90, so the
+    figure a person reads never crosses a line the state has not crossed."""
+    return int(share * 100)
 
 RULE_FAST = "fast"
 RULE_STUCK = "stuck"
@@ -391,6 +428,24 @@ class Machine:
     thermal: str = "unknown"
     disk_free: int = 0
     disk_total: int = 0
+    wall_used: int | None = None
+    """Compressor segments in use; ``None`` on a Mac that lacks the counter (SPEC-CAPACITY 15.7)."""
+    wall_limit: int | None = None
+    """The most segments macOS allows before it ends processes; ``None`` when unread or zero."""
+
+
+@dataclass(frozen=True)
+class SystemProc:
+    """A process of root or of another user holding 1 GB or more, which libproc cannot read
+    (SPEC-CAPACITY 15.7). Read by ``top``: its name is the kernel's short name (at most 16
+    characters), never a command line. Sizes are bytes."""
+
+    name: str
+    footprint: int
+    """``top``'s MEM column: the footprint, compressed pages counted at their size before."""
+    compressed: int
+    """``top``'s CMPRS column: the part of it the compressor holds."""
+    pid: int = 0
 
 
 @dataclass(frozen=True)
@@ -432,6 +487,10 @@ class CapacitySnapshot:
     (``normal``, ``warning`` or ``critical``; empty when no pass in the window read one).
     The level dips to normal for half a minute at a time on a loaded Mac, so an answer read
     from this pass's level alone would flip with it (SPEC 13.4)."""
+    system_big: tuple[SystemProc, ...] = ()
+    """Processes of root and of other users holding 1 GB or more, the largest first, from
+    the last ``top`` call (at most one in :data:`SYSTEM_BIG_INTERVAL_SECONDS`). Empty until the
+    first call, and when none holds that much."""
 
     @property
     def severity(self) -> str:
@@ -459,6 +518,8 @@ class CapacitySnapshot:
             # "still running" after five seconds) and its size. Its age in the evidence is not:
             # a minute's tick alone is no reason to rebuild the menu.
             tuple((l.pid, l.start_us, l.klass, l.stop_state, _step(l.footprint, GIB // 10)) for l in self.leftovers),
+            None if wall_share(machine) is None else _step(wall_pct(wall_share(machine) or 0.0), 5),
+            tuple((p.name, _step(p.footprint, GIB // 2)) for p in self.system_big[:3]),
         )
 
     def urgent_key(self) -> tuple[Any, ...]:
@@ -1029,9 +1090,11 @@ class CapacityEngine:
         folder_stat: Callable[[str], Any] = os.stat,
         sleep: Callable[[float], None] = time.sleep,
         foreign: "ForeignScan | None" = None,
+        system_big: "SystemBigScan | None" = None,
     ) -> None:
         self._table = table
         self._foreign = foreign
+        self._system_big = system_big
         self._clock = clock
         self._self_pid = os.getpid() if self_pid is None else int(self_pid)
         self._folder_stat = folder_stat
@@ -1050,6 +1113,9 @@ class CapacityEngine:
         self._swap_ring: deque[tuple[float, int]] = deque(maxlen=256)
         self._tick_ring: deque[tuple[float, int, int]] = deque(maxlen=256)
         self._latches = {name: _Latch() for name in STATE_PRECEDENCE}
+        # Critical has two causes with one state: kernel pressure (the latch above) and the
+        # compressor's store at :data:`WALL_AT` of its limit (this one, SPEC-CAPACITY 15.7).
+        self._wall_critical = _Latch()
         self._warn_low = _Since()
         self._normal = _Since()
         self._passes = 0
@@ -1224,6 +1290,14 @@ class CapacityEngine:
             others.extend(foreign_rows)
             if foreign_note:
                 notes.append(foreign_note)
+        system_big: tuple[SystemProc, ...] = ()
+        if self._system_big is not None:
+            # Read from the last ``top`` call, which runs on its own thread at most every
+            # 300 s: this pass never waits for it. The user's own processes that this pass
+            # read are left out, so a process is never listed twice.
+            system_big, big_note = self._system_big.read(now, frozenset(rows))
+            if big_note:
+                notes.append(big_note)
         tools.sort(key=lambda g: -g.footprint)
         others.sort(key=lambda g: -g.footprint)
 
@@ -1249,8 +1323,9 @@ class CapacityEngine:
         pressure = _PRESSURE_WORDS.get(host.pressure, "unknown")
         cpu_busy = self._rate_host_cpu(host)
         growth, idle5, idle_pass = self._host_rings(host, now)
-        states = self._step_states(now, cold, headroom, notify_left, pressure, host, growth, idle5, idle_pass)
-        state = states[0] if states else STATE_CALM
+        wall_used, wall_limit = host.wall_used, host.wall_limit
+        if wall_used is None or wall_limit is None or wall_limit <= 0:
+            wall_used = wall_limit = None  # all or nothing: the panel claims nothing (15.7)
         machine = Machine(
             ram_total=host.ram_total,
             wanted=sum(row.usage.footprint for row in rows.values()),
@@ -1268,12 +1343,17 @@ class CapacityEngine:
             thermal=host.thermal,
             disk_free=host.disk_free,
             disk_total=host.disk_total,
+            wall_used=wall_used,
+            wall_limit=wall_limit,
         )
+        share = wall_share(machine)
+        states = self._step_states(now, cold, headroom, notify_left, pressure, host, growth, idle5, idle_pass, share)
+        state = states[0] if states else STATE_CALM
         # The figure shown (SPEC 12.7) is the lowest reading of the last 180 s, this one included;
         # the states above stepped on this pass's own reading, and the sentence uses the figure shown.
         shown = self._remember_reading(now, headroom)
         pressure_recent = self._remember_pressure(now, machine.pressure)
-        reason = _reason(state, machine, shown, per_session, idle5)
+        reason = _reason(state, machine, shown, per_session, idle5, wall_critical=self._wall_critical.on)
 
         # Leftovers (SPEC 4.5, 12.2, 12.3). Lineage first: who was in which session's tree.
         alive = {pid: info.start_us for pid, info in infos.items()}
@@ -1357,6 +1437,7 @@ class CapacityEngine:
             leftovers=tuple(leftovers),
             headroom_now=headroom,
             pressure_recent=pressure_recent,
+            system_big=system_big,
         )
 
     # -- leftovers, and the re-read before an action (SPEC 4.5, 4.10) ----------------
@@ -1455,6 +1536,21 @@ class CapacityEngine:
         fact.job_read = True
         fact.origin_reads += 1
 
+    @staticmethod
+    def _agent_work(fact: "_Facts") -> str:
+        """``"cli"`` for a Codex or Gemini command-line session (the binary, or a runtime running
+        its script, outside an app bundle), ``"engine"`` for the codex or gemini binary inside an
+        app bundle, ``""`` otherwise. The leftover rules follow app Quit's (SPEC 16.5): a CLI is a
+        session wherever it sits; an app's engine only while it runs a process of its own. Found
+        by Codex on 5 Dec 2026 and confirmed by a fixture run of this engine: a detached Codex run
+        got a Stop pill whose Force stop would have ended live Codex work."""
+        if fact.root_key not in ("chatgpt_codex", "gemini_cli"):
+            return ""
+        path = fact.path or ""
+        if ".app/" in path:
+            return "engine" if os.path.basename(path) in ("codex", "gemini") else ""
+        return "cli"
+
     def _refusal(
         self,
         pid: int,
@@ -1475,6 +1571,9 @@ class CapacityEngine:
         if self._is_panel(pid, infos):
             return REFUSAL_PANEL
         if (pid, start_us) in roots or (fact.claude and not self._claude_above(pid, infos, roots)):
+            return REFUSAL_SESSION_ROOT
+        work = self._agent_work(fact)
+        if work == "cli" or (work == "engine" and any(i.ppid == pid for i in infos.values())):
             return REFUSAL_SESSION_ROOT
         if info.ppid == 1 and self._read_origin(pid, fact, again=True) == ORIGIN_JOB:
             return REFUSAL_LAUNCHD_JOB
@@ -1508,6 +1607,7 @@ class CapacityEngine:
         daemon. An app's own executable does NOT count: a test runner's headless browsers are
         exactly what a leftover tree is made of (E9). *members* lists the root first; the
         root itself has been through the never row already."""
+        tree = {pid for pid, _start in members}
         for member, start_us in members[1:]:
             info = infos.get(member)
             if info is None:
@@ -1516,6 +1616,12 @@ class CapacityEngine:
                 return True
             fact = fact_of(member)
             if fact is not None and (fact.claude or fact.shared):
+                return True
+            # Live Codex or Gemini work (SPEC 16.5): a CLI session, or an app's engine running a
+            # process of its own (one of the tree's members has it as its parent).
+            work = CapacityEngine._agent_work(fact) if fact is not None else ""
+            if work == "cli" or (work == "engine" and any(
+                    (other := infos.get(pid)) is not None and other.ppid == member for pid in tree if pid != member)):
                 return True
         return False
 
@@ -1911,10 +2017,19 @@ class CapacityEngine:
         growth: int,
         idle5: float | None,
         idle_pass: float | None,
+        share: float | None = None,
     ) -> tuple[str, ...]:
         """Every window of the SPEC 3.2 table. ``cold`` is the engine's first pass: with no
         history, a state one reading can show is reported as that reading says (the CLI's
-        one-shot read and the contract rely on it); growth and idle shares need two."""
+        one-shot read and the contract rely on it); growth and idle shares need two.
+
+        The wall (SPEC-CAPACITY 15.7) takes the windows the engine already uses for the same
+        kind of reading: at :data:`WALL_AT` for 30 s it is critical and clears after two
+        minutes below, as pressure does; from :data:`WALL_NEAR` for a minute it is the soft
+        ``wall`` and clears after two minutes below, as heat and few left do. A share that
+        moves around a line therefore raises once and clears once. A share that cannot be
+        read raises nothing, and counts as below: the panel claims nothing it cannot read,
+        and still waits the clear window, so one unread pass does not drop the state."""
         few = self._latches[STATE_FEW_LEFT].step(
             now, headroom <= notify_left, 60.0, headroom >= notify_left + 2, 120.0, cold
         )
@@ -1926,6 +2041,12 @@ class CapacityEngine:
         critical = self._latches[STATE_CRITICAL].step(
             now, pressure == "critical", 30.0, pressure in ("normal", "warning"), 120.0, cold
         )
+        at_wall = self._wall_critical.step(
+            now, share is not None and share >= WALL_AT, 30.0, share is None or share < WALL_AT, 120.0, cold
+        )
+        near_wall = self._latches[STATE_WALL].step(
+            now, share is not None and share >= WALL_NEAR, 60.0, share is None or share < WALL_NEAR, 120.0, cold
+        )
         heat = self._latches[STATE_HEAT].step(
             now, host.thermal in HEAT_RAISE_LEVELS, 60.0, host.thermal in HEAT_CLEAR_LEVELS, 120.0, cold
         )
@@ -1934,8 +2055,9 @@ class CapacityEngine:
             now, saturated, 0.0, idle_pass is not None and idle_pass >= 0.25, 120.0
         )
         holding = {
-            STATE_CRITICAL: critical,
+            STATE_CRITICAL: critical or at_wall,
             STATE_SWAPPING: swapping,
+            STATE_WALL: near_wall,
             STATE_HEAT: heat,
             STATE_CPU: cpu,
             STATE_FEW_LEFT: few,
@@ -2048,15 +2170,183 @@ class ForeignScan:
         return tuple(rows)
 
 
+SYSTEM_BIG_FLOOR = GIB
+"""A process of root or another user is listed in ``system_big`` once ``top`` reads this much."""
+SYSTEM_BIG_INTERVAL_SECONDS = 300.0
+"""At most one ``top`` call in this long: one call cost 1.7 to 1.9 s of CPU on the Mac it was built for (SPEC-CAPACITY 15.10)."""
+SYSTEM_BIG_TIMEOUT_SECONDS = 10.0
+NOTE_SYSTEM_BIG_UNREAD = "the largest processes of other users could not be listed"
+_TOP_SIZE = re.compile(r"^(\d+(?:\.\d+)?)([BKMGT]?)[+-]?$")
+_TOP_UNITS = {"": 1, "B": 1, "K": 1024, "M": MIB, "G": GIB, "T": 1024 * GIB}
+
+
+def parse_top_size(word: str) -> int | None:
+    """Bytes from one of ``top``'s size words (``3789M``, ``0B``, ``12K+``, ``1.5G-``), or
+    ``None`` for a word that is not one. ``top`` marks a figure that grew or shrank since
+    its last sample with a trailing ``+`` or ``-``; the mark is not part of the size."""
+    match = _TOP_SIZE.match(word.strip())
+    if match is None:
+        return None
+    return int(float(match.group(1)) * _TOP_UNITS[match.group(2)])
+
+
+def parse_top(output: Any) -> tuple[SystemProc, ...] | None:
+    """Every row of ``top -stats pid,mem,cmprs,command`` output, the largest first, or ``None``
+    when the output has no header line or any row below it is not one (a call that printed
+    something else is a failed call, never an empty Mac). The command is the kernel's short
+    name, at most 16 characters, and is shown only through :func:`label_for`."""
+    if not isinstance(output, str):
+        return None
+    lines = output.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.split()[:4] == ["PID", "MEM", "CMPRS", "COMMAND"]), None)
+    if start is None:
+        return None
+    rows: list[SystemProc] = []
+    for line in lines[start + 1 :]:
+        if not line.strip():
+            continue
+        parts = line.split(None, 3)
+        if len(parts) != 4 or not parts[0].isdigit():
+            return None
+        footprint, compressed = parse_top_size(parts[1]), parse_top_size(parts[2])
+        if footprint is None or compressed is None:
+            return None
+        name = label_for(None, os.path.basename(parts[3].strip().rstrip("/")))
+        rows.append(SystemProc(name=name, footprint=footprint, compressed=compressed, pid=int(parts[0])))
+    rows.sort(key=lambda r: -r.footprint)
+    return tuple(rows)
+
+
+class SystemBigScan:
+    """The processes of root and other users holding 1 GB or more (SPEC-CAPACITY 15.7).
+
+    One call of *runner* (``runner(argv, timeout) -> output``, raises on failure) at most
+    every :data:`SYSTEM_BIG_INTERVAL_SECONDS`, bounded at :data:`SYSTEM_BIG_TIMEOUT_SECONDS`,
+    started by *start* (a daemon thread by default) so that no pass waits for it and the UI
+    thread never runs it. :meth:`read` answers at once with the last call's rows.
+
+    A call that fails, runs over its bound or prints what :func:`parse_top` refuses leaves
+    the last list in place for one more interval (a busy Mac can miss one call), and the
+    second such call in a row empties it with a note: a list older than that would be a
+    guess. *first_read* is the read on which the first call starts: the panel passes 2, so
+    the panel's launch pass, which already reads every process, does not also start
+    ``top``; the command line passes 1 and waits for the answer with :meth:`wait`."""
+
+    def __init__(
+        self,
+        runner: Callable[[Sequence[str], float], str],
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+        start: Callable[[Callable[[], None]], None] | None = None,
+        first_read: int = 2,
+    ) -> None:
+        self._runner = runner
+        self._monotonic = monotonic
+        self._start = start if start is not None else _start_daemon
+        self._first_read = int(first_read)
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._done.set()
+        self._reads = 0
+        self._at: float | None = None
+        self._running = False
+        self._rows: tuple[SystemProc, ...] = ()
+        self._misses = 0
+
+    def read(self, now: float, skip: frozenset[int] | set[int] = frozenset()) -> tuple[tuple[SystemProc, ...], str]:
+        """``(rows, note)``: rows of 1 GB or more whose pid is not in *skip* (the user's own
+        processes the pass read), and a note once the list was emptied by failed calls.
+        Starts a call when one is due; never waits for it."""
+        with self._lock:
+            self._reads += 1
+            due = (
+                not self._running
+                and self._reads >= self._first_read
+                and (self._at is None or not 0.0 <= now - self._at < SYSTEM_BIG_INTERVAL_SECONDS)
+            )
+            if due:
+                self._at, self._running = now, True
+                self._done.clear()
+        if due:
+            try:
+                self._start(self._call)
+            except Exception:
+                self._finish(None)
+        with self._lock:
+            # Taken after the start: a call that already ended (the command line's) is seen
+            # now, and one still running on its thread leaves the last call's rows.
+            rows, misses = self._rows, self._misses
+        kept = tuple(row for row in rows if row.footprint >= SYSTEM_BIG_FLOOR and row.pid not in skip)
+        return kept, (NOTE_SYSTEM_BIG_UNREAD if misses >= 2 else "")
+
+    def wait(self, timeout: float) -> bool:
+        """Wait up to *timeout* seconds for a running call to end (the command line only)."""
+        return self._done.wait(timeout)
+
+    def _call(self) -> None:
+        started = self._monotonic()
+        try:
+            output = self._runner(TOP_SYSTEM_BIG_ARGV, SYSTEM_BIG_TIMEOUT_SECONDS)
+            rows = None if self._monotonic() - started > SYSTEM_BIG_TIMEOUT_SECONDS else parse_top(output)
+        except Exception:
+            rows = None
+        self._finish(rows)
+
+    def _finish(self, rows: tuple[SystemProc, ...] | None) -> None:
+        with self._lock:
+            if rows is None:
+                self._misses += 1
+                if self._misses >= 2:
+                    self._rows = ()
+            else:
+                self._rows, self._misses = rows, 0
+            self._running = False
+            self._done.set()
+
+
+def _start_daemon(target: Callable[[], None]) -> None:
+    threading.Thread(target=target, name="capacity-top", daemon=True).start()
+
+
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
-def _reason(state: str, machine: Machine, headroom: int, per_session: int, idle5: float | None) -> str:
-    """One plain sentence for the state shown, from figures that were read (never a guess)."""
+def _wall_sentence(machine: Machine, *, reached: bool = False) -> str:
+    """What the wall's share says, in plain words. ``reached``: the critical state is held by
+    the wall's clear window while the share now reads below :data:`WALL_AT`."""
+    share = wall_share(machine)
+    limit = "macOS ends processes at the limit"
+    if reached:
+        now = "it could not be read now" if share is None else f"it is at {wall_pct(share)}% now"
+        return (
+            f"Compressed memory reached {wall_pct(WALL_AT)}% of what macOS allows within the last "
+            f"2 minutes and {now}; {limit}."
+        )
+    if share is None:
+        return f"Compressed memory could not be read; {limit}."
+    return f"Compressed memory is at {wall_pct(share)}% of what macOS allows; {limit}."
+
+
+def _reason(
+    state: str,
+    machine: Machine,
+    headroom: int,
+    per_session: int,
+    idle5: float | None,
+    *,
+    wall_critical: bool = False,
+) -> str:
+    """One plain sentence for the state shown, from figures that were read (never a guess).
+
+    ``wall_critical``: the critical state is held by the wall (SPEC-CAPACITY 15.7). Its
+    sentence wins over the pressure one: it says how near macOS is to ending processes."""
     swap = f"{fmt_gb(machine.swap_used)} in swap"
     room = f"room for {_plural(headroom, 'more session')} of about {fmt_size(per_session)}"
     if state == STATE_CRITICAL:
+        if wall_critical:
+            share = wall_share(machine)
+            return _wall_sentence(machine, reached=share is None or share < WALL_AT)
         if machine.pressure == "critical":
             return f"Memory pressure is critical; {swap}."
         return f"Memory pressure was critical within the last 2 minutes; {swap}."
@@ -2064,6 +2354,8 @@ def _reason(state: str, machine: Machine, headroom: int, per_session: int, idle5
         if machine.swap_growth_10min >= GIB:
             return f"Swap grew {fmt_size(machine.swap_growth_10min)} in the last 10 minutes; {swap}."
         return f"Memory pressure has read warning with {room}; {swap}."
+    if state == STATE_WALL:
+        return _wall_sentence(machine)
     if state == STATE_HEAT:
         if machine.thermal in HEAT_RAISE_LEVELS:
             return f"The Mac is running hot: thermal pressure is {machine.thermal}."
@@ -2096,6 +2388,7 @@ class CapacityMonitor:
         table: ProcTable | None = None,
         clock: Callable[[], float] = time.time,
         foreign_runner: Callable[[Sequence[str], float], str] | None = None,
+        system_big_runner: Callable[[Sequence[str], float], str] | None = None,
     ) -> None:
         self._settings = settings
         self._log = log
@@ -2106,8 +2399,15 @@ class CapacityMonitor:
         runner = foreign_runner if foreign_runner is not None else (
             run_ps if reads_live_processes(self._table) else None)
         foreign = ForeignScan(runner) if runner is not None else None
+        # ``top`` for root's and other users' largest processes follows the same rule, on its
+        # own thread at most every 300 s, starting with the second pass (SPEC-CAPACITY 15.7).
+        big_runner = system_big_runner if system_big_runner is not None else (
+            run_ps if reads_live_processes(self._table) else None)
+        system_big = SystemBigScan(big_runner) if big_runner is not None else None
         self._engine = (
-            CapacityEngine(self._table, clock=clock, foreign=foreign) if self._table is not None else None
+            CapacityEngine(self._table, clock=clock, foreign=foreign, system_big=system_big)
+            if self._table is not None
+            else None
         )
         self._last: CapacitySnapshot | None = None
         self._last_published_at = 0.0
@@ -2181,6 +2481,7 @@ def collect_once(
     self_pid: int | None = None,
     passes: int = 2,
     foreign_runner: Callable[[Sequence[str], float], str] | None = None,
+    system_big_runner: Callable[[Sequence[str], float], str] | None = None,
 ) -> CapacitySnapshot:
     """One snapshot for a process that has no previous pass (the CLI): two passes
     ``cpu_window`` seconds apart, so CPU shares are real rather than empty.
@@ -2194,7 +2495,13 @@ def collect_once(
     Neither form can raise a runaway: every rule needs minutes of history, which only the
     running panel has. Other users' heavy processes are listed with *foreign_runner*, called
     once; without one, with :func:`~cc_usage_widget.procs.run_ps` when *table* is the real
-    process table (``reads_live_processes``), and not at all over a fixture."""
+    process table (``reads_live_processes``), and not at all over a fixture.
+
+    Root's and other users' largest processes (``system_big``) are read only with
+    *system_big_runner* and only in the two-pass form: one ``top`` call, started with the
+    first pass on its own thread and waited for (at most its 10 s bound) before the second,
+    so the half-second CPU window is not added to its cost. There is no default: a command
+    that wants the list passes the runner."""
     source = table if table is not None else default_table()
     if source is None:
         return CapacitySnapshot(
@@ -2204,16 +2511,20 @@ def collect_once(
         )
     runner = foreign_runner if foreign_runner is not None else (
         run_ps if reads_live_processes(source) else None)
+    big = SystemBigScan(system_big_runner, first_read=1) if system_big_runner is not None and passes >= 2 else None
     engine = CapacityEngine(
         source,
         self_pid=self_pid,
         foreign=ForeignScan(runner) if runner is not None else None,
+        system_big=big,
     )
     first = engine.sample(sessions, settings)
     if passes < 2:
         return first
     if cpu_window > 0:
         sleep(cpu_window)
+    if big is not None:
+        big.wait(SYSTEM_BIG_TIMEOUT_SECONDS + 1.0)
     # The first pass exists to rate the CPU. Its headroom reading is half a second old, not
     # history: the figure a command prints is its last reading, and only the running panel
     # has three minutes to take the lowest of (SPEC 12.7).

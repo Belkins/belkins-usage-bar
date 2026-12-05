@@ -134,6 +134,10 @@ from .contracts import (
 try:  # single-sourced wording; a broken accounts.py must not stop app.py importing
     from .accounts import (
         ACCOUNTS_UNAVAILABLE,
+        account_choice_sentence as _account_choice_sentence,
+        account_dialog_off_min_version as _account_dialog_off_min_version,
+        account_dialog_off_supported as _accounts_dialog_off_supported,
+        claude_code_version_tuple as _claude_code_version_tuple,
         fleet_has_fable_accounts as _fleet_has_fable_accounts,
         row_lacks_fable_quota as _row_lacks_fable_quota,
     )
@@ -141,6 +145,12 @@ except Exception:  # pragma: no cover - accounts.py is optional at import time
     ACCOUNTS_UNAVAILABLE = "accounts unavailable"
     _fleet_has_fable_accounts = lambda *_a, **_kw: False  # noqa: E731
     _row_lacks_fable_quota = lambda *_a, **_kw: False  # noqa: E731
+    # Without the one gate there is no version we can vouch for: refuse, never
+    # fall back to a version typed here (SHOULD 5, 5 Dec 2026).
+    _account_choice_sentence = None
+    _account_dialog_off_min_version = lambda: None  # noqa: E731
+    _accounts_dialog_off_supported = lambda *_a, **_kw: False  # noqa: E731
+    _claude_code_version_tuple = lambda *_a, **_kw: None  # noqa: E731
 
 try:  # roadmap 11: a tier LABEL, imported the same optional way
     from .codex_accounts import pricing_tier_note as _pricing_tier_note
@@ -363,6 +373,21 @@ Budgeted against the shape rather than the realised string: with no usable
 reset the tail is empty, and charging its real length would drop the count too
 — making the title with LESS to say the one that says nothing."""
 
+ALERT_ACCOUNT_CHOICE: Final[str] = str(
+    getattr(_contracts_mod, "ALERT_ACCOUNT_CHOICE", "account_choice") or "account_choice"
+)
+"""A live session is holding on Claude Code's "which account?" prompt (ownership
+E3). Read through ``getattr`` so this module imports before ``contracts`` grows
+the constant; the fallback spelling is the one that worker publishes. Always a
+warn, never crit: nothing is exhausted, a person just has to answer."""
+
+ACCOUNT_CHOICE_LINE: Final[str] = (
+    "A session is asking which account to use — send it a message to choose"
+)
+"""Fixed wording for :data:`ALERT_ACCOUNT_CHOICE` on every surface. Upstream's
+line is never echoed: it can name an account or a folder, and neither belongs
+in a menu someone may be screen-sharing (:func:`_alert_of` rewrites it)."""
+
 _TITLE_FLEET_ALERT_KINDS = (ALERT_ALL_EXHAUSTED, ALERT_NO_TARGET)
 """Standing verdicts that make the fleet suffix worth its width even below the
 threshold: the engine has said it cannot move.
@@ -429,38 +454,60 @@ _CMD_CHECK_UPDATE = "check_update"
 _CMD_EXTERNAL_WAKE = "external_wake"
 # SPEC-CAPACITY 14.5. The person has already confirmed on the AppKit thread; the worktrees job
 # judges each folder again at the move. Payloads are tokens (``worktrees.token_for``), never paths:
-_CMD_WORKTREE_TRASH = "worktree_trash"  # payload: tuple[str, ...] of tokens
+_CMD_WORKTREE_TRASH = "worktree_trash"  # payload: worktrees_job.TrashAsk, or tuple[str, ...] of tokens (= 14.5)
 _CMD_WORKTREE_PUT_BACK = "worktree_put_back"  # payload: one token
 _CMD_WORKTREE_REVEAL = "worktree_reveal"  # payload: one token; the job resolves the folder for Finder
+_CMD_WORKTREE_TRASH_STOP = "worktree_trash_stop"  # payload: None; ends a batch after the folder in hand
+_WORKTREE_COMMANDS = (_CMD_WORKTREE_TRASH, _CMD_WORKTREE_PUT_BACK, _CMD_WORKTREE_REVEAL, _CMD_WORKTREE_TRASH_STOP)
+_CMD_SESSION_END = "session_end"  # payload: (pid, start_us) of one idle session (SPEC-CAPACITY 15.6)
+# SPEC-CAPACITY 16.3. The person has already confirmed on the AppKit thread; the worker lists the
+# running apps again and acts only on the same app. Payload: (bundle_id, pid, launched_at):
+_CMD_APP_QUIT = "app_quit"
+_CMD_APP_RESTART = "app_restart"
+_CMD_APP_NEWS = "app_news"
+"""Internal: a restart's thread hands its ``apps.AppResult`` back to the worker through this
+queue, so the worker thread stays the only publisher. Nothing else submits it."""
 _CMD_WORKTREE_NEWS = "worktree_news"
 """Internal: the worktrees job hands a ``worktrees_job.WorktreeNews`` to the worker through this
 queue, so the worker thread stays the only publisher (SPEC 14.6). Nothing else submits it."""
 
-_WORKTREE_TOKEN_RE = re.compile(r"wt:[0-9a-f]{10}")
-"""The shape ``worktrees.token_for`` gives: ``wt:`` and ten hex characters."""
+def _worktree_token_ok(token: Any) -> bool:
+    """Whether *token* has the shape ``worktrees.token_for`` gives, by ``worktrees.TOKEN_RE``:
+    one pattern for the engine, the worker and the command line, so they cannot drift apart.
+    Imported here and not at the top, as every use of ``worktrees`` in this module is."""
+    from .worktrees import TOKEN_RE
+
+    return isinstance(token, str) and TOKEN_RE.fullmatch(token) is not None
 
 
 def _worktree_tokens(name: str, payload: Any) -> tuple[str, ...] | None:
     """The tokens a worktree command carries, or ``None`` when its payload is not the shape
-    promised: a non-empty tuple of tokens for :data:`_CMD_WORKTREE_TRASH`, one token for the
-    other two. A repeated token is acted on once: a second move of one folder is not a
-    second person's yes."""
-    def one(item: Any) -> str | None:
-        return item if isinstance(item, str) and _WORKTREE_TOKEN_RE.fullmatch(item) else None
-
+    promised: for :data:`_CMD_WORKTREE_TRASH` a :class:`worktrees_job.TrashAsk` or a non-empty
+    tuple of tokens (:func:`_worktree_trash_ask`), ``None`` and no token for
+    :data:`_CMD_WORKTREE_TRASH_STOP`, one token for the other two. A repeated token is acted on
+    once: a second move of one folder is not a second person's yes."""
+    if name == _CMD_WORKTREE_TRASH_STOP:
+        return () if payload is None else None
     if name != _CMD_WORKTREE_TRASH:
-        token = one(payload)
+        token = payload if _worktree_token_ok(payload) else None
         return None if token is None else (token,)
-    if not isinstance(payload, tuple) or not payload:
+    ask = _worktree_trash_ask(payload)
+    return None if ask is None else ask.tokens
+
+
+def _worktree_trash_ask(payload: Any) -> Any:
+    """The :class:`worktrees_job.TrashAsk` a trash command carries, or ``None``: every token
+    must have the shape :func:`worktrees.token_for` gives, and the rest is read by the job's own
+    :func:`worktrees_job.trash_ask` (a bare tuple keeps 14.5's rule; ``work`` only for one token;
+    tiers it does not know make the whole ask malformed)."""
+    from .worktrees_job import TrashAsk, trash_ask
+
+    tokens = payload.tokens if isinstance(payload, TrashAsk) else payload
+    if not isinstance(tokens, tuple) or not tokens:
         return None
-    out: list[str] = []
-    for item in payload:
-        token = one(item)
-        if token is None:
-            return None
-        if token not in out:
-            out.append(token)
-    return tuple(out)
+    if not all(_worktree_token_ok(t) for t in tokens):
+        return None
+    return trash_ask(payload)
 
 SELF_RESTART_EXIT_STATUS = 75
 """The exit status of a Capacity self-restart (SPEC-CAPACITY 4.9, evidence E16).
@@ -553,6 +600,41 @@ def _capacity_stop_identities(name: str, payload: Any) -> tuple[tuple[int, int],
         if ident not in out:
             out.append(ident)
     return tuple(out)
+
+
+def _session_end_identity(payload: Any) -> tuple[int, int] | None:
+    """The one identity :data:`_CMD_SESSION_END` carries, or ``None``: exactly a pair of
+    plain positive ints (a bool is not a pid, a pid alone is not an identity, and a list or
+    several pairs are not one session: ending is one session at a time, SPEC-CAPACITY 15.9)."""
+    return _capacity_identity(payload)
+
+
+_APPS_HOSTS_DRAW_SECONDS = 60.0
+"""How long the session hosts read for drawing the offers are kept (review SHOULD 3): a read
+walks every process and often forks ``ps``, and a Capacity pass comes every 10 s."""
+
+
+def _app_identity(payload: Any) -> tuple[str, int, float] | None:
+    """The one identity :data:`_CMD_APP_QUIT` and :data:`_CMD_APP_RESTART` carry, or ``None``:
+    exactly ``(bundle_id, pid, launched_at)`` with a bundle id of the shape bundle ids have, a
+    plain int pid above 1 and a positive, finite launch time. A pid alone, a bool, a list or
+    several apps are not one app: Quit and Restart are one app at a time (SPEC-CAPACITY 16.4).
+    The engine's own parse (:func:`apps.as_identity`), so the worker, the engine and the
+    opener hold one rule and cannot drift apart."""
+    from . import apps
+
+    return apps.as_identity(payload)
+
+
+def _apps_key(offers: Iterable[Any]) -> tuple[Any, ...]:
+    """What the Memory page shows of the offers that is not a figure: which row, which app,
+    whether Quit and Restart are offered and why not. The footprint and the six-hour line are
+    left out: they move every minute and ride with the next publish (trap 2.8)."""
+    return tuple(
+        (getattr(o, "key", ""), getattr(o, "title", ""), getattr(o, "pid", 0), bool(getattr(o, "can_quit", False)),
+         bool(getattr(o, "can_restart", False)), getattr(o, "note", ""))
+        for o in offers
+    )
 
 
 def _capacity_key(snap: Any, name: str) -> Any:
@@ -1157,6 +1239,29 @@ def _switch_note_of(source: Any) -> str | None:
     return str(note) if note else None
 
 
+def _account_choice_of(source: Any) -> Any | None:
+    """The adapter's structured account-choice verdict (``slot``, ``count``,
+    ``episode``), or ``None`` when it has none or offers no such method."""
+    getter = getattr(source, "account_choice_state", None)
+    if not callable(getter):
+        return None
+    try:
+        choice = getter()
+    except Exception:
+        return None
+    count = getattr(choice, "count", None)
+    episode = getattr(choice, "episode", None)
+    if (
+        isinstance(count, int)
+        and not isinstance(count, bool)
+        and count > 0
+        and isinstance(episode, int)
+        and not isinstance(episode, bool)
+    ):
+        return choice
+    return None
+
+
 def _alert_of(source: Any) -> tuple[str, str] | None:
     """The adapter's standing autoswitch verdict as ``(kind, line)``, if any."""
     getter = getattr(source, "current_alert", None)
@@ -1167,7 +1272,28 @@ def _alert_of(source: Any) -> tuple[str, str] | None:
     except Exception:
         return None
     if isinstance(alert, tuple) and len(alert) == 2:
-        return (str(alert[0]), str(alert[1]))
+        kind = str(alert[0])
+        if kind == ALERT_ACCOUNT_CHOICE:
+            choice = _account_choice_of(source)
+            if choice is not None and _account_choice_sentence is not None:
+                # Structured verdict: formatted once from (count, slot), never
+                # parsed back out of a sentence (SHOULD 7, 5 Dec 2026).
+                return (kind, _account_choice_sentence(choice.count, choice.slot))
+            # An adapter without the structured verdict: its text is sanitised
+            # (count and a #N only), never echoed.
+            slot_fn = getattr(source, "account_choice_slot", None)
+            slot: int | None = None
+            if callable(slot_fn):
+                try:
+                    raw_slot = slot_fn()
+                    if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot > 0:
+                        slot = raw_slot
+                except Exception:
+                    slot = None
+            # Rewritten here, once, so no email or path can reach any surface while
+            # keeping consecutive switch episodes distinct for notification dedup.
+            return (kind, _account_choice_text(alert[1], slot=slot))
+        return (kind, str(alert[1]))
     return None
 
 
@@ -1222,6 +1348,327 @@ def _autoswitch_models_of(source: Any) -> tuple[str, ...]:  # UX-1b
     if not isinstance(value, (tuple, list)):
         return ()
     return tuple(str(name) for name in value if isinstance(name, str) and name)
+
+
+def _scoped_fallback_models_of(source: Any) -> tuple[str, ...]:  # ownership UI
+    """The adapter's ``scoped_fallback_models()`` (models bypassed fleet-wide), or ``()``.
+
+    Worker thread only; an in-memory, lock-guarded read on
+    ``SwapAccountSource`` — no file, no network. Fail-soft like its siblings.
+    """
+    getter = getattr(source, "scoped_fallback_models", None)
+    if not callable(getter):
+        return ()
+    try:
+        value = getter()
+    except Exception:
+        return ()
+    if not isinstance(value, (tuple, list)):
+        return ()
+    return tuple(str(name) for name in value if isinstance(name, str) and name)
+
+
+def _ownership_reread_count_of(source: Any) -> int | None:  # ownership UI
+    """Ownership/crossing re-read counter from the adapter, if it exposes one."""
+    for name in ("ownership_reread_count", "crossing_reread_count"):
+        getter = getattr(source, name, None)
+        if not callable(getter):
+            continue
+        try:
+            value = getter()
+        except Exception:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        return int(value)
+    return None
+
+
+OWNERSHIP_ENV_REFRESH_SECONDS: Final[float] = 300.0
+"""How often the worker re-probes shim / hooks (stat + small reads)."""
+
+CLAUDE_VERSION_PROBE_TTL_SECONDS: Final[float] = 6 * 3600.0
+"""How long one Claude Code version reading is trusted before re-probing."""
+
+def _parse_version(text: Any) -> tuple[int, int, int] | None:
+    """First ``X.Y.Z`` in *text* as ints, or ``None`` - the accounts parser, so the
+    panel reads a version exactly as the gate does."""
+    try:
+        return _claude_code_version_tuple(text)
+    except Exception:
+        return None
+
+
+ACCOUNT_DIALOG_OFF_MIN_VERSION: Final[tuple[int, int, int] | None] = _account_dialog_off_min_version()
+"""First Claude Code that honours ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` (E8), read
+from :data:`accounts.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF`; ``None`` when
+accounts.py did not import, and then the gate refuses."""
+
+_OWNERSHIP_ENV_READ_CAP = 256 * 1024
+"""Byte cap for every file the ownership probe reads (rc files, settings)."""
+
+_SHELL_RC_NAMES: Final[tuple[str, ...]] = (
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".bash_profile",
+    ".bashrc",
+    ".profile",
+)
+
+_HOOK_MARKERS: Final[tuple[str, ...]] = ("cc_usage_widget", "bswap", "belkins")
+"""Substrings that identify one of OUR hook commands in ``settings.json``."""
+
+
+def _shims_dir() -> Path:
+    """``<install>/shims`` — mirror of ``bswap_cli.SHIMS_DIR`` without importing it."""
+    return Path(__file__).resolve().parents[1] / "shims"
+
+
+def _read_capped(path: Path) -> str:
+    """At most :data:`_OWNERSHIP_ENV_READ_CAP` bytes of *path* as text, ``""`` on any failure."""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(_OWNERSHIP_ENV_READ_CAP).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+
+
+def _probe_shim_active(
+    *,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    shims_dir: Path | None = None,
+) -> bool:
+    """Whether the ``claude`` shim exists and its directory is put on PATH.
+
+    The panel runs under launchd, whose PATH is not the user's shell PATH, so a
+    non-comment ``export PATH=`` line naming the shim dir in a shell rc file
+    counts too. Worker thread only; fail-soft ``False``.
+    """
+    try:
+        sdir = shims_dir if shims_dir is not None else _shims_dir()
+        shim = sdir / "claude"
+        if not (shim.is_file() and os.access(shim, os.X_OK)):
+            return False
+        env = os.environ if environ is None else environ
+        wanted = str(sdir).rstrip("/")
+        if any(part.rstrip("/") == wanted for part in (env.get("PATH") or "").split(":")):
+            return True
+        root = home if home is not None else Path.home()
+        for name in _SHELL_RC_NAMES:
+            for raw in _read_capped(root / name).splitlines():
+                line = raw.strip()
+                if line.startswith("#") or "PATH" not in line:
+                    continue
+                if wanted in line:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _settings_has_belkins_hook(text: str) -> bool:
+    """Whether Claude Code ``settings.json`` *text* registers one of our hooks."""
+    try:
+        data = json.loads(text) if text else None
+    except (ValueError, TypeError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict) or not hooks:
+        return False
+    try:
+        blob = json.dumps(hooks).lower()
+    except (TypeError, ValueError):
+        return False
+    return any(marker in blob for marker in _HOOK_MARKERS)
+
+
+def _probe_hooks_installed(
+    *, home: Path | None = None, widget_home: Path | None = None
+) -> bool:
+    """Whether a Belkins Claude Code hook is installed. Worker only; fail-soft.
+
+    Prefers the ``hooks`` module's own ``hooks_status()`` when it exists; else
+    looks for one of our commands in ``~/.claude/settings.json``, else for the
+    marker file our compact hook appends to (``WIDGET_HOME/.compact_marks.jsonl``).
+    """
+    try:
+        from . import hooks as hooks_mod  # type: ignore[attr-defined]
+
+        status_fn = getattr(hooks_mod, "hooks_status", None)
+        if callable(status_fn):
+            s_path = (home / ".claude" / "settings.json") if home is not None else None
+            try:
+                sig = inspect.signature(status_fn)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None and not sig.parameters:
+                status = status_fn()
+            else:
+                status = status_fn(settings_path=s_path, widget_home=widget_home)
+            if isinstance(status, Mapping):
+                for key in ("installed", "hooks_installed", "ok"):
+                    if key in status:
+                        return bool(status[key])
+            elif isinstance(status, bool):
+                return status
+    except Exception:
+        pass
+    try:
+        root = home if home is not None else Path.home()
+        if _settings_has_belkins_hook(_read_capped(root / ".claude" / "settings.json")):
+            return True
+        base = widget_home if widget_home is not None else Path(
+            getattr(_contracts_mod, "WIDGET_HOME", Path(__file__).resolve().parents[1])
+        )
+        return (base / ".compact_marks.jsonl").is_file()
+    except Exception:
+        return False
+
+
+def _account_dialog_off_supported(version: str) -> bool:
+    """``True`` only for a KNOWN version the ONE gate accepts
+    (:func:`accounts.account_dialog_off_supported`); refuses on any failure."""
+    try:
+        return bool(_accounts_dialog_off_supported(version))
+    except Exception:
+        return False
+
+
+def _registry_claude_version(home: Path | None = None, *, limit: int = 64) -> str:
+    """Highest ``version`` across Claude Code's live session registry, or ``""``.
+
+    Zero-subprocess: ``~/.claude/sessions/<pid>.json`` already records the
+    running binary's version (ownership E1). Bounded to *limit* files.
+    """
+    try:
+        root = (home if home is not None else Path.home()) / ".claude" / "sessions"
+        best: tuple[int, int, int] | None = None
+        for index, path in enumerate(sorted(root.glob("*.json"))):
+            if index >= limit:
+                break
+            try:
+                data = json.loads(_read_capped(path) or "null")
+            except (ValueError, TypeError):
+                continue
+            parsed = _parse_version(data.get("version")) if isinstance(data, dict) else None
+            if parsed is not None and (best is None or parsed > best):
+                best = parsed
+        return "" if best is None else ".".join(str(part) for part in best)
+    except Exception:
+        return ""
+
+
+def _claude_binary_candidates(home: Path | None = None) -> list[str]:
+    """Where a ``claude`` binary may live; the shim dir is skipped (it forwards anyway)."""
+    root = home if home is not None else Path.home()
+    out: list[str] = []
+    shim_dir = str(_shims_dir())
+    found = shutil.which("claude")
+    if found and not found.startswith(shim_dir):
+        out.append(found)
+    for cand in (
+        root / ".local" / "bin" / "claude",
+        root / ".claude" / "local" / "claude",
+        Path("/opt/homebrew/bin/claude"),
+        Path("/usr/local/bin/claude"),
+    ):
+        text = str(cand)
+        if text not in out and cand.is_file() and os.access(cand, os.X_OK):
+            out.append(text)
+    return out
+
+
+def _subprocess_claude_version(home: Path | None = None) -> str:
+    """``claude --version`` (5 s timeout) on the first binary found, or ``""``. Worker only."""
+    try:
+        for binary in _claude_binary_candidates(home)[:2]:
+            try:
+                proc = spawn_run([binary, "--version"], timeout=5.0, check=False, text=True)
+            except Exception:
+                continue
+            parsed = _parse_version(getattr(proc, "stdout", "") or "")
+            if parsed is not None:
+                return ".".join(str(part) for part in parsed)
+    except Exception:
+        return ""
+    return ""
+
+
+class OwnershipEnvProbe:
+    """Callable returning the ownership-environment snapshot fields. Worker only.
+
+    Attached by :meth:`CCUsageWidgetApp.run` (never in tests, which must touch
+    no file of the user's). The version reading is cached for
+    :data:`CLAUDE_VERSION_PROBE_TTL_SECONDS`; the registry is read first so the
+    subprocess runs only when no live session names a version.
+    """
+
+    def __init__(
+        self,
+        *,
+        home: Path | None = None,
+        widget_home: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        version_probe: Callable[[], str] | None = None,
+        allow_subprocess: bool = True,
+    ) -> None:
+        self._home = home
+        self._widget_home = widget_home
+        self._clock = clock
+        self._version_probe = version_probe
+        self._allow_subprocess = allow_subprocess
+        self._version = ""
+        self._version_at: float | None = None
+
+    def _claude_version(self) -> str:
+        now = self._clock()
+        if self._version_at is not None and now - self._version_at < CLAUDE_VERSION_PROBE_TTL_SECONDS:
+            return self._version
+        version = ""
+        try:
+            if self._version_probe is not None:
+                version = str(self._version_probe() or "")
+            else:
+                version = _registry_claude_version(self._home)
+                if not version and self._allow_subprocess:
+                    version = _subprocess_claude_version(self._home)
+        except Exception:
+            version = ""
+        parsed = _parse_version(version)
+        # Keep the last good reading when a later probe finds nothing.
+        if parsed is not None:
+            self._version = ".".join(str(part) for part in parsed)
+        self._version_at = now
+        return self._version
+
+    def __call__(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        try:
+            out["shim_active"] = _probe_shim_active(home=self._home)
+        except Exception:
+            out["shim_active"] = False
+        try:
+            wh = self._widget_home if self._widget_home is not None else self._home
+            out["hooks_installed"] = _probe_hooks_installed(home=self._home, widget_home=wh)
+        except Exception:
+            out["hooks_installed"] = False
+        try:
+            version = self._claude_version()
+        except Exception:
+            version = ""
+        out["claude_code_version"] = version
+        out["account_dialog_off_supported"] = _account_dialog_off_supported(version)
+        return out
+
+
+_OWNERSHIP_ENV_FIELDS: Final[tuple[str, ...]] = (
+    "shim_active",
+    "hooks_installed",
+    "account_dialog_off_supported",
+    "claude_code_version",
+)
 
 
 def _cached_nonneg_float_of(source: Any, method: str) -> float | None:
@@ -1308,7 +1755,56 @@ def _title_alert(kind: str) -> str:
         return "⚠ no target"
     if kind == ALERT_UNMANAGED_LOGIN:
         return "⚠ not in pool"
+    if kind == ALERT_ACCOUNT_CHOICE:
+        return "⚠ asking"
     return "⚠ autoswitch"
+
+
+_ACCOUNT_CHOICE_TARGET_RE: Final[re.Pattern[str]] = re.compile(
+    r"\(switched to (#\d{1,3}|[A-Za-z0-9][A-Za-z0-9._-]{0,23})\)"
+)
+_ACCOUNT_CHOICE_SLOT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b[Ss]witched to\s+(?:slot\s+|account[- ]?)?#?(\d{1,3})\b|(?<!\w)#(\d{1,3})\b)"
+)
+def _extract_account_choice_target(text: str, slot: int | None) -> str | None:
+    """Switch target token ``#N``, or ``None``. Never an alias: an alias is a
+    person's name on a screen someone may be sharing (SHOULD 7, 5 Dec 2026)."""
+    if isinstance(slot, int) and not isinstance(slot, bool) and slot > 0:
+        return f"#{slot}"
+    existing = _ACCOUNT_CHOICE_TARGET_RE.search(text)
+    if existing is not None and existing.group(1).startswith("#"):
+        return existing.group(1)
+    slot_match = _ACCOUNT_CHOICE_SLOT_RE.search(text)
+    if slot_match is not None:
+        raw_num = slot_match.group(1) or slot_match.group(2)
+        if raw_num and int(raw_num) > 0:
+            return f"#{int(raw_num)}"
+    return None
+
+
+def _account_choice_text(line: Any, *, slot: int | None = None) -> str:
+    """PII-free sentence (no glyph) for :data:`ALERT_ACCOUNT_CHOICE`.
+
+    Only for an adapter WITHOUT the structured verdict (``account_choice_state``)
+    and for the menu's re-read of a sentence already built: lifts the session
+    COUNT and an optional ``#N`` target, never an alias, email or path.
+    Idempotent on its own output and on :func:`accounts.account_choice_sentence`.
+    """
+    text = str(line or "")
+    match = re.search(r"\b(\d{1,3})\s+sessions?\b", text)
+    count = int(match.group(1)) if match else 0
+    target = _extract_account_choice_target(text, slot)
+    suffix = f" (switched to {target})" if target else ""
+    if count > 1:
+        return f"{count} sessions are asking which account to use{suffix} — send each a message to choose"
+    if target:
+        return f"A session is asking which account to use{suffix} — send it a message to choose"
+    return ACCOUNT_CHOICE_LINE
+
+
+def _account_choice_menu_line(line: Any) -> str:
+    """Menu form of :func:`_account_choice_text`: warn glyph first."""
+    return "⚠ " + _account_choice_text(line)
 
 
 _ISO_INSTANT_RE: Final[re.Pattern[str]] = re.compile(
@@ -1395,6 +1891,10 @@ class UiSnapshot:
     """
     alert: tuple[str, str] | None = None
     """The autoswitch engine's standing verdict as ``(kind, human line)``."""
+    account_choice: Any = None  # ownership UI
+    """The structured :data:`ALERT_ACCOUNT_CHOICE` verdict behind ``alert``
+    (:class:`accounts.AccountChoice`: ``slot``, ``count``, ``episode``), or
+    ``None``. notify keys its one-per-episode notification on ``episode``."""
     unmanaged_login: str | None = None
     """``pat@example.com (Acme)`` while Claude Code is signed in to an account
     no claude-swap slot holds, else ``None``. Drives the one-click ``Add … to
@@ -1472,6 +1972,27 @@ class UiSnapshot:
     update_info: Any = None
     """Latest :class:`~cc_usage_widget.updater.UpdateInfo`, or ``None`` when
     disabled or not yet checked."""
+    scoped_fallback_models: tuple[str, ...] = ()  # ownership UI
+    """Scoped model windows (e.g. ``("Fable",)``) the engine is currently
+    BYPASSING because every switchable seat is 100% on them fleet-wide; it is
+    rotating on 5h/7d instead. From ``SwapAccountSource.scoped_fallback_models``
+    (a lock-guarded in-memory read) on the worker. ``()`` = no fallback."""
+    shim_active: bool = False  # ownership UI
+    """The Belkins ``claude`` wrapper shim is installed AND its directory is on
+    PATH (this process's PATH or an ``export PATH=`` line in a shell rc file).
+    Probed on the worker, cached (:data:`OWNERSHIP_ENV_REFRESH_SECONDS`)."""
+    hooks_installed: bool = False  # ownership UI
+    """A Belkins hook is registered in Claude Code's ``settings.json`` (or the
+    ``hooks`` module says so). Probed on the worker, cached."""
+    account_dialog_off_supported: bool = False  # ownership UI
+    """The installed Claude Code honours ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG``
+    (>= :data:`ACCOUNT_DIALOG_OFF_MIN_VERSION`, ownership E8). ``False`` when the
+    version is unknown — never a guess."""
+    claude_code_version: str = ""  # ownership UI
+    """``"2.1.337"``-style Claude Code version, or ``""`` when not probed / not
+    found. Cached on the worker; at most one ``claude --version`` per
+    :data:`CLAUDE_VERSION_PROBE_TTL_SECONDS`, and only when the session registry
+    did not already name a version."""
     control: Any = None
     """Latest :class:`~cc_usage_widget.control.ControlRoom` (SPEC-CAPACITY 13.2):
     every live session joined with its account, spend, memory and state, and the
@@ -1481,6 +2002,16 @@ class UiSnapshot:
     """Latest :class:`~cc_usage_widget.worktrees.WorktreeSnapshot` (SPEC-CAPACITY 14), or
     ``None`` while ``worktrees_enabled`` is off or nothing was read yet. Tokens, repository
     and folder names only: no path, no branch name, no lock text."""
+    queue: Any = None
+    """Latest :class:`~cc_usage_widget.heavy_queue.QueueState`: the heavy-check queue, read once
+    per Capacity pass on the worker (SPEC-CAPACITY 15.7's ``Heavy checks``), or ``None`` while
+    Capacity is off or before the first pass. Counts and session ids only: no folder, no
+    command, no label."""
+    apps: tuple[Any, ...] = ()
+    """The heavy groups as :class:`~cc_usage_widget.apps.AppOffer` (SPEC-CAPACITY 16.3), the
+    largest first: whether each may be quit or restarted, why not, and its six-hour line. Built
+    on the worker after each Capacity pass; empty while Capacity is off or nothing was read.
+    App names and figures only: no bundle path."""
 
 
 # ---------------------------------------------------------------------------
@@ -2715,6 +3246,40 @@ def needs_attention_rows(snapshot: UiSnapshot) -> list[tuple[str, Any]]:
     return out
 
 
+def _scoped_fallback_low(snapshot: Any) -> frozenset[str]:
+    """Lower-cased :attr:`UiSnapshot.scoped_fallback_models` (``getattr``-safe)."""
+    names = getattr(snapshot, "scoped_fallback_models", ()) or ()
+    return frozenset(str(name).strip().lower() for name in names if str(name).strip())
+
+
+def _fable_fallback_active(snapshot: Any) -> bool:
+    """Whether the engine is bypassing Fable fleet-wide (rotating on 5h/7d)."""
+    return "fable" in _scoped_fallback_low(snapshot)
+
+
+def _effective_autoswitch_models(snapshot: Any) -> tuple[str, ...]:
+    """``autoswitch.models`` minus the windows the engine is bypassing right now.
+
+    Mirrors ``SwapAccountSource._resolve_scoped_fallback``: a named list drops
+    the bypassed names; ``"all"`` becomes every observed scoped window that is
+    not bypassed. With no fallback it is :attr:`UiSnapshot.autoswitch_models`
+    unchanged, so nothing renders differently outside a fallback.
+    """
+    models = tuple(getattr(snapshot, "autoswitch_models", ()) or ())
+    excluded = _scoped_fallback_low(snapshot)
+    if not excluded or not models:
+        return models
+    if any(str(name).lower() == "all" for name in models):
+        seen: dict[str, str] = {}
+        for row in getattr(snapshot, "accounts", ()) or ():
+            for name, pct in getattr(row, "scoped_windows", ()) or ():
+                low = str(name).strip().lower()
+                if pct is not None and low and low not in excluded:
+                    seen.setdefault(low, str(name).strip())
+        return tuple(seen.values())
+    return tuple(name for name in models if str(name).lower() not in excluded)
+
+
 def _claude_room(snapshot: UiSnapshot) -> tuple[int, int] | None:
     """``(N, M)``: Claude rooms with headroom, out of the rooms the engine may use.
 
@@ -2723,11 +3288,17 @@ def _claude_room(snapshot: UiSnapshot) -> tuple[int, int] | None:
     switchable, not ``cswap disable``d; ``N`` = of those, no derived-usage
     note and a KNOWN binding window (:func:`_binding_window`) below the
     autoswitch threshold. ``None`` when ``M`` is 0.
+
+    While the engine is in scoped fallback (:attr:`UiSnapshot.scoped_fallback_models`
+    names Fable), bypassed windows do not bind and the Fable-only seat filter is
+    off: a fleet at Fable 100% with 7d room reads ``5/10``, not ``0/10``. ``0``
+    then means 5h or 7d itself is at the wall.
     """
     threshold = snapshot.autoswitch_threshold
     if threshold is None:
         threshold = _TITLE_FLEET_THRESHOLD_DEFAULT
-    models = tuple(snapshot.autoswitch_models or ())
+    fable_fallback = _fable_fallback_active(snapshot)
+    models = _effective_autoswitch_models(snapshot)
     rows = [
         row
         for row in snapshot.accounts
@@ -2736,8 +3307,12 @@ def _claude_room(snapshot: UiSnapshot) -> tuple[int, int] | None:
     if not rows:
         return None
     notes = snapshot.account_notes
-    if snapshot.settings.get("belkins_fable_guard", True) and _fleet_has_fable_accounts(
-        rows, sentinels=notes
+    # In 5h/7d fallback (Fable 100% fleet-wide) the engine rotates on general
+    # headroom, so the room is counted the same way: every seat, by max(5h, 7d).
+    if (
+        not fable_fallback
+        and snapshot.settings.get("belkins_fable_guard", True)
+        and _fleet_has_fable_accounts(rows, sentinels=notes)
     ):
         fable_rows = [row for row in rows if not _row_lacks_fable_quota(row)]
         if fable_rows:
@@ -2767,7 +3342,7 @@ def _soonest_full_reset(snapshot: UiSnapshot, now_minutes: int) -> str | None:
     threshold = snapshot.autoswitch_threshold
     if threshold is None:
         threshold = _TITLE_FLEET_THRESHOLD_DEFAULT
-    models = tuple(snapshot.autoswitch_models or ())
+    models = _effective_autoswitch_models(snapshot)
     notes = snapshot.account_notes or {}
     soonest: tuple[int, str] | None = None
     for row in snapshot.accounts:
@@ -2943,6 +3518,14 @@ class BackgroundWorker:
         capacity: Any | None = None,
     ) -> None:
         self._publish_cb = publish
+        self._ownership_env_probe: Callable[[], Mapping[str, Any]] | None = None
+        """Shim/hooks/version probe (:class:`OwnershipEnvProbe`), or ``None``.
+
+        Attached by :meth:`CCUsageWidgetApp.run` like the notifier: a worker
+        that is constructed but never run must stat no file of the user's and
+        spawn nothing. ``None`` leaves those snapshot fields at their defaults."""
+        self._ownership_env: dict[str, Any] = {}
+        self._ownership_env_at: float | None = None
         self._notifier = notifier
         """Transition notifier (roadmap 7), or ``None`` = notify nothing.
 
@@ -3156,8 +3739,47 @@ class BackgroundWorker:
         self._capacity_auto_wire: bool = False
         self._next_capacity: float = 0.0
         self._capacity_killer: Callable[[int, int], None] | None = None
+        # SPEC-CAPACITY 15.6: the seams of an idle session's end. ``None`` lets session_end
+        # choose (it signals nothing under CC_USAGE_WIDGET_NO_REVEAL) and reads the fleet and
+        # the live table; a test gives a recording killer and its own reads.
+        self._session_end_killer: Callable[[int, int], None] | None = None
+        self._session_end_reader: Callable[[], tuple[Any, Any]] | None = None
         """``None``: :mod:`capacity_stop` uses ``os.kill``, or nothing at all under
         ``CC_USAGE_WIDGET_NO_REVEAL``. A test sets a recorder here."""
+        self._room_path: str | None = None
+        """Where the answer for agents is written after each Capacity pass (SPEC-CAPACITY 16.1).
+        ``None``: :func:`room.room_path` once :meth:`_wire_sources` has run, and nowhere before,
+        so a worker a test builds never writes into a real install. A test gives a temp path."""
+        self._room_failing = False
+        # SPEC-CAPACITY 16.3: Quit and Restart for the big apps. Each ``None`` lets apps.py
+        # choose: it lists the running apps through AppKit (nothing under
+        # CC_USAGE_WIDGET_NO_REVEAL), reads the live process table for the session hosts, and
+        # sends or opens nothing under that switch. A test gives recorders and literals.
+        self._apps_reader: Callable[[], Any] | None = None
+        """``() -> tuple[apps.RunningApp, ...] | None``: the running apps, listed now."""
+        self._apps_hosts_reader: Callable[[], tuple[Any, Any]] | None = None
+        """``() -> (hosts, parent_of)``: the pids that host a live session (``None`` when
+        unread) and a parent reader that tells two candidate apps apart (or ``None``)."""
+        self._apps_terminator: Callable[[Any], bool] | None = None
+        self._apps_opener: Callable[[str], bool] | None = None
+        self._apps_waiter: Callable[[Any, float], bool] | None = None
+        self._apps_history: Any = None
+        """The six-hour line per group key (:class:`apps.AppHistory`), in memory only."""
+        self._apps_table: Any = None
+        """The process table the apps are read with: a test gives a ``StaticTable``. ``None``:
+        the live table, built on first use and kept (:meth:`_apps_proc_table`)."""
+        self._apps_live_table: Any = None
+        self._apps_hosts_last: tuple[Any, Any] | None = None
+        """The last ``(hosts, parent_of)`` read for drawing the offers, and when (monotonic):
+        read at most once a minute (:data:`_APPS_HOSTS_DRAW_SECONDS`). Never used to act."""
+        self._apps_hosts_at: float | None = None
+        self._apps_restarting: threading.Thread | None = None
+        """The one restart in flight: its wait of up to a minute runs on its own thread, so the
+        worker's loop never stops for it, and a second restart is refused while it runs."""
+        self._queue_reader: Callable[[], Any] | None = None
+        """The heavy-check queue's reader for each Capacity pass: ``None`` is
+        :func:`heavy_queue.read_queue` on the real paths (read-only by construction); a test
+        gives its own, pointed at a temporary folder."""
         self._capacity_follow_up_at: float | None = None
         """When the forced pass that follows a stop is due (monotonic), or
         ``None``. Part of :meth:`_capacity_due_at`, so the loop's min() wakes for it."""
@@ -3954,6 +4576,10 @@ class BackgroundWorker:
                     dash_kwargs["monthly_subscription_usd"] = sub_usd
                 if "antigravity" in sig.parameters or has_varkw:
                     dash_kwargs["antigravity"] = snapshot.antigravity
+                if "sessions" in sig.parameters or has_varkw:
+                    dash_kwargs["sessions"] = tuple(snapshot.sessions or ())
+                if "ownership_rereads" in sig.parameters or has_varkw:
+                    dash_kwargs["ownership_rereads"] = _ownership_reread_count_of(self._accounts)
             except (TypeError, ValueError):
                 pass
             path = build_dashboard(
@@ -4254,6 +4880,49 @@ class BackgroundWorker:
         """Wire (or clear) the transition notifier. Idempotent."""
         self._notifier = notifier
 
+    def attach_ownership_env_probe(self, probe: Callable[[], Mapping[str, Any]] | None) -> None:
+        """Wire (or clear) the ownership-environment probe. Idempotent; forces a re-probe."""
+        self._ownership_env_probe = probe
+        self._ownership_env = {}
+        self._ownership_env_at = None
+
+    def _ownership_env_fields(self) -> dict[str, Any]:
+        """Snapshot kwargs for the ownership UI. **Worker thread only.**
+
+        ``scoped_fallback_models`` is read every call (in-memory, lock-guarded);
+        the probe fields are re-probed at most every
+        :data:`OWNERSHIP_ENV_REFRESH_SECONDS` and served from cache in between.
+        Never raises: a failed probe keeps the last good fields.
+        """
+        out: dict[str, Any] = {
+            "scoped_fallback_models": _scoped_fallback_models_of(self._accounts),
+        }
+        probe = self._ownership_env_probe
+        if probe is None:
+            return out
+        now = time.monotonic()
+        stale = (
+            self._ownership_env_at is None
+            or now - self._ownership_env_at >= OWNERSHIP_ENV_REFRESH_SECONDS
+        )
+        if stale:
+            self._ownership_env_at = now
+            try:
+                fresh = probe()
+            except Exception as exc:
+                _log(f"ownership env probe failed: {type(exc).__name__}")
+                fresh = None
+            if isinstance(fresh, Mapping):
+                merged = dict(self._ownership_env)
+                for key in _OWNERSHIP_ENV_FIELDS:
+                    if key not in fresh:
+                        continue
+                    value = fresh[key]
+                    merged[key] = str(value or "") if key == "claude_code_version" else bool(value)
+                self._ownership_env = merged
+        out.update(self._ownership_env)
+        return out
+
     def _publish(self, snapshot: UiSnapshot, *, built: Any = None) -> None:
         """Hand *snapshot*, carrying its control room, to the UI and the notifier.
         *built* is a room the caller already built at this moment (the tick's,
@@ -4297,7 +4966,7 @@ class BackgroundWorker:
         threshold = snapshot.autoswitch_threshold
         if threshold is None:
             threshold = _TITLE_FLEET_THRESHOLD_DEFAULT
-        models = tuple(snapshot.autoswitch_models or ())
+        models = _effective_autoswitch_models(snapshot)
         notes = snapshot.account_notes or {}
         binding = _binding_window(active, models)
         noted = active is not None and active.slot in notes
@@ -4560,13 +5229,13 @@ class BackgroundWorker:
         """
         now = time.monotonic()
         reported = self._autoswitch_due_at(now)
-        armed = self._has_armed_handoff()
+        armed = self._has_armed_handoff() or self._has_compact_armed()
         # An overdue engine (``reported <= now``) wakes us at once - that is
         # the case W6 exists for. The 15 s floor lives in worker state so an
         # adapter that keeps answering "due now" is bounded to one tick per
         # floor; ``max(inf, floor)`` is still ``inf``, so an adapter with no
-        # schedule buys no wake-up at all. When Thinking Guard has armed a
-        # deferred handoff, wake on a 2 s turn-boundary cadence instead.
+        # schedule buys no wake-up at all. When Thinking Guard or PreCompact
+        # boundary mode is armed, wake on a 2 s cadence instead.
         floor_bound = (now + 2.0) if armed else self._engine_not_before
         next_engine = min(next_engine, max(reported, floor_bound if not armed else reported))
         tg_due = self._telegram_commands_due_at(now)
@@ -4614,19 +5283,22 @@ class BackgroundWorker:
             next_ui = now + self._ui_interval()
             self._run_accounts_job(force=False)
             # That job ticked the engine too, so take its new deadline.
+            fast_poll = self._has_armed_handoff() or self._has_compact_armed()
             next_engine = max(
                 self._autoswitch_due_at(time.monotonic()),
-                0.0 if self._has_armed_handoff() else self._engine_not_before,
+                0.0 if fast_poll else self._engine_not_before,
             )
         elif now >= next_engine:
             # Re-arm BEFORE the call, in worker state: the deadline must move
             # even if the tick raises or the adapter keeps answering "due now".
-            wake_step = 2.0 if self._has_armed_handoff() else AUTOSWITCH_WAKE_FLOOR_SECONDS
+            fast_poll = self._has_armed_handoff() or self._has_compact_armed()
+            wake_step = 2.0 if fast_poll else AUTOSWITCH_WAKE_FLOOR_SECONDS
             self._engine_not_before = now + wake_step
             next_engine = self._engine_not_before
             self._run_autoswitch_tick()
+            fast_poll = self._has_armed_handoff() or self._has_compact_armed()
             next_engine = max(
-                0.0 if self._has_armed_handoff() else next_engine,
+                0.0 if fast_poll else next_engine,
                 self._autoswitch_due_at(time.monotonic()),
             )
         # Capacity runs AFTER the accounts job on purpose: it joins the fleet
@@ -4652,6 +5324,16 @@ class BackgroundWorker:
     def _has_armed_handoff(self) -> bool:
         source = self._accounts
         checker = getattr(source, "has_armed_handoff", None)
+        if source is None or not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except Exception:
+            return False
+
+    def _has_compact_armed(self) -> bool:
+        source = self._accounts
+        checker = getattr(source, "has_compact_armed", None)
         if source is None or not callable(checker):
             return False
         try:
@@ -4705,7 +5387,7 @@ class BackgroundWorker:
         or an unreadable answer. Never guesses a cadence of its own - an
         unknown due time is "no extra wake-up", not an invented one.
         """
-        if self._has_armed_handoff():
+        if self._has_armed_handoff() or self._has_compact_armed():
             return now + 2.0
         source = self._accounts
         getter = getattr(source, "next_tick_in", None)
@@ -4763,6 +5445,7 @@ class BackgroundWorker:
                         account_notes=_account_notes_of(accounts),
                         account_note_kinds=_account_note_kinds_of(accounts),
                         alert=_alert_of(accounts),
+                        account_choice=_account_choice_of(accounts),
                         unmanaged_login=_unmanaged_login_of(accounts),
                         # The switch this tick made is the newest line of the
                         # journal; publishing rows without it would show a new
@@ -4773,6 +5456,7 @@ class BackgroundWorker:
                         autoswitch_threshold=_autoswitch_threshold_of(accounts),
                         autoswitch_models=_autoswitch_models_of(accounts),
                         autoswitch_strategy=self._read_autoswitch_strategy(),
+                        **self._ownership_env_fields(),
                     )
                 )
                 return
@@ -4782,20 +5466,26 @@ class BackgroundWorker:
             # verdict the menu bar shows a minute late is the stale-state bug
             # the alert exists to end.
             alert = _alert_of(accounts)
+            choice = _account_choice_of(accounts)
             events = _recent_events_of(accounts)
             unmanaged = _unmanaged_login_of(accounts)
+            fallback = _scoped_fallback_models_of(accounts)
             if (
                 alert != self._snapshot.alert
+                or choice != self._snapshot.account_choice
                 or events != self._snapshot.recent_events
                 or unmanaged != self._snapshot.unmanaged_login
+                or fallback != self._snapshot.scoped_fallback_models
             ):
                 self._publish(
                     replace(
                         self._snapshot,
                         alert=alert,
+                        account_choice=choice,
                         unmanaged_login=unmanaged,
                         recent_events=events,
                         switch_note=_switch_note_of(accounts),
+                        scoped_fallback_models=fallback,
                     )
                 )
         except Exception as exc:
@@ -5072,6 +5762,235 @@ class BackgroundWorker:
         self._next_capacity = now + self._capacity_interval()
         self._run_capacity_job(force=True)
 
+    def _session_end_reads(self) -> tuple[Any, Any]:
+        """``(registry rows, process table)`` read now, for :meth:`_session_end`: the fleet's
+        rows (with their limit marks) from one fresh :func:`fleet.collect` pass, with the
+        same arguments :meth:`_collect_fleet` gives it, and the live process table (``None``
+        when none can be read: then nothing is sent).
+
+        A fleet pass that fails raises here, and :meth:`_session_end` ends the call as failed
+        with :func:`session_end.not_checked`. It is called straight rather than through
+        :meth:`_collect_fleet`, whose failure is only the text of a note (review C9): matching
+        that text would turn an unreadable registry into an empty one, refused with the wrong
+        sentence, the day the note is reworded. A test replaces :attr:`_session_end_reader`,
+        or ``fleet.collect`` and ``procs.default_table`` to run this method itself."""
+        from . import procs
+
+        snap = self._snapshot
+        active = snap.active
+        emails = {
+            row.slot: row.email
+            for row in tuple(snap.accounts or ())
+            if row.vendor == VENDOR_CLAUDE and row.email
+        }
+        fleet_snapshot = fleet.collect(
+            backup_dir=self._backup_dir(),
+            active_slot=active.slot if active is not None else None,
+            emails=emails,
+        )
+        return tuple(fleet_snapshot.sessions), procs.default_table()
+
+    def _session_end(self, pid: int, start_us: int) -> None:
+        """SPEC-CAPACITY 15.6 on the worker: the person has said yes to ending one idle
+        session, and :func:`session_end.end` reads the registry and the process table again
+        and sends one ``SIGTERM`` only if it is still the same idle session of this user.
+
+        * One log line, from the module: the outcome and the refusal code, no name.
+        * A refusal or a failure is told once in the menu's problem lines, as a refused
+          Stop is (:meth:`_tell_capacity_stop`: the same marker, replaced by the next stop
+          and dropped after :data:`CAPACITY_STOP_NOTE_SECONDS`), with the session's name
+          from the room that drew the row. A sent one says nothing more.
+        * After a sent signal the sessions are read again at once (the ``accounts`` and
+          ``capacity`` wake), so the row goes as soon as the registry lets go of it."""
+        from . import session_end
+
+        room = self._snapshot.control
+        shown = next(
+            (line for line in (getattr(room, "sessions", ()) or ())
+             if (int(getattr(line, "pid", 0)), int(getattr(line, "start_us", 0))) == (pid, start_us)),
+            None,
+        )
+        name = " ".join(str(getattr(shown, "name", "") or "").split())[:48] or "a session"
+        try:
+            reader = self._session_end_reader or self._session_end_reads
+            rows, table = reader()
+            result = session_end.end(pid, start_us, sessions=rows, table=table,
+                                     killer=self._session_end_killer, log=_log)
+        except Exception as exc:  # end() never raises; the reads might
+            _log(f"session end failed: {type(exc).__name__}")
+            result = session_end.not_checked(pid, start_us)
+        if result.outcome in (session_end.OUTCOME_REFUSED, session_end.OUTCOME_FAILED):
+            self._tell_capacity_stop(
+                (f"{CAPACITY_STOP_NOTE_MARKER} the session {name}: {result.message}",), self._capacity_monotonic()
+            )
+            return
+        if result.outcome == session_end.OUTCOME_SENT:
+            self._handle_external_wake(("accounts", "capacity"))
+
+    # -- Quit and Restart for the big apps (SPEC-CAPACITY 16.3) ---------------------------
+
+    def _apps_proc_table(self) -> Any:
+        """The one process table the apps are read with: a test's when given, else the live
+        table, built on first use and kept (``LibprocTable``: "construct it once and keep it").
+        A live table reads the kernel at each call, so keeping it keeps nothing stale."""
+        if self._apps_table is not None:
+            return self._apps_table
+        if self._apps_live_table is None:
+            from . import procs
+
+            self._apps_live_table = procs.default_table()
+        return self._apps_live_table
+
+    def _apps_hosts(self) -> tuple[Any, Any]:
+        """``(hosts, parent_of)`` read now from the kept process table: the pids that host a
+        live Claude Code or Codex session (the registry's sessions and every CLI in the table),
+        and a parent reader. ``(None, None)`` when no table can be read."""
+        from . import apps
+
+        table = self._apps_proc_table()
+        return apps.session_hosts(table, tuple(self._snapshot.sessions or ())), apps.table_parent_of(table)
+
+    def _apps_drawn_hosts(self) -> tuple[Any, Any]:
+        """The hosts for DRAWING the offers: read at most once a minute, since each read walks
+        every process and often forks ``ps`` (review SHOULD 3). A minute-old answer can only
+        draw a Quit that the action then refuses: :meth:`_app_fresh_hosts` reads again right
+        before anything is sent. An unread answer is not kept, so the next pass tries again."""
+        now = self._capacity_monotonic()
+        at = self._apps_hosts_at
+        if self._apps_hosts_last is not None and at is not None and 0.0 <= now - at < _APPS_HOSTS_DRAW_SECONDS:
+            return self._apps_hosts_last
+        hosts, parent_of = (self._apps_hosts_reader or self._apps_hosts)()
+        if hosts is None:
+            self._apps_hosts_last, self._apps_hosts_at = None, None
+        else:
+            self._apps_hosts_last, self._apps_hosts_at = (hosts, parent_of), now
+        return hosts, parent_of
+
+    def _read_apps(self, snap: Any) -> bool:
+        """Build the offers from this Capacity reading (SPEC-CAPACITY 16.3) into the worker's
+        snapshot, on this thread, and note this minute's point of every group's line. Whether
+        what the Memory page draws moved: which apps are offered, why not, and their names.
+        A footprint or a history point alone is not a reason to rebuild the menu (trap 2.8):
+        it rides with the next publish. The session hosts are read only when a group of 1 GiB
+        or more names a running app, and then at most once a minute; the kept process table is
+        handed to the listing, the hosts and the offers (one table, not one per read). A
+        listing a test gave is never measured against the live table. A failure is logged by
+        type and leaves no offer: an app that could not be judged is not offered."""
+        from . import apps
+
+        if self._apps_history is None:
+            self._apps_history = apps.AppHistory()
+        try:
+            self._apps_history.record(snap, time.time())
+            if self._apps_reader is not None:
+                running = self._apps_reader()
+                table = self._apps_table
+            else:
+                table = self._apps_proc_table()
+                running = apps.list_running_apps(table=table)
+            hosts, parent_of = (None, None)
+            if apps._any_candidate(snap, running):
+                hosts, parent_of = self._apps_drawn_hosts()
+            offers = apps.offers(snap, hosts, running, history=self._apps_history.snapshot(), parent_of=parent_of,
+                                 table=table)
+        except Exception as exc:  # noqa: BLE001 - one failed read must not end the pass
+            _log(f"apps read failed: {type(exc).__name__}")
+            offers = ()
+        before = tuple(getattr(self._snapshot, "apps", ()) or ())
+        self._snapshot = replace(self._snapshot, apps=offers)
+        return _apps_key(before) != _apps_key(offers)
+
+    def _app_title(self, ident: tuple[str, int, float]) -> str:
+        """The name the person saw on the row, from the published offers; never read again."""
+        for offer in tuple(getattr(self._snapshot, "apps", ()) or ()):
+            if (getattr(offer, "bundle_id", ""), getattr(offer, "pid", 0)) == ident[:2]:
+                return " ".join(str(getattr(offer, "title", "") or "").split())[:48]
+        return ""
+
+    def _app_fresh_listing(self) -> Callable[[], Any]:
+        """The running apps, listed when called (right before anything is sent), with the
+        kept process table for a launch time AppKit does not know."""
+        from . import apps
+
+        if self._apps_reader is not None:
+            return self._apps_reader
+        return lambda: apps.list_running_apps(table=self._apps_proc_table())
+
+    def _app_fresh_hosts(self) -> Any:
+        """The hosts read NOW, for the action: never the copy kept for drawing, so a Quit
+        drawn a minute ago cannot be sent to an app a session has started in since."""
+        return (self._apps_hosts_reader or self._apps_hosts)()[0]
+
+    def _app_quit(self, ident: tuple[str, int, float]) -> None:
+        """SPEC-CAPACITY 16.3 on the worker: the person said yes to quitting one app, and
+        :func:`apps.quit` lists the running apps again and asks it to quit, politely, only if
+        it is still the same process with the same launch time and hosts no session. A quit
+        returns at once (the app decides), so it runs here; the result goes through
+        :meth:`_app_news`, as a restart's does."""
+        from . import apps
+
+        try:
+            result = apps.quit(ident, running_apps=self._app_fresh_listing(), terminator=self._apps_terminator,
+                               log=_log, hosts=self._app_fresh_hosts)
+        except Exception as exc:  # quit() never raises; a seam of ours might
+            _log(f"app quit failed: {type(exc).__name__}")
+            result = apps.AppResult(apps.OUTCOME_FAILED, message=apps._MSG_BROKE_OFF)
+        self._app_news((ident, result))
+
+    def _app_restart(self, ident: tuple[str, int, float]) -> None:
+        """A restart waits up to a minute for the app to quit, so it runs on a thread of its
+        own and hands its result back through :data:`_CMD_APP_NEWS`: the worker's loop (every
+        other job, every publish) never waits for an app deciding whether to save. One
+        restart at a time; a second, while one runs, is told and sends nothing."""
+        from . import apps
+
+        running = self._apps_restarting
+        if running is not None and running.is_alive():
+            _log("app restart: refused (busy)")
+            title = self._app_title(ident) or "the app"
+            self._tell_capacity_stop(
+                (f"{CAPACITY_STOP_NOTE_MARKER} {title}: another restart is still under way, so nothing was sent.",),
+                self._capacity_monotonic(),
+            )
+            return
+        reader = self._app_fresh_listing()
+        terminator, opener, waiter = self._apps_terminator, self._apps_opener, self._apps_waiter
+        hosts = self._app_fresh_hosts
+
+        def run() -> None:
+            try:
+                result = apps.restart(ident, running_apps=reader, terminator=terminator, opener=opener,
+                                      waiter=waiter, log=_log, hosts=hosts)
+            except Exception as exc:  # restart() never raises; a seam of ours might
+                _log(f"app restart failed: {type(exc).__name__}")
+                result = apps.AppResult(apps.OUTCOME_FAILED, message=apps._MSG_BROKE_OFF)
+            self.submit(_CMD_APP_NEWS, (ident, result))
+
+        thread = threading.Thread(target=run, name="cc-usage-widget-app-restart", daemon=True)
+        self._apps_restarting = thread
+        thread.start()
+
+    def _app_news(self, news: Any) -> None:
+        """Tell the menu what a quit or a restart did, from THIS thread. A refusal or a
+        failure is told once in the problem lines, the way a refused Stop is (the same marker,
+        replaced by the next one and dropped after :data:`CAPACITY_STOP_NOTE_SECONDS`), with
+        the app's name and the module's sentence, never a path. A sent one wakes Capacity, so
+        the row goes once the app has quit."""
+        from . import apps
+
+        if not (isinstance(news, tuple) and len(news) == 2 and isinstance(news[1], apps.AppResult)):
+            _log("apps: ignored malformed news")
+            return
+        ident, result = news
+        if result.outcome in (apps.OUTCOME_REFUSED, apps.OUTCOME_FAILED):
+            title = apps._clean_title(result.title) or (self._app_title(ident) if isinstance(ident, tuple) else "")
+            self._tell_capacity_stop(
+                (f"{CAPACITY_STOP_NOTE_MARKER} {title or 'the app'}: {result.message}",), self._capacity_monotonic()
+            )
+            return
+        if result.outcome == apps.OUTCOME_SENT:
+            self._handle_external_wake(("capacity",))
+
     def _tell_capacity_stop(self, lines: tuple[str, ...], now: float) -> None:
         """Replace the "Could not stop" lines with *lines*, and publish when that
         changed what the menu says. The menu's problem lines draw
@@ -5093,6 +6012,44 @@ class BackgroundWorker:
             return
         kept = tuple(text for text in errors if not text.startswith(CAPACITY_STOP_NOTE_MARKER))
         self._snapshot = replace(self._snapshot, wiring_errors=kept)
+
+    def _read_queue(self) -> bool:
+        """Read the heavy-check queue once (SPEC-CAPACITY 15.7) into the worker's snapshot, on
+        this thread. Whether what a surface draws from it moved since the last reading
+        (:func:`heavy_queue.queue_key`): the first reading after none moves nothing, since the
+        Capacity publish that goes with it carries it. A reading that is the same but for its
+        time is stored, not published. A reader that raises is logged by type alone and keeps
+        the last reading while it is young (:meth:`_drop_stale_queue`): :func:`heavy_queue.read_queue`
+        never raises, a test's might."""
+        from . import heavy_queue
+
+        reader = self._queue_reader or heavy_queue.read_queue
+        try:
+            state = reader()
+        except Exception as exc:  # noqa: BLE001 - one failed read must not end the pass
+            _log(f"heavy queue read failed: {type(exc).__name__}")
+            return self._drop_stale_queue()
+        before = getattr(self._snapshot, "queue", None)
+        self._snapshot = replace(self._snapshot, queue=state)
+        return before is not None and heavy_queue.queue_key(before) != heavy_queue.queue_key(state)
+
+    def _drop_stale_queue(self) -> bool:
+        """Drop the stored heavy-check reading once it is older than :data:`QUEUE_MAX_AGE_INTERVALS`
+        Capacity intervals by its own ``read_at`` (wall clock, as the reader stamps it), or when
+        that time is in the future (the clock moved back, so its age is not known). Whether it
+        dropped one: the caller publishes, since ``None`` draws ``not read`` where the old
+        reading drew counts. A young reading stays: one failed pass is not a reason to blank it."""
+        state = getattr(self._snapshot, "queue", None)
+        if state is None:
+            return False
+        try:
+            age = time.time() - float(getattr(state, "read_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            age = -1.0
+        if 0.0 <= age <= QUEUE_MAX_AGE_INTERVALS * self._capacity_interval():
+            return False
+        self._snapshot = replace(self._snapshot, queue=None)
+        return True
 
     def _run_capacity_job(self, *, force: bool = False) -> None:
         """One capacity pass off the AppKit thread, published only when it must be.
@@ -5116,13 +6073,18 @@ class BackgroundWorker:
         """
         self._expire_capacity_stop_note(self._capacity_monotonic())
         if not bool(self._settings().get("capacity_enabled", True)):
-            if self._snapshot.capacity is not None:
-                self._publish(replace(self._snapshot, capacity=None))
+            # The queue is read with Capacity's pass, so it goes with it: a stale "1 running"
+            # would stand for as long as Capacity stays off.
+            if self._snapshot.capacity is not None or self._snapshot.queue is not None or self._snapshot.apps:
+                self._publish(replace(self._snapshot, capacity=None, queue=None, apps=()))
             return
         if self._capacity is None and self._capacity_auto_wire:
             self._capacity = self._build_capacity_monitor()
         monitor = self._capacity
         if monitor is None:
+            # No pass, so no queue read: a reading left from an earlier pass ages out.
+            if self._drop_stale_queue():
+                self._publish(self._snapshot)
             return
         try:
             snap = monitor.refresh(tuple(self._snapshot.sessions or ()), force=force)
@@ -5130,31 +6092,91 @@ class BackgroundWorker:
             if not self._capacity_failing:
                 _log(f"capacity refresh failed: {_short_failure(exc)}")
             self._capacity_failing = True
+            if self._drop_stale_queue():
+                self._publish(self._snapshot)
             return
         if self._capacity_failing:
             _log("capacity refresh recovered")
         self._capacity_failing = False
         self._capacity_read_at = time.time()
+        # The heavy-check queue, once per pass and folded into the worker's snapshot BEFORE any
+        # publish below, so a publish Capacity makes anyway carries it at no extra rebuild.
+        queue_moved = self._read_queue()
         if snap is None:
+            if queue_moved:
+                self._publish(self._snapshot)
             return
+        # The offers to quit or restart the big apps (SPEC-CAPACITY 16.3), from this reading,
+        # folded in before any publish below, as the queue is.
+        apps_moved = self._read_apps(snap)
         current = self._snapshot.capacity
+        # What this pass would publish, and whether it must. The snapshot is not stored before
+        # an urgent publish: the notifier compares the published snapshot with the one before.
+        target = self._snapshot
+        must = False
         if snap is not current:
+            target = replace(target, capacity=snap)
             if force or current is None or _capacity_key(snap, "urgent_key") != _capacity_key(current, "urgent_key"):
-                self._publish(replace(self._snapshot, capacity=snap))
+                must = True
             else:
                 # Figures only: no rebuild of their own. The worker's snapshot
                 # is what every job's next publish is built from.
-                self._snapshot = replace(self._snapshot, capacity=snap)
-        if (
-            _capacity_key(self._snapshot.capacity, "display_key") != _capacity_key(self._capacity_drawn, "display_key")
+                self._snapshot = target
+        if not must and (
+            _capacity_key(target.capacity, "display_key") != _capacity_key(self._capacity_drawn, "display_key")
             and time.monotonic() - self._capacity_drawn_at >= CAPACITY_FIGURES_MAX_AGE_SECONDS
         ):
-            self._publish(self._snapshot)
+            must = True
+        # Nothing of Capacity's own to draw, but the heavy checks or the offers changed.
+        must = must or queue_moved or apps_moved
+        built = None
+        if must:
+            # One room per pass (review w4, CONSIDER 8): built once here, handed to the publish,
+            # and the same room written to room.json, never a second build moments later.
+            at = float(self._control_clock_fn())
+            built = (at, self._try_build_control(target, at))
+            self._publish(target, built=built)
+        self._write_room(built=built)
         # After the publish, never before: the notifier ran inside it, so
         # `capacity:self` is already on its way when the restart is asked for.
         # On every pass, not only a published one: a held trip (the loop guard)
         # comes due by the clock, with nothing new to draw.
         self._check_self_cap(snap)
+
+    def _write_room(self, *, built: Any = None) -> None:
+        """Write the answer for agents (SPEC-CAPACITY 16.1) on every pass that read the
+        machine, published or not: a pass that changed only figures publishes nothing, yet the
+        file must stay young, or every agent would read a quiet minute as unknown. *built* is
+        ``(now, room)`` when the pass already built the room it published (``room`` ``None``
+        for a build that raised): that room is written, never a second build. Without it a
+        room is built now from the worker's snapshot, once. A failed write is one log line per
+        failing streak, by exception type only (its message carries the path), and the pass
+        goes on."""
+        path = self._room_path
+        if path is None:
+            if not self._capacity_auto_wire:
+                return
+            from . import room as room_mod
+
+            path = self._room_path = room_mod.room_path()
+        if built is not None:
+            room = built[1]
+        else:
+            room = self._try_build_control(self._snapshot, float(self._control_clock_fn()))
+        if room is None:
+            return
+        try:
+            from . import room as room_mod
+
+            room_mod.write_room(room, self._snapshot.capacity, getattr(self._snapshot, "queue", None), path=path)
+        except Exception as exc:  # noqa: BLE001 - the answer file must never end the pass
+            if not self._room_failing:
+                _log(f"room.json write failed: {type(exc).__name__}")
+            self._room_failing = True
+            return
+        if self._room_failing:
+            _log("room.json write recovered")
+        self._room_failing = False
 
     # -- Worktrees (SPEC-CAPACITY 14.5, 14.6) --------------------------------
 
@@ -5208,8 +6230,11 @@ class BackgroundWorker:
             real_factory, real_dirs = self._real_worktree_parts()
             factory = factory or real_factory
             process_dirs = process_dirs or real_dirs
+        from .worktrees_job import SIZES_FILE
+
         self._worktree_generation += 1
         make = factory
+        home = self._state_home()
         job = WorktreeJob(
             carry=self._worktree_carry,
             engine_factory=lambda: make(root),
@@ -5221,12 +6246,23 @@ class BackgroundWorker:
             trasher=self._worktree_trasher,
             mover=self._worktree_mover,
             clock=self._worktree_monotonic,
+            hold=self._worktree_hold,
+            sizes_path=os.path.join(str(home), SIZES_FILE) if home else None,
         )
         job.set_sessions(sessions)
         self._worktree_job = job
         self._worktree_root_running = root
         job.start()
         return job
+
+    def _worktree_hold(self) -> bool:
+        """For the worktrees job's thread: whether the newest Capacity snapshot says the Mac's
+        answer for memory is "no" (its state is ``critical`` or ``swapping``), so no worktree size
+        is walked (SPEC 15.5). One attribute read of the snapshot this worker last stored or
+        published (an immutable value, replaced whole): it never takes a lock and never waits.
+        No snapshot (Capacity off, or not read yet) holds nothing."""
+        capacity = getattr(self._snapshot, "capacity", None)
+        return str(getattr(capacity, "state", "") or "") in ("critical", "swapping")
 
     @staticmethod
     def _real_worktree_parts() -> tuple[Callable[[str], Any], Callable[[], list[str] | None]]:
@@ -5272,6 +6308,11 @@ class BackgroundWorker:
         if not self._worktrees_on():
             _log(f"worktrees: {name} ignored: worktrees are off")
             return
+        if name == _CMD_WORKTREE_TRASH_STOP:
+            # A stop starts nothing: with no job there is no batch to end.
+            if self._worktree_job is not None:
+                self._worktree_job.request("trash_stop", None)
+            return
         job = self._worktree_job
         if job is None or not job.alive:
             self._worktrees_sync()
@@ -5280,7 +6321,7 @@ class BackgroundWorker:
             _log(f"worktrees: {name} ignored: nothing is being read")
             return
         if name == _CMD_WORKTREE_TRASH:
-            job.request("trash", tokens)
+            job.request("trash", _worktree_trash_ask(payload))
         elif name == _CMD_WORKTREE_PUT_BACK:
             job.request("put_back", tokens[0])
         else:
@@ -5629,7 +6670,7 @@ class BackgroundWorker:
                 elif self._next_antigravity == float("inf"):
                     self._next_antigravity = 0.0
                 if not fresh.get("capacity_enabled", True):
-                    snap = replace(snap, capacity=None)
+                    snap = replace(snap, capacity=None, queue=None)
                     self._next_capacity = float("inf")
                 elif self._next_capacity == float("inf"):
                     self._next_capacity = 0.0
@@ -5733,10 +6774,29 @@ class BackgroundWorker:
                 else:
                     self._capacity_stop(identities, force=name == _CMD_CAPACITY_FORCE_STOP)
                 return False, False
+            if name == _CMD_SESSION_END:
+                ident = _session_end_identity(payload)
+                if ident is None:
+                    _log(f"session end: ignored a malformed {name} command")
+                else:
+                    self._session_end(*ident)
+                return False, False
+            if name in (_CMD_APP_QUIT, _CMD_APP_RESTART):
+                app_ident = _app_identity(payload)
+                if app_ident is None:
+                    _log(f"apps: ignored a malformed {name} command")
+                elif name == _CMD_APP_QUIT:
+                    self._app_quit(app_ident)
+                else:
+                    self._app_restart(app_ident)
+                return False, False
+            if name == _CMD_APP_NEWS:
+                self._app_news(payload)
+                return False, False
             if name == _CMD_WORKTREE_NEWS:
                 self._worktree_news(payload)
                 return False, False
-            if name in (_CMD_WORKTREE_TRASH, _CMD_WORKTREE_PUT_BACK, _CMD_WORKTREE_REVEAL):
+            if name in _WORKTREE_COMMANDS:
                 self._worktree_command(name, payload)
                 return False, False
             if name == _CMD_CHECK_UPDATE:
@@ -5925,7 +6985,7 @@ class BackgroundWorker:
             )
         if not settings.get("capacity_enabled", True):
             # Off reads nothing from here on and draws nothing now.
-            snapshot = replace(snapshot, capacity=None)
+            snapshot = replace(snapshot, capacity=None, queue=None)
             self._next_capacity = float("inf")
         elif key == "capacity_enabled":
             self._next_capacity = 0.0
@@ -6403,6 +7463,7 @@ class BackgroundWorker:
             if not error_override:
                 _forget_failures("accounts")
             fleet_snapshot = self._collect_fleet(rows, active)  # W3
+            self._note_fleet_sessions(fleet_snapshot.sessions)
             active_slot = getattr(active, "slot", None) if active is not None else None
             limited_keys = {
                 _session_limit_key(sess, active_slot)
@@ -6438,6 +7499,7 @@ class BackgroundWorker:
                         if not error_override:
                             error_override = self._accounts_diagnosis(rows)
                         fleet_snapshot = self._collect_fleet(rows, active)
+                        self._note_fleet_sessions(fleet_snapshot.sessions)
                         new_active_slot = getattr(active, "slot", None) if active is not None else None
                         if new_active_slot != active_slot:
                             self._seen_rate_limit_sessions.update(
@@ -6464,6 +7526,7 @@ class BackgroundWorker:
                     account_notes=_account_notes_of(self._accounts),
                     account_note_kinds=_account_note_kinds_of(self._accounts),
                     alert=_alert_of(self._accounts),
+                    account_choice=_account_choice_of(self._accounts),
                     unmanaged_login=_unmanaged_login_of(self._accounts),
                     recent_events=_recent_events_of(self._accounts),
                     switch_note=_switch_note_of(self._accounts),
@@ -6476,6 +7539,7 @@ class BackgroundWorker:
                     fable_burn_eta_minutes=_fable_burn_eta_minutes_of(self._accounts),
                     fable_burn_rate_pct_per_min=_fable_burn_rate_pct_per_min_of(self._accounts),
                     autoswitch_strategy=self._read_autoswitch_strategy(),
+                    **self._ownership_env_fields(),
                 )
             )
         except Exception as exc:
@@ -6505,6 +7569,14 @@ class BackgroundWorker:
         except Exception:
             return None
         return path.parent if path is not None else None
+
+    def _note_fleet_sessions(self, sessions: Any) -> None:
+        note_fn = getattr(self._accounts, "note_fleet_sessions", None)
+        if callable(note_fn):
+            try:
+                note_fn(sessions)
+            except Exception as exc:
+                _log(f"note_fleet_sessions failed: {_describe(exc)}")
 
     def _collect_fleet(
         self, rows: tuple[AccountRow, ...], active: AccountRow | None
@@ -7577,6 +8649,12 @@ _CONTROL_TONE_ROLE: dict[str, str] = {"good": "good_text", "warn": "warn_text", 
 """A control-room tone (:func:`control.sentence_tone`) -> a native menu TEXT role; no
 tone is ``label``, the menu's plain text."""
 
+QUEUE_MAX_AGE_INTERVALS = 3
+"""A heavy-check reading older than this many Capacity intervals is dropped (``None``, drawn
+``not read``) while Capacity's pass keeps failing: the queue is read only with a pass that
+succeeds, and a stale ``1 running`` must not stand for as long as the failures last."""
+
+
 _CONTROL_UNREAD = "Session details could not be read"
 """What a sessions list says when the worker published no control room (SPEC-CAPACITY 13.7)."""
 
@@ -7791,6 +8869,7 @@ class CCUsageWidgetApp(rumps.App):
         self._worker.attach_notifier(
             notify_mod.build_notifier(settings=lambda: self.snapshot().settings, log=_log)
         )
+        self._worker.attach_ownership_env_probe(OwnershipEnvProbe())
         self._attach_self_restart()
         self._worker.submit(_CMD_WIRE_SOURCES, None)
         self._worker.start()
@@ -8376,7 +9455,7 @@ class CCUsageWidgetApp(rumps.App):
             if show_alias:
                 parts.append([(_title_alias(_display_name(active)), None)])
             note = notes.get(active.slot)
-            binding = _binding_window(active, tuple(snapshot.autoswitch_models or ()))
+            binding = _binding_window(active, _effective_autoswitch_models(snapshot))
             walled = (
                 binding
                 if binding is not None
@@ -8603,7 +9682,7 @@ class CCUsageWidgetApp(rumps.App):
                 )
             else:
                 binding = _binding_window(
-                    active, tuple(snapshot.autoswitch_models or ())
+                    active, _effective_autoswitch_models(snapshot)
                 ) or _binding_window(active, ("all",))
                 if binding is not None:
                     figures.append(
@@ -8850,7 +9929,7 @@ class CCUsageWidgetApp(rumps.App):
         active = snapshot.active
         if active is None or active.slot in snapshot.account_notes:
             return kind
-        binding = _binding_window(active, snapshot.autoswitch_models)
+        binding = _binding_window(active, _effective_autoswitch_models(snapshot))
         if binding is not None and binding[1] >= self._title_threshold(snapshot):
             return kind
         return None
@@ -8922,11 +10001,17 @@ class CCUsageWidgetApp(rumps.App):
         """
         active = snapshot.active
         threshold = self._title_threshold(snapshot)
-        models = tuple(snapshot.autoswitch_models or ())
+        models = _effective_autoswitch_models(snapshot)
         binding = _binding_window(active, models)
         at_limit = binding is not None and binding[1] >= threshold
         alert_kind = snapshot.alert[0] if snapshot.alert is not None else ""
-        if not at_limit and alert_kind not in _TITLE_FLEET_ALERT_KINDS:
+        # A fleet-wide Fable fallback is itself a standing condition worth the
+        # width: the count (by 5h/7d room) says how much rotation is left.
+        if (
+            not at_limit
+            and alert_kind not in _TITLE_FLEET_ALERT_KINDS
+            and not _fable_fallback_active(snapshot)
+        ):
             return ""
 
         rows = [
@@ -9422,8 +10507,16 @@ class CCUsageWidgetApp(rumps.App):
             capacity_stop=lambda lefts: self._after_menu(lambda: self._on_capacity_stop(tuple(lefts))),
             capacity_force_stop=lambda left: self._after_menu(lambda: self._on_capacity_force_stop(left)),
             worktree_trash=lambda rows: self._after_menu(lambda: self._on_worktree_trash(tuple(rows))),
+            worktree_trash_tier=lambda tier, rows: self._after_menu(
+                lambda: self._on_worktree_trash_tier(str(tier), tuple(rows))),
+            worktree_trash_one=lambda row: self._after_menu(lambda: self._on_worktree_trash_one(row)),
+            # No sheet, so nothing waits for the menu to close: the page keeps the menu open.
+            worktree_trash_stop=lambda: self._on_worktree_trash_stop(),
             worktree_put_back=lambda item: self._after_menu(lambda: self._on_worktree_put_back(item)),
             worktree_reveal=lambda row: self._on_worktree_reveal(row),
+            session_end=lambda line: self._after_menu(lambda: self._on_session_end(line)),
+            app_quit=lambda offer: self._after_menu(lambda: self._on_app_quit(offer)),
+            app_restart=lambda offer: self._after_menu(lambda: self._on_app_restart(offer)),
             pin_session_dir=pin_session_dir_from_theme,
             unpin_session_dir=unpin_session_dir_from_theme,
             export_csv=lambda: self._on_export_csv(None),
@@ -9477,7 +10570,7 @@ class CCUsageWidgetApp(rumps.App):
         if kind == "sessions":
             item = _submenu(title, self._session_items(snapshot))
         elif kind == "capacity":
-            item = _submenu(title, self._capacity_items(snapshot, detail=True))
+            item = _submenu(title, self._capacity_items(snapshot, widget=True))
             if row.get("tooltip"):
                 item._menuitem.setToolTip_(_ns(row["tooltip"]))
         elif kind == "recent":
@@ -9719,7 +10812,7 @@ class CCUsageWidgetApp(rumps.App):
         self, snapshot: UiSnapshot, now: float
     ) -> tuple[list[tuple[str, str | None]], list[tuple[str, str | None]]]:
         """L1: which Claude account, how close to its BINDING window, what next."""
-        models = tuple(snapshot.autoswitch_models or ())
+        models = _effective_autoswitch_models(snapshot)
         notes = snapshot.account_notes
         active = snapshot.active
         line1: list[tuple[str, str | None]] = [("Claude · ", "dim")]
@@ -9914,7 +11007,7 @@ class CCUsageWidgetApp(rumps.App):
         if not snapshot.accounts:
             return []
         now = self._now()
-        models = tuple(snapshot.autoswitch_models or ())
+        models = _effective_autoswitch_models(snapshot)
         notes = snapshot.account_notes
         room = _claude_room(snapshot)
         header = "Claude" + (f" · {room[0]}/{room[1]} room" if room is not None else "")
@@ -10164,7 +11257,10 @@ class CCUsageWidgetApp(rumps.App):
             # Upstream writes the earliest reset as an ISO-UTC instant; the
             # operator acts on a wall clock (2026-09-01: seven hours out).
             line = _localize_instants(line)[:MAX_ERROR_CHARS]
-            if kind in (ALERT_EXTERNAL_SWITCH, ALERT_GHOST_FLIP, ALERT_UNMANAGED_LOGIN):
+            if kind == ALERT_ACCOUNT_CHOICE:
+                # Fixed wording: upstream's line may name an account or folder.
+                items.append(_info(_account_choice_menu_line(snapshot.alert[1])))
+            elif kind in (ALERT_EXTERNAL_SWITCH, ALERT_GHOST_FLIP, ALERT_UNMANAGED_LOGIN):
                 # Not prefixed "autoswitch:" — attributing it to the engine is
                 # the opposite of what this verdict says (an unmanaged login is
                 # the widget's own reading too). Skipped while it IS
@@ -10894,7 +11990,7 @@ class CCUsageWidgetApp(rumps.App):
         items.append(_info(f"  {fleet.PIN_HINT}"))
         return _dedupe_titles(items)
 
-    def _capacity_items(self, snapshot: UiSnapshot, *, detail: bool = False) -> list[Any]:
+    def _capacity_items(self, snapshot: UiSnapshot, *, detail: bool = False, widget: bool = False) -> list[Any]:
         """The Mac section (SPEC-CAPACITY 3.1, 4.13): how full this Mac is and who holds it.
 
         Absent snapshot, absent section - the rule :meth:`_session_items`
@@ -10904,8 +12000,11 @@ class CCUsageWidgetApp(rumps.App):
         Inline: the headline, the machine lines, runaways, the panel's own
         footprint and any note. Sessions, AI tools and other heavy apps are
         submenus whose parent says the count and the total, so the glance menu
-        stays a glance. ``detail=True`` is the common tail's ``Mac ▸``
-        submenu: every group inline, plus the busiest processes.
+        stays a glance. ``detail=True`` is every group inline, plus the busiest
+        processes. ``widget=True`` (the common tail's ``Mac ▸`` submenu) is that detail
+        led by :meth:`_mac_widget_items`, which says what the Mac tab says (SPEC-CAPACITY
+        15.8): the answer, memory, idle sessions with End…, the worktree tiers with the
+        safe group's Move, and the low-memory notice switch.
 
         A failed pass draws its notes and no figure (SPEC 3.3). Every title
         goes through :func:`_capacity_title`, so a long session name can
@@ -10914,11 +12013,14 @@ class CCUsageWidgetApp(rumps.App):
         from .capacity import fmt_size
         from .themes import CAPACITY_GROUP_TITLES, CAPACITY_SECTION_GROUPS, capacity_view
 
+        detail = detail or widget
         cap = getattr(snapshot, "capacity", None)
         view = capacity_view(cap)
         if view is None:
-            # Worktrees keep their submenu with Capacity off (SPEC-CAPACITY 14.8).
-            return self._worktree_items(snapshot, "" if detail else "  ")
+            # Worktrees keep their submenu with Capacity off (SPEC-CAPACITY 14.8). With no
+            # headline to lead, the widget's own answer words lead.
+            lead = [*self._mac_widget_items(snapshot, answer=True), None] if widget else []
+            return _dedupe_titles(lead + self._worktree_items(snapshot, "" if detail else "  "))
         indent = "" if detail else "  "
         head = _info(_capacity_title(view.headline if detail else f"Mac  {view.headline}"))
         _capacity_tint(head, "label" if not view.ok else _CAPACITY_TEXT_ROLE.get(view.severity, "label"))
@@ -10927,6 +12029,10 @@ class CCUsageWidgetApp(rumps.App):
         room = getattr(snapshot, "control", None)
         if room is not None:
             items.extend(self._control_sentence_items(room, indent))
+        if widget:
+            # The headline and the sentence are the answer, as every layout words it (SPEC 3.1,
+            # 13.7): the widget's lines follow them rather than saying the answer a second time.
+            items += [*self._mac_widget_items(snapshot, answer=False), None]
         if not view.ok:
             items.extend(_info(_capacity_title(f"{indent}! {row.left}")) for row in view.rows)
             if room is not None:
@@ -10963,6 +12069,161 @@ class CCUsageWidgetApp(rumps.App):
         items.append(rumps.MenuItem(_capacity_title(f"{indent}Open Activity Monitor"),
                                     callback=self._on_open_activity_monitor))
         return _dedupe_titles(items)
+
+    def _mac_widget_items(self, snapshot: UiSnapshot, *, answer: bool = True) -> list[Any]:
+        """What the Mac tab says, as native rows (SPEC-CAPACITY 15.8, widget-words): the answer
+        in its large words and the model's sentence; the memory line, with the compressed-memory
+        line from 80% of what macOS allows; the heavy checks; the idle sessions, each with an
+        ``End…`` only where the row's ``can_end`` is true; the worktree tiers, each a submenu of
+        its rows with its count and size (a row click shows its folder), the safe group's
+        ``Move N to the Trash…`` (or ``Moving 4 of 10`` and ``Stop`` while a batch runs); and
+        ``Notify me when memory runs low`` with its check. Pure over the snapshot: no folder,
+        process or clock is read, and every action asks first on the same handlers the tab uses."""
+        from . import control, heavy_queue
+        from .capacity import WALL_AT, WALL_NEAR, fmt_gb, fmt_size, wall_pct, wall_share
+
+        room = getattr(snapshot, "control", None)
+        cap = getattr(snapshot, "capacity", None)
+        start = getattr(room, "start", None)
+        items: list[Any] = []
+
+        # 1. The answer (widget-words, the hero): the verdict words of themes.mac_answer, the one
+        # model the Mac tab's answer card draws, so the two can never give different answers to
+        # "can I start another" for one snapshot. Left to the caller when it already leads with
+        # the headline and the sentence (answer=False).
+        if answer:
+            from .themes import mac_answer
+
+            said = mac_answer(room, cap)
+            role = _CONTROL_TONE_ROLE.get(said.tone, "label")
+            head = _info(_capacity_title(said.words))
+            _capacity_tint(head, role)
+            items.append(head)
+            sentence = str(getattr(start, "sentence", "") or "")
+            if sentence:
+                items.extend(_capacity_wrapped_items(sentence, "  ", role))
+
+        # 2. Memory: one line of facts; the wall only from 80%, in the state's colour.
+        machine = getattr(cap, "machine", None) if cap is not None and getattr(cap, "ok", False) else None
+        if machine is not None and int(getattr(machine, "ram_total", 0) or 0) > 0:
+            line = (f"Memory {int(machine.wanted) / (1024 ** 3):.1f} of {fmt_gb(machine.ram_total)}"
+                    f" · Swap {fmt_size(int(machine.swap_used or 0))}")
+        else:
+            line = "Memory not read"
+        items.append(_info(_capacity_title(line)))
+        share = wall_share(machine)
+        if share is not None and share >= WALL_NEAR:
+            items.extend(_capacity_wrapped_items(f"Compressed memory {wall_pct(share)}% of what macOS allows", "",
+                                                 "crit_text" if share >= WALL_AT else "warn_text"))
+        queue = getattr(snapshot, "queue", None)
+        if queue is not None:
+            items.append(_info(_capacity_pair_title("", "Heavy checks", heavy_queue.queue_words(queue))))
+
+        # 3. Idle sessions, each with End… only where the model offers it.
+        idle = [line for line in (getattr(room, "sessions", ()) or ()) if str(getattr(line, "state", "")) == "idle"]
+        if idle:
+            items += [None, _info(_capacity_title(f"Idle sessions  {len(idle)}"))]
+            for line in idle:
+                row = _info("")
+                _control_row_dress(row, line, room, "  ")
+                note = str(getattr(line, "end_note", "") or "")
+                if not bool(getattr(line, "can_end", False)) and note:
+                    try:
+                        row._menuitem.setToolTip_(_ns(f"{control.row_tip(line, at=room.built_at)}\n"
+                                                      f"Not offered here: {note}"))
+                    except Exception:
+                        pass
+                items.append(row)
+                if bool(getattr(line, "can_end", False)):
+                    name = " ".join(str(getattr(line, "name", "") or "").split()) or "this session"
+                    end = rumps.MenuItem(_capacity_title(f"    End {name}…"),
+                                         callback=lambda _sender, ln=line: self._on_session_end(ln))
+                    try:
+                        end._menuitem.setToolTip_(_ns("Asks first. Its conversation is saved."))
+                    except Exception:
+                        pass
+                    items.append(end)
+
+        # 4. The worktree tiers, the order of SPEC 15.2.
+        items += self._mac_tier_items(getattr(snapshot, "worktrees", None))
+
+        # 5. The notice switch (the existing capacity_notifications_enabled).
+        key = "capacity_notifications_enabled"
+        on = bool(snapshot.settings.get(key, SETTINGS_DEFAULTS.get(key, True)))
+        items += [None, _check(rumps.MenuItem("Notify me when memory runs low",
+                                              callback=self._make_setting_toggle(key)), on)]
+        return items
+
+    def _mac_tier_items(self, wt: Any) -> list[Any]:
+        """The worktree groups by tier (SPEC-CAPACITY 15.2), each ``Can go  32`` over ``at least
+        6.4 GB``, opening to its rows largest first; the safe group's one move; ``Moving 4 of 10``
+        and ``Stop`` while a batch runs, under the group that batch moves (``moving_tier``). The
+        groups, their titles, plain lines, row order and sizes are :func:`themes.worktree_tiers`,
+        the model the Mac tab draws, so the two surfaces cannot drift apart. Nothing while no
+        complete-or-partial read exists. An ignored file's name never appears here (15.2: only a
+        single folder's sheet shows those)."""
+        from .themes import worktree_tiers, wt_can_reveal, wt_name, wt_row_line, wt_size
+        from .worktrees import WORKTREE_TIERS
+
+        # The kept rows (the theme's "Stay") have no action and stay in the Worktrees submenu.
+        groups = [g for g in worktree_tiers(wt) or () if g.tier in WORKTREE_TIERS]
+        moving = getattr(wt, "moving", None) if groups else None
+        if not groups:
+            return []
+        # The batch's group travels in data (WorktreeSnapshot.moving_tier). A batch with no tier
+        # said (a snapshot from before the field) is shown on Can go, as the widget shows it.
+        moving_tier = str(getattr(wt, "moving_tier", "") or "") or "safe"
+        if moving is not None and moving_tier not in {g.tier for g in groups}:
+            # Its group has no row left (the batch moved them all): the progress and its Stop
+            # still show, after the last group, rather than vanish while the batch runs.
+            moving_tier = groups[-1].tier
+        items: list[Any] = [None]
+        for group in groups:
+            children: list[Any] = [_info(_capacity_title(group.line)), None]
+            for row in group.rows:
+                figure = wt_size(row)
+                count = getattr(row, "local_count", 0)
+                if group.tier == "local" and isinstance(count, int) and count > 0:
+                    figure = f"{count} local {'file' if count == 1 else 'files'} · {figure}"
+                left = wt_name(row)
+                if wt_can_reveal(row):
+                    child = rumps.MenuItem(_capacity_pair_title("", left, figure, WORKTREE_ROW_TITLE_W),
+                                           callback=lambda _sender, r=row: self._on_worktree_reveal(r))
+                else:
+                    child = _info(_capacity_pair_title("", left, figure, WORKTREE_ROW_TITLE_W))
+                try:
+                    child._menuitem.setToolTip_(_ns(wt_row_line(row)))
+                except Exception:
+                    pass
+                children.append(child)
+            # Two lines, as an offered row's are: the group and its count, then its size. On one
+            # line the longest title and a size passed the menu's 270 pt and lost the title's end.
+            size = group.size_text
+            parent = _submenu(_capacity_title(f"{group.title}  {group.count}"), children)
+            try:
+                parent._menuitem.setToolTip_(_ns(f"{group.line}\n{size}"))
+            except Exception:
+                pass
+            items += [parent, _info(_capacity_title(f"  {size}"))]
+            if moving is not None and group.tier == moving_tier:
+                done, total = moving
+                items.append(_info(_capacity_title(f"  Moving {int(done)} of {int(total)}")))
+                stop = rumps.MenuItem(_capacity_title("  Stop"), callback=lambda _sender: self._on_worktree_trash_stop())
+                try:
+                    stop._menuitem.setToolTip_(_ns("Stop ends it after the folder in hand."))
+                except Exception:
+                    pass
+                items.append(stop)
+            elif group.tier == "safe":
+                safe = tuple(group.rows)
+                label = _capacity_title(f"  Move {len(safe)} to the Trash…")
+                if moving is not None:
+                    # Another group's batch runs: one batch at a time, so this move is dimmed.
+                    items.append(_info(label))
+                else:
+                    items.append(rumps.MenuItem(
+                        label, callback=lambda _sender, rows=safe: self._on_worktree_trash_tier("safe", rows)))
+        return items
 
     def _worktree_items(self, snapshot: UiSnapshot, indent: str) -> list[Any]:
         """One ``Worktrees`` submenu (SPEC-CAPACITY 14.8) for Glance, Classic and the tail's Mac
@@ -11179,6 +12440,57 @@ class CCUsageWidgetApp(rumps.App):
         self._worker.submit(_CMD_CAPACITY_FORCE_STOP, (int(leftover.pid), int(leftover.start_us)))
         return True
 
+    def _on_session_end(self, line: Any) -> bool:
+        """Ask, then hand one idle session's identity to the worker (SPEC-CAPACITY 15.6).
+
+        Offered only for a row of the published room whose ``can_end`` is true, with a known
+        identity. The sheet is built from that row alone: the AppKit thread reads no process
+        and no file. The worker reads the registry and the process table again before the one
+        SIGTERM, so a row drawn a minute ago that has since started working is refused. A "no"
+        sends nothing and writes one line with no name. Returns whether the command was sent."""
+        if line is None or not bool(getattr(line, "can_end", False)):
+            return False
+        ident = _session_end_identity((getattr(line, "pid", None), getattr(line, "start_us", None)))
+        if ident is None:
+            return False
+        room = self.snapshot().control
+        at = getattr(room, "built_at", None) if room is not None else None
+        title, message, ok = _themes.session_end_sheet(line, at=at)
+        if not self._confirm_cb(title, message, ok):
+            _log("session end declined")
+            return False
+        self._worker.submit(_CMD_SESSION_END, ident)
+        return True
+
+    def _on_app_action(self, offer: Any, kind: str) -> bool:
+        """Ask, then hand one app's identity to the worker (SPEC-CAPACITY 16.3).
+
+        Offered only for an offer of the published snapshot whose ``can_quit`` (or
+        ``can_restart``) is true and whose identity is whole. The sheet is built from that offer
+        alone: the AppKit thread lists no app and reads no process. The worker lists the
+        running apps again before anything is sent, so an app that restarted since the row was
+        drawn is refused. A "no" sends nothing and writes one line with no name."""
+        restart = kind == "restart"
+        if offer is None or not bool(getattr(offer, "can_restart" if restart else "can_quit", False)):
+            return False
+        ident = _app_identity((getattr(offer, "bundle_id", None), getattr(offer, "pid", None),
+                               getattr(offer, "launched_at", None)))
+        if ident is None:
+            return False
+        sheet = _themes.app_restart_sheet if restart else _themes.app_quit_sheet
+        title, message, ok = sheet(offer)
+        if not self._confirm_cb(title, message, ok):
+            _log(f"app {kind} declined")
+            return False
+        self._worker.submit(_CMD_APP_RESTART if restart else _CMD_APP_QUIT, ident)
+        return True
+
+    def _on_app_quit(self, offer: Any) -> bool:
+        return self._on_app_action(offer, "quit")
+
+    def _on_app_restart(self, offer: Any) -> bool:
+        return self._on_app_action(offer, "restart")
+
     def _on_worktree_trash(self, rows: Sequence[Any]) -> bool:
         """Ask, then hand the tokens to the worker (SPEC-CAPACITY 14.5).
 
@@ -11205,6 +12517,61 @@ class CCUsageWidgetApp(rumps.App):
                  + (f" and {len(offered) - 1} more" if len(offered) > 1 else ""))
             return False
         self._worker.submit(_CMD_WORKTREE_TRASH, tuple(str(row.token) for row in offered))
+        return True
+
+    def _on_worktree_trash_tier(self, tier: str, rows: Sequence[Any]) -> bool:
+        """Ask, then hand one tier's tokens to the worker (SPEC-CAPACITY 15.2, 15.4).
+
+        Only the rows whose own tier is *tier* are kept, each token once and only one of the
+        shape :func:`worktrees.token_for` gives; the sheet is built from exactly those rows and,
+        on yes, exactly their tokens go in a ``TrashAsk`` that allows *tier* alone. So a row of
+        another tier that rode along in *rows* can neither be named in the sheet nor moved, and
+        the worker refuses ``tier_changed`` for one whose tier moved since the snapshot. An
+        empty or unknown tier is refused, and so is ``work`` for more than one row: a folder
+        that holds work goes one at a time, after a sheet about that folder. A "no" sends
+        nothing and writes one short line. Returns whether the command was sent."""
+        from .worktrees import WORKTREE_TIERS
+        from .worktrees_job import TrashAsk
+
+        tier = str(tier or "")
+        if tier not in WORKTREE_TIERS:
+            return False
+        seen: set[str] = set()
+        chosen: list[Any] = []
+        for row in rows:
+            token = str(getattr(row, "token", "") or "")
+            if str(getattr(row, "tier", "") or "") != tier or token in seen:
+                continue
+            if not _worktree_token_ok(token):
+                continue
+            seen.add(token)
+            chosen.append(row)
+        if not chosen or (tier == "work" and len(chosen) != 1):
+            return False
+        if tier == "work":
+            title, message, ok = _themes.worktree_trash_one_sheet(chosen[0])
+        else:
+            title, message, ok = _themes.worktree_trash_tier_sheet(tier, chosen)
+        if not self._confirm_cb(title, message, ok):
+            _log(f"worktrees: move of {len(chosen)} {tier} declined")
+            return False
+        self._worker.submit(_CMD_WORKTREE_TRASH, TrashAsk(tuple(str(row.token) for row in chosen), allow=(tier,)))
+        return True
+
+    def _on_worktree_trash_one(self, row: Any) -> bool:
+        """Ask, then hand one row's token to the worker with its own tier as the only one
+        allowed: :func:`themes.worktree_trash_one_sheet` says what that folder holds (for a
+        ``work`` row, what exists only there). A row in no tier (kept) is refused. Returns
+        whether the command was sent."""
+        tier = str(getattr(row, "tier", "") or "") if row is not None else ""
+        if not tier:
+            return False
+        return self._on_worktree_trash_tier(tier, (row,))
+
+    def _on_worktree_trash_stop(self) -> bool:
+        """End the batch that is moving, after the folder in hand. No sheet: a stop moves
+        nothing, and every folder already moved keeps its Put back. Returns True (sent)."""
+        self._worker.submit(_CMD_WORKTREE_TRASH_STOP, None)
         return True
 
     def _on_worktree_put_back(self, item: Any) -> bool:

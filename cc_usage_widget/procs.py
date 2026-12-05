@@ -141,6 +141,33 @@ class HostSample:
     """One of :data:`THERMAL_LEVELS`, or ``unknown`` when neither source could be read."""
     disk_free: int = 0
     disk_total: int = 0
+    wall_used: int | None = None
+    """Compressor segments in use (``vm.compressor.segment.total``); ``None`` when unread."""
+    wall_limit: int | None = None
+    """The most segments macOS allows (``vm.compressor.segment.limit``); ``None`` when unread
+    or zero. At the limit macOS ends processes to make room (SPEC-CAPACITY 15.1, 15.7)."""
+
+
+WALL_USED_KEY = "vm.compressor.segment.total"
+WALL_LIMIT_KEY = "vm.compressor.segment.limit"
+
+
+def read_wall(sysctl_int: "Callable[[str], int | None]") -> tuple[int | None, int | None]:
+    """``(used, limit)`` of the compressor's segments, or ``(None, None)``.
+
+    The pair is all or nothing: a Mac that lacks either counter, or answers zero for the
+    limit, gives two ``None`` and the panel then claims nothing about the wall. A zero
+    read as a real limit would turn any use into a share above 100%, and a missing count
+    read as zero would say "empty" about a store that was never read (the honesty rule).
+    *sysctl_int* is the table's own reader (``LibprocTable._sysctl_int``); it never raises."""
+    try:
+        used = sysctl_int(WALL_USED_KEY)
+        limit = sysctl_int(WALL_LIMIT_KEY)
+    except Exception:
+        return None, None
+    if used is None or limit is None or limit <= 0 or used < 0:
+        return None, None
+    return int(used), int(limit)
 
 
 class ProcTable(Protocol):
@@ -437,6 +464,7 @@ class LibprocTable:
                     continue
                 disk_free, disk_total = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
                 break
+            wall_used, wall_limit = read_wall(self._sysctl_int)
             return HostSample(
                 ram_total=self._ram,
                 free=int(vm.free_count) * page,
@@ -457,6 +485,8 @@ class LibprocTable:
                 thermal=self._thermal(),
                 disk_free=int(disk_free),
                 disk_total=int(disk_total),
+                wall_used=wall_used,
+                wall_limit=wall_limit,
             )
         except Exception:
             return None
@@ -556,6 +586,13 @@ def _thermal_state() -> str:
 
 PS_FOREIGN_ARGV = ("/bin/ps", "-axo", "pid=,uid=,rss=,comm=")
 """The one ``ps`` call Capacity makes, for what libproc cannot read: other users' processes."""
+
+TOP_SYSTEM_BIG_ARGV = ("/usr/bin/top", "-l", "1", "-o", "mem", "-n", "30", "-stats", "pid,mem,cmprs,command")
+"""The one ``top`` call Capacity makes (SPEC-CAPACITY 15.7): the 30 largest processes of
+anyone by footprint, with their compressed part. Measured on the Mac it was built for
+(5 December 2026, about 800 processes, two calls): 1.86 and 2.06 s of wall time, 1.68 and
+1.90 s of CPU (almost all of it system time), so it runs at most every 300 s and never inside
+a pass."""
 
 
 def run_ps(argv: Sequence[str], timeout: float) -> str:

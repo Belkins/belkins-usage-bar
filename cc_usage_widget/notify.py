@@ -52,6 +52,7 @@ CLI::
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import importlib
 import json
 import math
@@ -70,6 +71,7 @@ from pathlib import Path
 from typing import Any, Callable, Final, Mapping, Sequence
 
 from .contracts import (
+    ALERT_ACCOUNT_CHOICE,
     ALERT_ALL_EXHAUSTED,
     ALERT_UNMANAGED_LOGIN,
     APP_BRAND,
@@ -159,11 +161,13 @@ pass that could not read the process table says nothing about whether memory
 is still critical, and releasing on it would announce everything again on the
 next good pass."""
 
-_CAPACITY_SOFT_STATES: Final[tuple[str, ...]] = ("few_left", "swapping", "heat", "cpu")
+_CAPACITY_SOFT_STATES: Final[tuple[str, ...]] = ("few_left", "swapping", "wall", "heat", "cpu")
 """The states that notify only with ``capacity_notify_soft_states`` on
 (SPEC-CAPACITY 4.11). The evidence Mac sat in "warning" pressure with two to
 three times its core count in load for a whole day (trap 2.10): a default
-notification for any of these would be raised all day."""
+notification for any of these would be raised all day. ``wall`` (15.7) is the
+compressor's store from 80% of its limit; at 90% the state is critical and
+notifies through ``capacity:critical`` with the wall's own sentence."""
 
 FABLE_BURN_WARN_MINUTES: Final[float] = 12.0
 """Warn once when estimated minutes until active Fable reaches 100% drops below
@@ -436,6 +440,14 @@ def _pct_events(
     return events
 
 
+def _account_choice_episode(choice: Any) -> int | None:
+    """``episode`` of a structured account-choice verdict (an int), else ``None``."""
+    episode = getattr(choice, "episode", None)
+    if isinstance(episode, int) and not isinstance(episode, bool) and episode > 0:
+        return episode
+    return None
+
+
 def _standing_conditions(
     snapshot: Any,
     *,
@@ -469,6 +481,7 @@ def _standing_conditions(
             out.update(_imminent_unlock_conditions(snapshot, now=now))
     if threshold is not None:
         out.update(_spend_conditions(snapshot, threshold=threshold))
+        out.update(_pinned_threshold_conditions(snapshot, threshold=threshold))
     if unpriced_min_tokens:
         out.update(_unpriced_conditions(snapshot, min_tokens=unpriced_min_tokens))
     out.update(_claude_plan_expired_conditions(snapshot))
@@ -493,6 +506,27 @@ def _standing_conditions(
                 title=f"{APP_TITLE} · all accounts exhausted",
                 subtitle=alert_text,
                 message="Every enabled Claude account is at its quota wall",
+            )
+        elif alert_kind == ALERT_ACCOUNT_CHOICE and alert_text:
+            # One notification per switch episode, keyed on the structured verdict
+            # (`snapshot.account_choice.episode`, the switch's wall ms): a change of
+            # wording can neither re-fire nor merge episodes. A snapshot without
+            # the structured verdict (an older adapter) falls back to a digest of
+            # the sanitised sentence.
+            episode = _account_choice_episode(getattr(snapshot, "account_choice", None))
+            if episode is not None:
+                key = f"alert:account_choice:e{episode}"
+            else:
+                digest = hashlib.sha256(alert_text.encode("utf-8")).hexdigest()[:12]
+                key = f"alert:account_choice:{digest}"
+            out[key] = Event(
+                key=key,
+                kind="alert",
+                severity=SEVERITY_WARN,
+                scope=SCOPE_SENTINEL,
+                title=f"{APP_TITLE} · sessions will ask for an account",
+                subtitle=alert_text,
+                message="Each follower asks once on its next message",
             )
         elif alert_kind == ALERT_UNMANAGED_LOGIN:
             out["alert:unmanaged_login"] = Event(
@@ -1277,6 +1311,93 @@ def _latched_session_conditions(snapshot: Any) -> dict[str, Event]:
     return out
 
 
+PINNED_WEEKLY_LINE_DEFAULT: Final[float] = 88.0
+"""The weekly/Fable proactive line when the snapshot carries none (the
+Preserved-Thinking Guard's default ``weekly_threshold``)."""
+
+
+def _snapshot_float(snapshot: Any, name: str) -> float | None:
+    raw = getattr(snapshot, name, None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _pinned_threshold_conditions(snapshot: Any, *, threshold: float) -> dict[str, Event]:
+    """``pinned-threshold:<slot>`` - a Claude slot at its proactive line while live
+    PINNED sessions run on it.
+
+    Autoswitch moves the default login, never a pinned session: one on a slot
+    nearing its wall can only finish its work or hand off. The line is the lower
+    of the notification threshold and the autoswitch line - 5h against
+    ``autoswitch_threshold``, 7d/scoped against the weekly line
+    (``autoswitch_weekly_threshold``, default 88%). One event per slot (the
+    ledger holds it while the slot stays hot, whatever sessions come and go);
+    names are the sessions' own labels or directory basenames, never paths."""
+    out: dict[str, Event] = {}
+    sessions = getattr(snapshot, "sessions", ()) or ()
+    if not sessions:
+        return out
+    pinned_by_slot: dict[int, list[str]] = {}
+    for sess in sessions:
+        if not bool(getattr(sess, "pinned", False)):
+            continue
+        slot = getattr(sess, "slot", None)
+        if slot is None or isinstance(slot, bool):
+            continue
+        try:
+            slot_num = int(slot)
+        except (TypeError, ValueError):
+            continue
+        label = str(getattr(sess, "name", "") or "").strip()[:32] or _session_dir_name(getattr(sess, "cwd", ""))[:32]
+        names = pinned_by_slot.setdefault(slot_num, [])
+        if label not in names:
+            names.append(label)
+    if not pinned_by_slot:
+        return out
+    five_line = threshold
+    auto_5h = _snapshot_float(snapshot, "autoswitch_threshold")
+    if auto_5h is not None:
+        five_line = min(five_line, auto_5h)
+    weekly_line = _snapshot_float(snapshot, "autoswitch_weekly_threshold")
+    weekly_line = min(threshold, weekly_line if weekly_line is not None else PINNED_WEEKLY_LINE_DEFAULT)
+    for row in getattr(snapshot, "accounts", ()) or ():
+        if str(getattr(row, "vendor", VENDOR_CLAUDE) or VENDOR_CLAUDE) != VENDOR_CLAUDE:
+            continue
+        try:
+            slot_num = int(getattr(row, "slot", -1))
+        except (TypeError, ValueError):
+            continue
+        names = pinned_by_slot.get(slot_num)
+        if not names:
+            continue
+        peak: float | None = None
+        for window_key, _label, pct, _resets in _windows(row):
+            if pct is None:
+                continue
+            line = five_line if window_key == _FIVE_HOUR_KEY else weekly_line
+            if float(pct) >= line and (peak is None or float(pct) > peak):
+                peak = float(pct)
+        if peak is None:
+            continue
+        shown = ", ".join(names[:4]) + (f" +{len(names) - 4}" if len(names) > 4 else "")
+        key = f"pinned-threshold:{slot_num}"
+        out[key] = Event(
+            key=key,
+            kind="pinned-threshold",
+            severity=SEVERITY_WARN,
+            scope=SCOPE_FLEET,
+            title=f"{APP_TITLE} · pinned slot nearing limit",
+            subtitle=f"#{slot_num} at {format_pct(peak)}",
+            message=f"#{slot_num} at {format_pct(peak)}: finish or hand off {shown}",
+        )
+    return out
+
+
 def _fable_burn_conditions(
     snapshot: Any, *, max_minutes: float = FABLE_BURN_WARN_MINUTES
 ) -> dict[str, Event]:
@@ -1415,8 +1536,12 @@ def _capacity_conditions(snapshot: Any) -> dict[str, Event]:
     * ``capacity:self`` while the panel is over its own cap (SPEC 4.9);
     * ``capacity:big:<pid>:<start_us>`` per leftover that asks for attention
       (``capacity.LEFTOVER_ATTENTION``) and holds 1 GB or more (SPEC 12.8);
-    * ``capacity:state:<state>`` for ``few_left``, ``swapping``, ``heat`` and
-      ``cpu``, only with ``capacity_notify_soft_states`` on.
+    * ``capacity:state:<state>`` for ``few_left``, ``swapping``, ``wall``,
+      ``heat`` and ``cpu``, only with ``capacity_notify_soft_states`` on.
+
+    ``capacity:critical`` has two causes, kernel pressure and the compressor's
+    store at 90% of its limit (SPEC-CAPACITY 15.7); its subtitle is the engine's
+    reason, which names the cause.
 
     The ledger turns "while" into "on entering": a state that holds for six
     hours is one notification (trap 2.10). The engine's own windows (raised
@@ -1554,7 +1679,7 @@ def _capacity_conditions(snapshot: Any) -> dict[str, Event]:
                 scope=SCOPE_CAPACITY,
                 title=f"{APP_TITLE} · {STATE_WORDS.get(soft, soft)}",
                 subtitle=reason,
-                message=holder() if soft in ("few_left", "swapping") else "",
+                message=holder() if soft in ("few_left", "swapping", "wall") else "",
             )
     return out
 

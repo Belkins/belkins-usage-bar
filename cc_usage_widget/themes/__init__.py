@@ -132,10 +132,35 @@ class ThemeActions:
     """Ask, then move: one or several ``worktrees.Worktree`` rows from the snapshot that drew
     them. The app builds the sheet from them and, on yes, sends exactly their tokens to the
     worker, which judges each folder again before it moves (SPEC-CAPACITY 14.5)."""
+    worktree_trash_tier: Callable[[str, Sequence[Any]], Any] = _noop
+    """Ask, then move one tier's group (SPEC-CAPACITY 15.2, 15.4): ``tier`` is ``safe``,
+    ``yours`` or ``local`` and ``rows`` the snapshot's rows the group drew. The app keeps only
+    the rows whose own tier is ``tier``, builds :func:`worktree_trash_tier_sheet` from them and,
+    on yes, sends ``TrashAsk(tokens, allow=(tier,))`` with exactly their tokens. ``work`` is
+    never a group: it goes one folder at a time through :attr:`worktree_trash_one`."""
+    worktree_trash_one: Callable[[Any], Any] = _noop
+    """Ask, then move one row of any tier, with :func:`worktree_trash_one_sheet` (which for a
+    ``work`` row says what only that folder holds) and ``allow`` set to the row's own tier."""
+    worktree_trash_stop: Callable[[], Any] = _noop
+    """End the batch that is moving after the folder in hand. Asks nothing: it moves nothing,
+    and every folder already in the Trash keeps its Put back."""
     worktree_put_back: Callable[[Any], Any] = _noop
     """Ask, then put back one ``worktrees.TrashedWorktree``."""
     worktree_reveal: Callable[[Any], Any] = _noop
     """Show one row's folder in Finder through the worker, by its token; asks nothing."""
+    session_end: Callable[[Any], Any] = _noop
+    """Ask, then end: one ``control.SessionLine`` of the published room whose ``can_end`` is
+    true. The app builds :func:`session_end_sheet` from it and, on yes, sends its identity to
+    the worker, which reads the registry and the process table again before the one SIGTERM
+    (SPEC-CAPACITY 15.6)."""
+    app_quit: Callable[[Any], Any] = _noop
+    """Ask, then quit: one ``apps.AppOffer`` of the published snapshot whose ``can_quit`` is
+    true. The app builds :func:`app_quit_sheet` from it and, on yes, sends its identity
+    ``(bundle_id, pid, launched_at)`` to the worker, which lists the running apps again before
+    the one polite quit (SPEC-CAPACITY 16.3)."""
+    app_restart: Callable[[Any], Any] = _noop
+    """Ask, then restart: as :attr:`app_quit`, with :func:`app_restart_sheet`; the app is opened
+    again only once it has quit."""
     pin_session_dir: Callable[[str, int], Any] = _noop
     unpin_session_dir: Callable[[str], Any] = _noop
     export_csv: Callable[[], Any] = _noop
@@ -924,6 +949,36 @@ def capacity_force_stop_sheet(left: Any) -> tuple[str, str, str]:
     return title, message, "Force stop"
 
 
+def session_end_sheet(line: Any, *, at: float | None = None) -> tuple[str, str, str]:
+    """``(title, body, button)`` in front of ending one idle session (SPEC-CAPACITY 15.6):
+    the title names the session; the body says how long it has been idle, how much memory it
+    holds, that its conversation is saved and that ``claude --resume`` in its folder continues
+    it. Built from the row alone (no path, no id, nothing read on the AppKit thread); the words
+    are :func:`session_end.sheet`'s, which the CLI prints too. *at* is the room's
+    ``built_at``; without it the idle time is left out rather than guessed."""
+    from .. import session_end
+
+    return session_end.sheet(line, at=at)
+
+
+def app_quit_sheet(offer: Any) -> tuple[str, str, str]:
+    """``(title, body, button)`` in front of quitting one app (SPEC-CAPACITY 16.3): its name,
+    its memory, what stops with it (its windows; for Antigravity its agents; for the container
+    VM its containers), and that it may ask to save. Built from the offer alone; the words are
+    :func:`apps.sheet`'s, which ``bswap apps quit`` prints too."""
+    from .. import apps
+
+    return apps.sheet(offer, "quit")
+
+
+def app_restart_sheet(offer: Any) -> tuple[str, str, str]:
+    """As :func:`app_quit_sheet`, and that the app is opened again once it has quit, while
+    whether it reopens its windows is its own setting: the sheet never promises it."""
+    from .. import apps
+
+    return apps.sheet(offer, "restart")
+
+
 def _wrap_reason(reason: str) -> list[str]:
     """The state's sentence on at most two lines of :data:`CAPACITY_REASON_CHARS`."""
     lines = textwrap.wrap(reason, CAPACITY_REASON_CHARS, break_long_words=True)
@@ -1012,6 +1067,13 @@ _WT_QUALIFIES_ONE = ("clean, merged into the default branch as last fetched, mad
                      "unchanged for two hours, and only caches among its ignored files")
 
 
+def _wt_costs(n: int) -> str:
+    """The two costs of SPEC-CAPACITY 14.5, in plain words: true of every move, whatever the tier."""
+    return ("Two costs. " + ("Its branch stays" if n == 1 else "Each branch stays")
+            + " reserved (it cannot be checked out in another folder) until git's record of the folder is "
+              "pruned. Put back works only while this panel keeps running and nothing prunes that record.")
+
+
 def _wt_says(n: int) -> str:
     """That nothing is deleted, and the two costs of SPEC-CAPACITY 14.5, in plain words."""
     one = n == 1
@@ -1019,9 +1081,7 @@ def _wt_says(n: int) -> str:
              "record of the folder is left alone." if one else
              "Nothing is deleted: each folder goes to the Trash as it is, no branch is touched, and git's "
              "record of each folder is left alone.")
-            + "\n\nTwo costs. " + ("Its branch stays" if one else "Each branch stays")
-            + " reserved (it cannot be checked out in another folder) until git's record of the folder is "
-              "pruned. Put back works only while this panel keeps running and nothing prunes that record.")
+            + "\n\n" + _wt_costs(n))
 
 _WT_SIZE_TAIL = "released when you empty the Trash, possibly less"
 
@@ -1329,6 +1389,557 @@ def wt_can_reveal(row: Any) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# The widget's view models (SPEC-CAPACITY 15.8, wave 3): worktree groups by tier, the memory
+# bar's parts, the holders, the savers that have an action, and the start-another answer.
+# Pure like the views above: built from the snapshot alone, so the overview and every page
+# count the same rows and draw the same figures.
+# ---------------------------------------------------------------------------
+
+WT_TIER_ORDER: tuple[str, ...] = ("safe", "yours", "local", "work", "")
+"""The groups in the order a page lists them; ``""`` is the rows that stay."""
+
+WT_TIER_TITLES: dict[str, str] = {
+    "safe": "Can go",
+    "yours": "Made by you or Codex",
+    "local": "Hold local files",
+    "work": "Hold work",
+    "": "Stay",
+}
+
+WT_TIER_LINES: dict[str, str] = {
+    "safe": "Made by Claude Code, clean, on a branch; only caches and build output inside",
+    "yours": "Clean and on a branch; made by hand or by Codex, not by Claude Code",
+    "local": "Clean and on a branch, but with ignored files that are not caches",
+    "work": "Uncommitted changes, or commits on no branch; one folder at a time",
+}
+"""The one plain line under each group's title. ``Stay`` says why in words, counted
+(:func:`_wt_stay_line`)."""
+
+_WT_STAY_WORDS: tuple[tuple[str, str], ...] = (
+    ("in_use", "in use"),
+    ("locked", "locked"),
+    ("leased", "kept by the app"),
+    ("recent", "changed in the last two hours"),
+    ("gone", "folder gone"),
+    ("unknown", "not read"),
+)
+
+
+def wt_tier(row: Any) -> str:
+    """The row's group: one of :data:`WT_TIER_ORDER`. A tier the engine adds later is a row the
+    widget offers no action for, so it stays (``""``)."""
+    tier = str(getattr(row, "tier", "") or "")
+    return tier if tier in WT_TIER_ORDER else ""
+
+
+def wt_size_of(rows: Sequence[Any]) -> tuple[int | None, bool]:
+    """``(bytes, floor)`` for *rows* together: the sum of the sizes that were read and whether
+    that sum is a floor (a row unsized or partial, SPEC-CAPACITY 15.5). ``None`` when no row
+    was sized: never a zero that was not measured."""
+    known = [int(s) for s in (getattr(r, "size_min", None) for r in rows) if s is not None]
+    if not known:
+        return None, True
+    floor = len(known) < len(rows) or any(bool(getattr(r, "size_partial", False)) for r in rows)
+    return sum(known), floor
+
+
+def wt_size_text(size: int | None, floor: bool) -> str:
+    """``at least 6.4 GB`` or ``size not read``. Always a floor (SPEC 14.7): a size is the private
+    size of the files only that folder holds, so even a complete walk says "at least"; *floor* is
+    kept for callers that still pass it."""
+    from .. import capacity as C
+
+    if size is None:
+        return "size not read"
+    return "at least " + C.fmt_size(size)
+
+
+def _wt_largest_first(rows: Sequence[Any]) -> tuple[Any, ...]:
+    """Largest first; an unsized row last (it is not known to be large); ties by name."""
+    return tuple(sorted(rows, key=lambda r: (getattr(r, "size_min", None) is None,
+                                             -int(getattr(r, "size_min", 0) or 0),
+                                             str(getattr(r, "repo", "")), str(getattr(r, "name", "")))))
+
+
+def _wt_stay_line(rows: Sequence[Any]) -> str:
+    """``18 folder gone, 11 changed in the last two hours, 4 for other reasons``."""
+    counts: dict[str, int] = {}
+    other = 0
+    words = dict(_WT_STAY_WORDS)
+    for row in rows:
+        word = words.get(str(getattr(row, "state", "")))
+        if word is None:
+            other += 1
+        else:
+            counts[word] = counts.get(word, 0) + 1
+    parts = [f"{n} {w}" for w, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if other:
+        parts.append(f"{other} for other reasons")
+    return ", ".join(parts)
+
+
+@dataclass(frozen=True)
+class WorktreeTier:
+    """One group of the Worktrees page: its rows (the snapshot's own objects, largest first),
+    their summed size and whether that is a floor, and the plain line under its title."""
+
+    tier: str
+    title: str
+    line: str
+    rows: tuple[Any, ...]
+    size: int | None
+    floor: bool
+
+    @property
+    def count(self) -> int:
+        return len(self.rows)
+
+    @property
+    def size_text(self) -> str:
+        return wt_size_text(self.size, self.floor)
+
+    @property
+    def page(self) -> str:
+        """The widget page that opens this group: ``wt:safe`` ... ``wt:stay``."""
+        return "wt:" + (self.tier or "stay")
+
+
+def worktree_tiers(snap: Any) -> tuple[WorktreeTier, ...] | None:
+    """The groups of SPEC-CAPACITY 15.2 for *snap*, present only with rows, in
+    :data:`WT_TIER_ORDER`; ``None`` without a snapshot or when its read failed (nothing is
+    counted then, never a zero)."""
+    if snap is None or not bool(getattr(snap, "ok", False)):
+        return None
+    by_tier: dict[str, list[Any]] = {}
+    for row in tuple(getattr(snap, "items", ()) or ()):
+        by_tier.setdefault(wt_tier(row), []).append(row)
+    out: list[WorktreeTier] = []
+    for tier in WT_TIER_ORDER:
+        rows = by_tier.get(tier)
+        if not rows:
+            continue
+        size, floor = wt_size_of(rows)
+        line = WT_TIER_LINES.get(tier) or _wt_stay_line(rows)
+        out.append(WorktreeTier(tier, WT_TIER_TITLES[tier], line, _wt_largest_first(rows), size, floor))
+    return tuple(out)
+
+
+def worktree_tier(snap: Any, tier: str) -> WorktreeTier | None:
+    """One group of :func:`worktree_tiers`, or ``None`` when it has no row."""
+    return next((g for g in worktree_tiers(snap) or () if g.tier == tier), None)
+
+
+def wt_total_line(snap: Any) -> str:
+    """``281 worktrees · at least 112.1 GB``: the count and the sum of every sized row. No
+    headline adds groups together; ``Worktrees not read`` when nothing was counted."""
+    if snap is None or not bool(getattr(snap, "ok", False)):
+        return "Worktrees not read"
+    items = tuple(getattr(snap, "items", ()) or ())
+    n = len(items)
+    head = f"{n} worktree{'' if n == 1 else 's'}" + (" so far" if bool(getattr(snap, "partial", False)) else "")
+    size, floor = wt_size_of(items)
+    return head if size is None else f"{head} · {wt_size_text(size, floor)}"
+
+
+def _last_part(value: Any, limit: int = 32) -> str:
+    """The last path part of *value*, one line, at most *limit* characters: a name the engine
+    gives is a name, and anything shaped like a path is cut to its last part before drawing."""
+    text = " ".join(str(value or "").split()).rstrip("/")
+    text = text.rsplit("/", 1)[-1]
+    return text[:limit]
+
+
+def wt_keeps(row: Any) -> str:
+    """What a ``local`` or ``work`` folder keeps, for its row: ``keeps .env, media and 2 more``
+    (from ``local_names`` and ``local_count``), or a ``work`` row's evidence in its first clause
+    (``3 uncommitted or untracked files``). Empty for the other groups."""
+    tier = wt_tier(row)
+    if tier == "local":
+        names = [n for n in (_last_part(x) for x in tuple(getattr(row, "local_names", ()) or ())) if n][:3]
+        count = int(getattr(row, "local_count", 0) or 0)
+        if not names:
+            return "keeps ignored files that are not caches"
+        more = count - len(names)
+        return "keeps " + ", ".join(names) + (f" and {more} more" if more > 0 else "")
+    if tier == "work":
+        evidence = " ".join(str(getattr(row, "evidence", "") or "").split())
+        return evidence.split(":")[0].split(";")[0].split(" (")[0].strip() or "holds work"
+    return ""
+
+
+SYSTEM_PROCESS_NAMES: dict[str, str] = {
+    "fseventsd": "macOS file events service",
+    "WindowServer": "macOS window server",
+    "kernel_task": "macOS kernel",
+}
+
+
+def system_process_name(name: Any) -> str:
+    """``macOS file events service (system)``; any other process ``<name> (system)``. A system
+    process carries no action anywhere in the widget: the panel cannot end it."""
+    raw = _last_part(name, 40) or "process"
+    return f"{SYSTEM_PROCESS_NAMES.get(raw, raw)} (system)"
+
+
+@dataclass(frozen=True)
+class MemoryParts:
+    """The memory bar's parts, each measured or ``None`` (drawn as a dash, never a zero).
+
+    ``sessions`` is the Claude Code sessions' footprints, ``other_apps`` the other apps' and AI
+    tools', ``rest`` what the other processes claimed (``claimed`` less those two, drawn
+    "Everything else"), ``free`` what macOS calls available; ``ram`` the RAM fitted."""
+
+    sessions: int | None = None
+    other_apps: int | None = None
+    rest: int | None = None
+    free: int | None = None
+    ram: int | None = None
+    claimed: int | None = None
+    swap: int | None = None
+    wall: float | None = None
+
+    @property
+    def over(self) -> int | None:
+        """How much more is claimed than the RAM holds, or ``None`` (not over, or not read)."""
+        if self.claimed is None or self.ram is None or self.claimed <= self.ram:
+            return None
+        return self.claimed - self.ram
+
+
+MEMORY_KEY: tuple[tuple[str, str], ...] = (
+    ("sessions", "Sessions"),
+    ("other_apps", "Other apps"),
+    ("rest", "Everything else"),
+    ("free", "Free"),
+)
+"""The bar's parts in drawing order with their key's words."""
+
+
+def memory_parts(cap: Any) -> MemoryParts:
+    """:class:`MemoryParts` for a Capacity reading; every part ``None`` without a current one."""
+    from .. import capacity as C
+
+    if cap is None or not bool(getattr(cap, "ok", False)) or getattr(cap, "machine", None) is None:
+        return MemoryParts()
+    m = cap.machine
+    loads = tuple(getattr(cap, "sessions", ()) or ())
+    sessions = sum(int(s.footprint) for s in loads)  # the reading lists every session: none is a measured 0
+    groups = [g for g in tuple(getattr(cap, "other_apps", ()) or ()) + tuple(getattr(cap, "tools", ()) or ())
+              if str(getattr(g, "kind", "")) != C.KIND_RESIDENT]
+    other = sum(int(g.footprint) for g in groups)
+    claimed = int(m.wanted) if m.wanted is not None and m.ram_total else None
+    rest = None
+    if claimed is not None:
+        left = claimed - sessions - other
+        rest = left if left >= 0 else None
+    return MemoryParts(
+        sessions=sessions,
+        other_apps=other,
+        rest=rest,
+        free=int(m.available) if m.available is not None else None,
+        ram=int(m.ram_total) if m.ram_total else None,
+        claimed=claimed,
+        swap=int(m.swap_used) if m.swap_used is not None else None,
+        wall=C.wall_share(m),
+    )
+
+
+@dataclass(frozen=True)
+class MemoryHolder:
+    """One row of ``Holding most``: an app (quitting it frees about that much) or a system
+    process (no action)."""
+
+    title: str
+    bytes: int
+    system: bool
+    tip: str
+    key: str = ""
+    """The Capacity group's key (``app:Dia``, ``chatgpt_codex``, ``container_vm``): the one an app
+    offer carries (SPEC-CAPACITY 16.3). Empty for a system process, which no offer ever matches."""
+
+
+def memory_holders(cap: Any, limit: int = 4) -> tuple[MemoryHolder, ...]:
+    """Other apps and AI tools, and system processes of 1 GB or more, the largest first."""
+    from .. import capacity as C
+
+    if cap is None or not bool(getattr(cap, "ok", False)):
+        return ()
+    out: list[MemoryHolder] = []
+    for g in tuple(getattr(cap, "other_apps", ()) or ()) + tuple(getattr(cap, "tools", ()) or ()):
+        if str(getattr(g, "kind", "")) == C.KIND_RESIDENT or not int(getattr(g, "footprint", 0) or 0):
+            continue
+        name = _cap_name(g.label)
+        size = int(g.footprint)
+        out.append(MemoryHolder(name, size, False,
+                                f"{name}: {C.fmt_size(size)}. Quit it to free this: about {C.fmt_size(size)}.",
+                                str(getattr(g, "key", "") or "")))
+    for row in tuple(getattr(cap, "system_big", ()) or ()):
+        size = int(getattr(row, "footprint", 0) or 0)
+        if size <= 0:
+            continue
+        name = system_process_name(getattr(row, "name", ""))
+        out.append(MemoryHolder(name, size, True,
+                                f"{name}: {C.fmt_size(size)}. Part of macOS: the panel offers no action for it."))
+    out.sort(key=lambda h: (-h.bytes, h.title))
+    return tuple(out[:limit])
+
+
+# ---- Quit and Restart on the Memory page (SPEC-CAPACITY 16.3, Drawn) ----------------------------
+#
+# The offers come from the snapshot (``UiSnapshot.apps``, the apps engine's ``AppOffer`` rows) and
+# are read with ``getattr`` and a default, so a build without them draws the page of wave 3. A
+# holder row is matched to an offer by the Capacity group's key only: a title can repeat or be
+# cut, and a pill sent to the wrong app would quit something the person did not choose.
+
+APP_QUIT_LABEL = "Quit…"
+APP_RESTART_LABEL = "Restart…"
+APP_TREND_WINDOW_MIN = 360.0
+"""The history line's window: six hours at one point a minute (16.3)."""
+APP_TREND_GAP_S = 90.0
+"""Two timed points further apart than this are not joined: a minute the panel did not read is
+a gap in the line, never a slope it guessed. One a minute is 60 s apart; one minute missed is
+120 s, so the bound sits between them."""
+_NOTE_CHARS = 160
+
+
+def app_offer_for(holder: MemoryHolder, apps: Any) -> Any | None:
+    """The offer whose key is *holder*'s, or ``None``: always ``None`` for a system process and
+    for a row with no key, whatever the offers say."""
+    if holder.system or not holder.key:
+        return None
+    for offer in tuple(apps or ()):
+        if str(getattr(offer, "key", "") or "") == holder.key:
+            return offer
+    return None
+
+
+def holder_app_pills(holder: MemoryHolder, offer: Any | None) -> tuple[str, ...]:
+    """The pills a holder row draws, left to right: ``Quit…`` where the offer allows a quit and
+    ``Restart…`` where it allows a restart; none for a system process or a row with no offer."""
+    if holder.system or offer is None:
+        return ()
+    out: list[str] = []
+    if bool(getattr(offer, "can_quit", False)):
+        out.append(APP_QUIT_LABEL)
+    if bool(getattr(offer, "can_restart", False)):
+        out.append(APP_RESTART_LABEL)
+    return tuple(out)
+
+
+def holder_app_note(holder: MemoryHolder, offer: Any | None) -> str:
+    """The tooltip line that says why a move is not offered, in the offer's own words
+    (``offer.note``); empty when everything is offered or there is no offer at all."""
+    if holder.system or offer is None:
+        return ""
+    pills = holder_app_pills(holder, offer)
+    if len(pills) == 2:
+        return ""
+    note = " ".join(str(getattr(offer, "note", "") or "").split())
+    if len(note) > _NOTE_CHARS:
+        note = note[: _NOTE_CHARS - 1].rstrip() + "…"
+    why = note or "not read"
+    if not pills:
+        return f"Quit and Restart not offered: {why}"
+    return f"{'Restart' if pills == (APP_QUIT_LABEL,) else 'Quit'} not offered: {why}"
+
+
+def holder_app_reason(holder: MemoryHolder, offer: Any | None) -> str:
+    """The few words drawn where the buttons would be, for an app with an offer and neither
+    button (:func:`apps.short_note`); empty otherwise. The tooltip keeps the whole note."""
+    if holder.system or offer is None or holder_app_pills(holder, offer):
+        return ""
+    from ..apps import short_note
+
+    return short_note(str(getattr(offer, "note", "") or ""))
+
+
+@dataclass(frozen=True)
+class AppTrend:
+    """An offered app's memory over the last six hours, from measured points only.
+
+    ``segments`` are runs of points joined by a line, each ``(minutes before the newest point,
+    bytes)``, oldest first; a minute that was not read splits a run. ``points`` counts them all."""
+
+    segments: tuple[tuple[tuple[float, int], ...], ...]
+    points: int
+    span_min: float
+    low: int
+    high: int
+    last: int
+
+
+def _trend_value(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value < 0 or value == float("inf"):
+        return None  # NaN, a negative count or infinity is not a reading
+    return int(value)
+
+
+def app_trend(offer: Any | None) -> AppTrend | None:
+    """The six-hour line of *offer*'s ``history``, or ``None`` when fewer than two points were
+    measured: one point is not a line, and nothing is ever filled in.
+
+    ``history`` is read in either shape the engine may keep, oldest first: bare byte counts, one
+    a minute (``None`` for a minute not read), or ``(epoch seconds, bytes)`` pairs. A point that
+    is not a number of bytes is dropped, never read as zero."""
+    if offer is None:
+        return None
+    raw = tuple(getattr(offer, "history", ()) or ())
+    timed: list[tuple[float, int | None]] = []
+    stamped = any(isinstance(p, (tuple, list)) for p in raw)
+    for i, p in enumerate(raw):
+        if stamped:
+            if not isinstance(p, (tuple, list)) or len(p) != 2:
+                continue
+            t = p[0]
+            if isinstance(t, bool) or not isinstance(t, (int, float)) or t != t:
+                continue
+            timed.append((float(t), _trend_value(p[1])))
+        else:
+            timed.append((float(i) * 60.0, _trend_value(p)))
+    if stamped:
+        timed.sort(key=lambda tv: tv[0])
+    known = [(t, v) for t, v in timed if v is not None]
+    if not known:
+        return None
+    newest = known[-1][0]
+    segments: list[list[tuple[float, int]]] = []
+    cur: list[tuple[float, int]] = []
+    prev_t: float | None = None
+    for t, v in timed:
+        age = (newest - t) / 60.0
+        if v is None or age > APP_TREND_WINDOW_MIN or age < 0:
+            continue  # a minute not read leaves its neighbours more than the gap apart: split below
+        if cur and prev_t is not None and t - prev_t > APP_TREND_GAP_S:
+            segments.append(cur)
+            cur = []
+        cur.append((age, v))
+        prev_t = t
+    if cur:
+        segments.append(cur)
+    values = [v for seg in segments for _, v in seg]
+    if len(values) < 2:
+        return None
+    return AppTrend(
+        segments=tuple(tuple(seg) for seg in segments),
+        points=len(values),
+        span_min=segments[0][0][0],
+        low=min(values),
+        high=max(values),
+        last=segments[-1][-1][1],
+    )
+
+
+def trend_span_words(minutes: float) -> str:
+    """``6 h``, ``2 h 10 min``, ``40 min``: how far back the measured points go."""
+    total = int(round(minutes))
+    if total < 60:
+        return f"{max(1, total)} min"
+    h, m = divmod(total, 60)
+    return f"{h} h" if not m else f"{h} h {m} min"
+
+
+def app_trend_tip(title: str, trend: AppTrend) -> str:
+    from .. import capacity as C
+
+    return (f"{title} over the last {trend_span_words(trend.span_min)} ({trend.points} points, one a minute): "
+            f"low {C.fmt_size(trend.low)}, high {C.fmt_size(trend.high)}, latest {C.fmt_size(trend.last)}.")
+
+
+SAVER_ACTIONS: tuple[str, ...] = ("sessions", "stop_all")
+"""The savers the widget lists under ``Ways to free memory here``: the ones it can act on."""
+
+
+def mac_savers(room: Any) -> tuple[Any, ...]:
+    """The room's savers that have an action, in the room's order (largest first). The
+    overview's figures and the Memory page's list are both this tuple, so they agree."""
+    return tuple(s for s in tuple(getattr(room, "savers", ()) or ()) if str(getattr(s, "action", "")) in SAVER_ACTIONS)
+
+
+START_REASON_WORDS: dict[str, str] = {
+    "memory_critical": "memory is critical",
+    "quota_full": "every account is at its limit",
+    "swapping": "the Mac is swapping",
+    "memory_wall": "compressed memory is at the limit",
+    "no_headroom": "no free memory for one more",
+    "wall_near": "compressed memory is near the limit",
+    "pressure_warning": "memory pressure is high",
+    "few_left": "only a little memory is left",
+    "heat": "the Mac is running hot",
+    "cpu": "the processor is saturated",
+    "quota_switch": "an account switch is due",
+    "quota_unknown": "accounts not read",
+    "machine_unknown": "memory not read",
+    "machine_stale": "the reading is old",
+    "capacity_off": "Mac readings are off",
+}
+"""``room.start.reasons`` one to one in plain words (the wall's two take the share when read)."""
+
+
+@dataclass(frozen=True)
+class MacAnswer:
+    """The answer card: a figure (``+5``, ``No``, a dash), the verdict words, at most two
+    reasons, the tone of all three, and the one line every page repeats."""
+
+    figure: str
+    words: str
+    reasons: tuple[str, ...]
+    tone: str
+    line: str
+    tip: str
+
+
+UNKNOWN_MARK = "-"
+"""What a figure that was not read draws in the answer and the key."""
+
+
+def mac_answer(room: Any, cap: Any = None) -> MacAnswer:
+    """The answer to "can I start another agent", from the control room's ``start`` alone."""
+    from .. import capacity as C
+    from .. import control as CTL
+
+    if room is None:
+        line = "Start another: not known, sessions could not be read"
+        return MacAnswer(UNKNOWN_MARK, "Not read yet", ("sessions could not be read",), "", line, line)
+    start = room.start
+    share = C.wall_share(getattr(cap, "machine", None)) if cap is not None else None
+    reasons: list[str] = []
+    for code in tuple(start.reasons or ()):
+        word = START_REASON_WORDS.get(str(code))
+        if not word:
+            continue
+        if code in ("memory_wall", "wall_near") and share is not None:
+            word = f"compressed memory is at {C.wall_pct(share)}% of what macOS allows"
+        reasons.append(word)
+    machine = str(start.machine or "")
+    verdict = str(start.verdict or "unknown")
+    number = start.number
+    if verdict == "no":
+        figure, words = "No", ("Full" if machine == "no" else "Not now")
+    elif machine == "unknown" or (verdict == "unknown" and number is None):
+        figure, words = UNKNOWN_MARK, "Not read yet"
+    elif machine == "tight" or verdict == "tight":
+        figure = f"+{number}" if number is not None else UNKNOWN_MARK
+        words = f"Tight, room for {number}" if number is not None else "Tight"
+    else:
+        figure = f"+{number}" if number is not None else "Yes"
+        words = f"Room for {number} more" if number is not None else "Room for more"
+    tone = CTL.sentence_tone(start) or ("good" if verdict == "yes" else "")
+    sentence = " ".join(str(start.sentence or "").split()) or "Start another: not known"
+    # The compact line: the verdict in a word or two and the first reason, short enough for one
+    # line on every page; the model's whole sentence is its tooltip.
+    head = {"No": "no", UNKNOWN_MARK: "not known"}.get(figure, words[:1].lower() + words[1:])
+    line = "Start another: " + head + (f", {reasons[0]}" if reasons else "")
+    return MacAnswer(figure, words, tuple(reasons[:2]), tone, line, sentence)
+
+
+def mac_ends(room: Any) -> tuple[Any, ...]:
+    """The sessions the widget offers to end: exactly the rows whose ``can_end`` holds."""
+    return tuple(ln for ln in tuple(getattr(room, "sessions", ()) or ()) if bool(getattr(ln, "can_end", False)))
+
+
+# ---------------------------------------------------------------------------
 # The sheets in front of a move (SPEC-CAPACITY 14.5): (title, message, ok label)
 # ---------------------------------------------------------------------------
 
@@ -1362,6 +1973,141 @@ def worktree_trash_all_sheet(rows: Sequence[Any]) -> tuple[str, str, str]:
     size = size[0].upper() + size[1:] + "."
     message = "\n".join([what] + lines) + "\n\n" + "\n\n".join((why, size, _wt_says(n)))
     return f"Move {_plural(n, 'worktree')} to the Trash?", message, f"Move {n} to Trash"
+
+
+WORKTREE_GROUP_TIERS = ("safe", "yours", "local")
+"""The tiers that move as a group, after one sheet (SPEC-CAPACITY 15.2). ``work`` is not one:
+a folder that holds work goes one at a time, after a sheet about that folder."""
+
+WORKTREE_LOCAL_NAMES_SHOWN = 3
+"""A local folder's sheet names at most this many of its ignored files (SPEC-CAPACITY 15.2)."""
+
+
+def _wt_sized(rows: Sequence[Any]) -> int | None:
+    """The sum of the sizes that were read, or ``None`` when none was: a lower bound stays a
+    lower bound when a part is missing, and an unread figure is never a zero."""
+    known = [int(s) for s in (getattr(r, "size_min", None) for r in rows) if s is not None]
+    return sum(known) if known else None
+
+
+def _wt_clean_line(rows: Sequence[Any], *, caches: bool) -> str:
+    """``They are clean and on a branch, so git keeps every commit. What goes is the folders: at
+    least X, mostly caches and build output.`` (widget-words, the safe sheet). *caches* False
+    for a local folder, whose ignored files are not all caches: there the words would be false."""
+    from .. import capacity as C
+
+    one = len(rows) == 1
+    head = ("It is clean and on a branch, so git keeps every commit. What goes is the folder"
+            if one else "They are clean and on a branch, so git keeps every commit. What goes is the folders")
+    size = _wt_sized(rows)
+    tail = ", mostly caches and build output" if caches else ""
+    if size is None:
+        return f"{head}{tail}; {'its' if one else 'their'} size is not read yet."
+    return f"{head}: at least {C.fmt_size(size)}{tail}."
+
+
+def _wt_checked_line(n: int) -> str:
+    return ("The folder is checked again before it moves; if it changed, it is kept." if n == 1 else
+            "Each folder is checked again before it moves; one that changed is kept.")
+
+
+def _wt_local_line(n: int) -> str:
+    return ("It holds ignored files that are not caches (for example .env or screenshots). Those files exist "
+            "only in this folder and go to the Trash with it." if n == 1 else
+            "Each holds ignored files that are not caches (for example .env or screenshots). Those files exist "
+            "only in these folders and go to the Trash with them.")
+
+
+def worktree_trash_tier_sheet(tier: str, rows: Sequence[Any]) -> tuple[str, str, str]:
+    """The sheet in front of moving one tier's group (``safe``, ``yours`` or ``local``),
+    word for word from the widget's words: how many, that they are clean and on a branch so git
+    keeps every commit, what goes and its size (a lower bound), that each folder is checked
+    again, and the two costs. ``yours`` first says who made them; ``local`` says their ignored
+    files are not caches and go with them. Built from the rows alone (their count, sizes and,
+    for one row, its repository's and folder's names): no path, no branch name, and no ignored
+    file's name, which only a single folder's sheet may show. Raises ``ValueError`` for any
+    other tier: ``work`` is never moved as a group."""
+    if tier not in WORKTREE_GROUP_TIERS:
+        raise ValueError(f"not a group tier: {tier!r}")
+    rows = tuple(rows)
+    n = len(rows)
+    if not n:
+        raise ValueError("no rows")
+    paras: list[str] = []
+    if tier == "yours":
+        paras.append("This one was made by hand or by Codex, not by Claude Code." if n == 1 else
+                     f"These {n} were made by hand or by Codex, not by Claude Code.")
+    elif tier == "local":
+        paras.append(_wt_local_line(n))
+    paras += [_wt_clean_line(rows, caches=tier != "local"), _wt_checked_line(n), _wt_costs(n)]
+    if n == 1:
+        return f"Move {wt_name(rows[0])} to the Trash?", "\n\n".join(paras), "Move to Trash"
+    return f"Move {n} worktrees to the Trash?", "\n\n".join(paras), f"Move {n} to Trash"
+
+
+def _wt_holds_work(row: Any) -> str:
+    """What only a ``work`` folder holds: ``It holds 3 uncommitted or untracked files.``, ``It
+    holds 2 commits on no branch.`` or both. A count that was not read is not given."""
+    parts: list[str] = []
+    changes = getattr(row, "changes", None)
+    if isinstance(changes, int) and not isinstance(changes, bool) and changes > 0:
+        parts.append(f"It holds {changes} uncommitted or untracked {'file' if changes == 1 else 'files'}.")
+    if getattr(row, "on_branch", None) is False:
+        ahead = getattr(row, "ahead", None)
+        if isinstance(ahead, int) and not isinstance(ahead, bool) and ahead > 0:
+            parts.append(f"It holds {ahead} {'commit' if ahead == 1 else 'commits'} on no branch.")
+        else:
+            parts.append("It holds commits on no branch.")
+    return " ".join(parts) or "It holds work that exists only in this folder."
+
+
+def _wt_local_names(row: Any) -> str:
+    """``.env, shots and 2 more``: at most three of a local folder's ignored files by their last
+    path part (the engine gives no more), then how many others. ``""`` when none was given."""
+    names: list[str] = []
+    for raw in tuple(getattr(row, "local_names", ()) or ())[:WORKTREE_LOCAL_NAMES_SHOWN]:
+        name = " ".join(str(raw).split())
+        if name and "/" not in name and name not in names:
+            names.append(name[:32])
+    if not names:
+        return ""
+    count = getattr(row, "local_count", 0)
+    more = max(0, int(count) - len(names)) if isinstance(count, int) and not isinstance(count, bool) else 0
+    if more:
+        return f"{', '.join(names)} and {more} more"
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def worktree_trash_one_sheet(row: Any) -> tuple[str, str, str]:
+    """The sheet in front of moving one folder of any tier, from the row alone.
+
+    ``work``: which folder, what only it holds (uncommitted or untracked files, commits on no
+    branch), that those exist only there and go to the Trash with it, that whether its commits
+    are on a branch could not be read when that is so, and the two costs.
+    ``local``: names at most three of its ignored files that are not caches, then the group's
+    sheet for one folder. ``safe`` and ``yours``: the group's sheet for one folder. Raises
+    ``ValueError`` for a row that is in no tier (kept): nothing offers to move it."""
+    tier = str(getattr(row, "tier", "") or "")
+    title = f"Move {wt_name(row)} to the Trash?"
+    if tier == "work":
+        paras = [_wt_holds_work(row),
+                 "They exist only in this folder and go to the Trash with it. Put back restores them until the "
+                 "Trash is emptied."]
+        if getattr(row, "on_branch", True) is None:
+            # A dirty folder is ``work`` before this is read (SPEC 15.2 line c): not read is not "none".
+            paras.append("Whether its commits are on a branch could not be read: it may also hold commits only "
+                         "this folder keeps.")
+        paras.append(_wt_costs(1))
+        return title, "\n\n".join(paras), "Move to Trash"
+    if tier == "local":
+        names = _wt_local_names(row)
+        first = (f"It holds ignored files that are not caches: {names}. Those files exist only in this folder "
+                 "and go to the Trash with it." if names else _wt_local_line(1))
+        paras = [first, _wt_clean_line((row,), caches=False), _wt_checked_line(1), _wt_costs(1)]
+        return title, "\n\n".join(paras), "Move to Trash"
+    if tier in WORKTREE_GROUP_TIERS:
+        return worktree_trash_tier_sheet(tier, (row,))
+    raise ValueError(f"not a movable tier: {tier!r}")
 
 
 def worktree_put_back_sheet(item: Any) -> tuple[str, str, str]:

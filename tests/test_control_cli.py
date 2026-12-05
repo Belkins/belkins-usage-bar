@@ -67,9 +67,10 @@ ROWS = (
 TOP_KEYS = [
     "ok", "stale", "sampled_at", "token", "machine", "headroom", "headroom_now", "per_session_bytes", "state",
     "states", "reason", "sessions", "tools", "other_apps", "top_cpu", "runaways", "leftovers",
-    "self_footprint_bytes", "arithmetic", "notes", "control",
+    "self_footprint_bytes", "arithmetic", "notes", "control", "system_big",
 ]
-"""Every key `bswap capacity --json` printed before this wave, in order, then ``control`` (literals)."""
+"""Every key `bswap capacity --json` printed before this wave, in order, then ``control`` (literals), then
+``system_big`` (SPEC 15.7, wave 3): appended, so no reader of an older key moves."""
 
 
 def _canary_table() -> StaticTable:
@@ -156,7 +157,10 @@ def test_beside_the_real_table_ps_runs_once_and_lists_another_users_process() ->
     finally:
         base.capacity.run_ps, base.capacity.reads_live_processes = saved  # type: ignore[assignment]
     assert rc == 0, rc
-    assert called == [("/bin/ps", "-axo", "pid=,uid=,rss=,comm=")], called
+    # ps once for the whole pass, never once per session. Since wave 3 (SPEC 15.7) the same live pass
+    # also lists root's big processes with ONE bounded top call; nothing else is run.
+    assert [c for c in called if c[0] == "/bin/ps"] == [("/bin/ps", "-axo", "pid=,uid=,rss=,comm=")], called
+    assert [c for c in called if c[0] != "/bin/ps"] in ([], [("/usr/bin/top", "-l", "1", "-o", "mem", "-n", "30", "-stats", "pid,mem,cmprs,command")]), called
     resident = [app for app in json.loads(js)["other_apps"] if app.get("kind") == "resident"]
     assert len(resident) == 1 and "orbitd" in json.dumps(resident[0]), resident
     assert "/usr/libexec" not in js, "a resident row names its process, never its path"
@@ -337,7 +341,8 @@ def test_the_json_gains_one_key_and_keeps_every_existing_one() -> None:
     assert list(doc) == TOP_KEYS, list(doc)
     assert doc["token"] == "+6" and doc["headroom"] == 6, (doc["token"], doc["headroom"])
     ctl = doc["control"]
-    assert list(ctl) == ["schema", "start_another", "sessions", "helpers"], list(ctl)
+    # Wave 3 appends "savers" (SPEC 15.7) after the four keys wave 1 published, which keep their places.
+    assert list(ctl) == ["schema", "start_another", "sessions", "helpers", "savers"], list(ctl)
     assert ctl["schema"] == "bswap.control/1" and ctl["start_another"]["schema"] == "bswap.start/1", ctl
     by_name = {row["name"]: row for row in ctl["sessions"]}
     assert set(by_name) == {"placemark-9z", "lumen"}, by_name

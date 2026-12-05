@@ -140,6 +140,8 @@ _ALL_KNOWN_COMMANDS: tuple[str, ...] = tuple(
             "cap",
             "machine",
             "worktrees",
+            "room",
+            "apps",
             "fable-guard",
             "fable_guard",
             "fableguard",
@@ -194,6 +196,12 @@ _ALL_KNOWN_COMMANDS: tuple[str, ...] = tuple(
             "locked",
             "shim",
             "shims",
+            "hooks",
+            "hook",
+            "handoff",
+            "account-dialog",
+            "account_dialog",
+            "account-dialog-off",
             "roi",
             "value",
             "savings",
@@ -2903,6 +2911,29 @@ def _cmd_dashboard(args: list[str] | None = None) -> int:
     except Exception:
         sub_usd = 0.0
 
+    dash_sessions: tuple[Any, ...] = ()
+    ownership_rereads: int | None = None
+    try:
+        from . import fleet as _fleet_mod
+
+        active_slot = next((r.slot for r in claude_rows if r.is_active), None)
+        try:
+            fleet_snap = _fleet_mod.collect(backup_dir=_backup_dir(), active_slot=active_slot)
+            dash_sessions = tuple(getattr(fleet_snap, "sessions", ()) or ())
+        except Exception:
+            dash_sessions = ()
+        cross_fn = getattr(_fleet_mod, "count_session_crossings", None)
+        if callable(cross_fn):
+            cross_res = cross_fn()
+            # A scan that read no transcript returns zeros: not counted, so the section says
+            # unknown rather than 0 (same rule as bswap roi and the panel, wave 4b join).
+            if isinstance(cross_res, Mapping) and int(cross_res.get("files_scanned", 0) or 0) > 0:
+                ownership_rereads = int(cross_res.get("account_choice_events", 0) or 0) + int(
+                    cross_res.get("thinking_dropped_events", 0) or 0
+                )
+    except Exception:
+        ownership_rereads = None
+
     try:
         written = dash_mod.build_dashboard(
             hist,
@@ -2917,6 +2948,8 @@ def _cmd_dashboard(args: list[str] | None = None) -> int:
             fable_guard=fable_guard,
             reset_radar=radar,
             antigravity=agy_snap,
+            sessions=dash_sessions,
+            ownership_rereads=ownership_rereads,
         )
     except Exception as exc:
         print(f"{RED}✗ Could not build {APP_BRAND} Command Center: {exc}{RESET}", file=sys.stderr)
@@ -3133,6 +3166,9 @@ _UPGRADE_VER_ARROW_RE = re.compile(
 _TARBALL_SYNC_ITEMS: tuple[str, ...] = (
     "cc_usage_widget",
     "tests",
+    # The agent gate (SPEC-CAPACITY 16.2) runs from the install's tools/: an install upgraded
+    # from the archive must get it, and every later fix to it, like the package itself.
+    "tools",
     "install.sh",
     "uninstall.sh",
     "package.sh",
@@ -3892,11 +3928,23 @@ def _format_reset_countdown(reset_label: str | None, *, now: float | None = None
     return f"{cd} ({reset_label})"
 
 
-def _resume_command(cwd: str, session_id: str) -> str:
+def _resume_command(
+    cwd: str,
+    session_id: str,
+    *,
+    owner_slot: int | str | None = None,
+) -> str:
     """Build a shell-safe, ready-to-paste Claude Code session recovery command."""
     sid = str(session_id or "").strip()
     cwd_clean = str(cwd or "").strip()
-    resume_part = f"claude --resume {shlex.quote(sid)}" if sid else "claude --resume"
+    slot_str = str(owner_slot).strip() if owner_slot is not None else ""
+    if slot_str:
+        if sid:
+            resume_part = f"bswap claude {shlex.quote(slot_str)} -- --resume {shlex.quote(sid)}"
+        else:
+            resume_part = f"bswap claude {shlex.quote(slot_str)} -- --resume"
+    else:
+        resume_part = f"claude --resume {shlex.quote(sid)}" if sid else "claude --resume"
     if cwd_clean:
         return f"cd {shlex.quote(cwd_clean)} && {resume_part}"
     return resume_part
@@ -5207,6 +5255,14 @@ def _cmd_doctor(args: list[str]) -> int:
     stale_credit, stale_reason = _read_stale_credit_reason(cfg_path)
     la_state, la_detail = _check_launchagent_status()
     shims = _shim_status()
+    from . import hooks as _hooks_mod
+
+    claude_ver = _hooks_mod.claude_code_version()
+    from . import accounts as _accounts_gate
+
+    dialog_off_supported = _accounts_gate.account_dialog_off_supported(claude_ver)
+    dialog_off_enabled = _account_dialog_off_enabled()
+    hooks_info = _hooks_mod.hooks_status(widget_home=home)
     codex_rows = _collect_codex_quota_rows(now=now_ts)
     codex_relogin_rows = [
         r
@@ -5360,7 +5416,15 @@ def _cmd_doctor(args: list[str]) -> int:
                 "latched_credits": is_latched,
                 "hit_rate_limit": is_limited,
                 "session_id": sess_id,
-                "recovery_cmd": _resume_command(s.cwd, sess_id) if is_latched else None,
+                "recovery_cmd": (
+                    _resume_command(
+                        s.cwd,
+                        sess_id,
+                        owner_slot=getattr(s, "owner_account_slot", None) or s.owner_slot,
+                    )
+                    if is_latched
+                    else None
+                ),
             }
         )
 
@@ -5431,6 +5495,22 @@ def _cmd_doctor(args: list[str]) -> int:
             "shims": {
                 "installed": bool(shims["installed"]),
                 "in_path": bool(shims["in_path"]),
+            },
+            "ownership": {
+                "claude_code_version": claude_ver,
+                "account_dialog_off_supported": bool(dialog_off_supported),
+                "account_dialog_off": bool(dialog_off_enabled),
+                "live_followers": sum(1 for rec in session_records if not rec["pinned"]),
+                "recommend_shim": bool(
+                    sum(1 for rec in session_records if not rec["pinned"]) > 0
+                    and not shims["installed"]
+                    and not dialog_off_enabled
+                ),
+                "hooks": {
+                    "installed": bool(hooks_info["installed"]),
+                    "events": list(hooks_info["events"]),
+                    "marks_path": hooks_info["marks_path"],
+                },
             },
             "credit_cache": {
                 "stale": bool(stale_credit),
@@ -5602,15 +5682,41 @@ def _cmd_doctor(args: list[str]) -> int:
                     f"        {GOLD}↳ Recovery (run /exit then paste):{RESET} {ORANGE}{rec['recovery_cmd']}{RESET}"
                 )
 
+    live_followers = sum(1 for rec in session_records if not rec["pinned"])
     shim_badge = (
         f"{GREEN}INSTALLED{RESET}" if shims["installed"] else f"{DIM}NOT INSTALLED{RESET}"
     )
     path_badge = (
         f"{GREEN}ACTIVE on PATH{RESET}" if shims["in_path"] else f"{GOLD}not on PATH{RESET}"
     )
-    print(f"     bswap shim: {shim_badge} ({path_badge})")
-    if not shims["installed"]:
+    print(f"     bswap shim: {shim_badge} ({path_badge})  │  live followers: {live_followers}")
+    if live_followers > 0 and not shims["installed"] and not dialog_off_enabled:
+        print(
+            f"       {GOLD}Tip: {live_followers} live follower(s) active with account_dialog_off OFF — "
+            f"run `bswap shim on` for automatic per-session isolation{RESET}"
+        )
+    elif not shims["installed"]:
         print(f"       {DIM}Tip: run `bswap shim on` for automatic per-session org isolation{RESET}")
+
+    hooks_badge = (
+        f"{GREEN}INSTALLED{RESET} ({', '.join(hooks_info['events'])})"
+        if hooks_info["installed"]
+        else f"{DIM}NOT INSTALLED{RESET}"
+    )
+    print(f"     bswap hooks: {hooks_badge}")
+    if not hooks_info["installed"]:
+        print(f"       {DIM}Tip: run `bswap hooks on` for PreCompact & SessionStart(compact) visibility{RESET}")
+
+    cc_ver_lbl = claude_ver or "not found"
+    sup_lbl = (
+        f"{GREEN}supported{RESET}"
+        if dialog_off_supported
+        else f"{GOLD}requires >= {_hooks_mod.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF}{RESET}"
+    )
+    opt_lbl = f"{GOLD}ON (opt-in){RESET}" if dialog_off_enabled else f"{GREEN}OFF (default){RESET}"
+    print(
+        f"     Claude Code: {cc_ver_lbl}  │  CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: {sup_lbl}  │  opt-in: {opt_lbl}"
+    )
     print()
 
     # Section 4: Credit Cache, Runtime & Panel LaunchAgent
@@ -6017,57 +6123,154 @@ def _cmd_sessions(args: list[str]) -> int:
         print(f"  {DIM}No live interactive Claude Code sessions detected.{RESET}")
         return 0
 
+    # (session, owner slot, mismatch, asking, thinking dropped, owner was guessed)
+    resolved_owners: list[tuple[Any, int | None, bool, bool, bool, bool]] = []
+    for s in snap.sessions:
+        cwd_p = Path(s.cwd) if s.cwd else Path.cwd()
+        is_asking = bool(getattr(s, "awaiting_account_choice", False))
+        is_thinking_dropped = bool(getattr(s, "thinking_dropped", False))
+        acct_shifted = bool(getattr(s, "account_shifted", False))
+        owner_guessed = False
+        if s.pinned:
+            owner_slot = s.slot
+            mismatch = False
+        else:
+            owner_slot = getattr(s, "owner_account_slot", None)
+            if owner_slot is None:
+                owner_slot = s.owner_slot
+            mismatch = bool(s.org_shifted or acct_shifted)
+            if owner_slot is None and identities:
+                owner_slot, det_mismatch = fleet.detect_workspace_owner_slot(
+                    cwd_p, identities, current_slot=s.slot, pid=s.pid
+                )
+                owner_guessed = owner_slot is not None
+                mismatch = mismatch or det_mismatch
+        resolved_owners.append((s, owner_slot, mismatch, is_asking, is_thinking_dropped, owner_guessed))
+
+    # Restore moves the global login, so it is gated by fleet's ONE "every follower has the
+    # same owner" rule (the panel's too): recorded owners only, never the newest-transcript
+    # guess above (which only labels a row, marked as a guess, and writes nothing), sdk-*
+    # helpers excluded, and a session record that could not be read counts as a follower of
+    # unknown owner.
+    follower_owner_counts = fleet.followers_by_owner(
+        snap.sessions, unreadable=fleet.unreadable_records(getattr(snap, "notes", ()) or ())
+    )
+    total_followers = sum(follower_owner_counts.values())
+    if total_followers > 0:
+        parts: list[str] = []
+        for idx_p, (o_slot, cnt) in enumerate(
+            sorted(
+                follower_owner_counts.items(),
+                key=lambda kv: (-kv[1], kv[0] if kv[0] is not None else 10**9),
+            )
+        ):
+            o_lbl = f"#{o_slot}" if o_slot is not None else "unknown"
+            if idx_p == 0:
+                word = "follower" if cnt == 1 else "followers"
+                parts.append(f"{cnt} {word} on {o_lbl}")
+            else:
+                parts.append(f"{cnt} on {o_lbl}")
+        print(f"  {BOLD}Followers:{RESET} {' · '.join(parts)}")
+        print()
+
+    known_follower_owners = {k for k in follower_owner_counts if k is not None}
+    unanimous_follower_owner: int | None = (
+        next(iter(known_follower_owners))
+        if total_followers > 0 and len(known_follower_owners) == 1 and None not in follower_owner_counts
+        else None
+    )
+    mixed_follower_owners = total_followers > 0 and unanimous_follower_owner is None
+
     org_weights: dict[str, int] = {}
     mismatch_count = 0
-    latched_sessions: list[tuple[Any, str]] = []
+    latched_sessions: list[tuple[Any, str, int | None]] = []
     skipped_non_fable_owners: set[int] = set()
     pinned_workspaces: set[str] = set()
-    for s in snap.sessions:
+    guessed_workspaces: set[str] = set()
+    pin_max_pct, _pin_min_eta = _pinned_admission_limits()
+    for s, owner_slot, mismatch, is_asking, is_thinking_dropped, owner_guessed in resolved_owners:
         cwd_p = Path(s.cwd) if s.cwd else Path.cwd()
         short_w = cwd_p.name or s.cwd
         is_latched = bool(getattr(s, "latched_credits", False))
         is_rate_limited = bool(getattr(s, "hit_rate_limit", False))
         sess_id = str(getattr(s, "session_id", "") or "").strip()
 
-        if s.pinned:
-            owner_slot = s.slot
-            mismatch = False
-        else:
-            owner_slot = s.owner_slot
-            mismatch = s.org_shifted
-            if owner_slot is None and identities:
-                owner_slot, mismatch = fleet.detect_workspace_owner_slot(
-                    cwd_p, identities, current_slot=s.slot, pid=s.pid
-                )
         owner_row = rows.get(owner_slot) if owner_slot is not None else None
         owner_lbl = f"#{owner_slot} ({owner_row.alias})" if owner_row else (f"#{owner_slot}" if owner_slot else "unknown")
+        if owner_guessed:
+            # From the newest transcript in the folder, which may be another session's.
+            owner_lbl = f"{owner_lbl} {DIM}(guess){RESET}"
         cur_row = rows.get(s.slot) if s.slot is not None else None
         cur_lbl = f"#{s.slot} ({cur_row.alias})" if cur_row else f"#{s.slot}"
         if mismatch:
             mismatch_count += 1
-        if (not s.pinned) and owner_slot is not None:
+        if fleet.is_interactive_follower(s) and owner_slot is not None:
             owner_org = identities.get(owner_slot, ("", ""))[1]
             if owner_org:
                 weight = 3 if (s.status or "").lower() == "busy" else 1
                 org_weights[owner_org] = org_weights.get(owner_org, 0) + weight
 
+        extra_badges: list[str] = []
+        if is_asking:
+            extra_badges.append(f"{GOLD}ASKING{RESET}")
+        if is_thinking_dropped:
+            extra_badges.append(f"{RED}THINKING{RESET}")
+
         if is_latched:
             mode_badge = f"{RED}⚡ LATCHED (credits){RESET}"
-            rec_cmd = _resume_command(s.cwd, sess_id)
-            latched_sessions.append((s, rec_cmd))
+            rec_cmd = _resume_command(s.cwd, sess_id, owner_slot=owner_slot)
+            latched_sessions.append((s, rec_cmd, owner_slot))
         elif is_rate_limited:
             mode_badge = f"{RED}⏱ RATE LIMITED{RESET}"
         elif s.pinned:
             mode_badge = f"{CYAN}📌 PINNED{RESET}"
+        elif is_asking:
+            mode_badge = f"{GOLD}⚠ ASKING{RESET}"
+            extra_badges = [b for b in extra_badges if "ASKING" not in b]
+        elif is_thinking_dropped:
+            mode_badge = f"{RED}⚠ THINKING{RESET}"
+            extra_badges = [b for b in extra_badges if "THINKING" not in b]
         elif mismatch:
             mode_badge = f"{GOLD}⚠ ORG SHIFTED{RESET}"
         else:
             mode_badge = f"{GREEN}● MATCHED{RESET}"
-        print(f"  PID {s.pid:<6} {BOLD}{short_w:<18}{RESET} [{s.status or 'idle':<7}] {mode_badge}  cur={cur_lbl}  thinking_org={owner_lbl}")
+        extra_str = ("  " + " ".join(extra_badges)) if extra_badges else ""
+        print(f"  PID {s.pid:<6} {BOLD}{short_w:<18}{RESET} [{s.status or 'idle':<7}] {mode_badge}{extra_str}  cur={cur_lbl}  owner={owner_lbl}")
         if is_latched:
+            alt_pool = [
+                r for r in row_list
+                if r.slot != owner_slot and (not enforce_fable or not accounts.row_lacks_fable_quota(r))
+            ]
+            best_alt = accounts.harvest_best_slot(
+                alt_pool,
+                sentinels=sentinels,
+                identities=identities,
+                require_fable_if_fleet_has_it=enforce_fable,
+                allow_scoped_fallback=True,
+            )
             print(f"    {GOLD}↳ Run /exit then resume:{RESET} {ORANGE}{rec_cmd}{RESET}")
+            _print_latched_recovery_options(
+                session_id=sess_id,
+                owner_slot=owner_slot,
+                owner_row=owner_row,
+                best_alt=best_alt,
+                max_pct=pin_max_pct,
+            )
 
-        if do_fix and (not s.pinned) and owner_slot is not None and s.cwd and "/private/tmp/" not in s.cwd:
+        if (not s.pinned) and owner_slot is not None and enforce_fable and owner_row is not None and accounts.row_lacks_fable_quota(owner_row):
+            skipped_non_fable_owners.add(owner_slot)
+
+        # A guessed owner is never pinned: the mapping would lock every later `bswap claude`
+        # in this folder to whichever organization wrote the folder's newest transcript
+        # (re-read CONSIDER, 5 Dec 2026).
+        if (
+            do_fix
+            and (not s.pinned)
+            and owner_slot is not None
+            and not owner_guessed
+            and s.cwd
+            and "/private/tmp/" not in s.cwd
+        ):
             if enforce_fable and owner_row is not None and accounts.row_lacks_fable_quota(owner_row):
                 skipped_non_fable_owners.add(owner_slot)
             else:
@@ -6078,9 +6281,17 @@ def _cmd_sessions(args: list[str]) -> int:
                         pinned_workspaces.add(s.cwd)
                     except Exception:
                         pass
+        elif do_fix and (not s.pinned) and owner_guessed and s.cwd:
+            guessed_workspaces.add(s.cwd)
 
     if pinned_workspaces:
         print(f"\n  {GREEN}✓ Pinned {len(pinned_workspaces)} workspace(s) to their current thinking organization for future `bswap claude` launches.{RESET}")
+    unpinned_guesses = guessed_workspaces - pinned_workspaces
+    if unpinned_guesses:
+        print(
+            f"  {DIM}Not pinned: {len(unpinned_guesses)} workspace(s) whose owner is only a guess from the "
+            f"newest transcript there (marked guess above).{RESET}"
+        )
 
     best_owner: AccountRow | None = None
     active_org = identities.get(active_slot, ("", ""))[1] if active_slot is not None else ""
@@ -6091,44 +6302,59 @@ def _cmd_sessions(args: list[str]) -> int:
             require_fable_if_fleet_has_it=enforce_fable,
         )
     )
-    for cand_org, _cnt in sorted(org_weights.items(), key=lambda kv: kv[1], reverse=True):
-        if cand_org == active_org and _slot_is_healthy_for_session(
-            active,
-            sentinels,
-            fleet_rows=row_list,
-            fable_guard=fable_guard,
-            ignore_scoped=scoped_fallback_active,
-        ):
-            best_owner = active
-            break
-        same_org_rows = [
-            r for r in row_list
-            if identities.get(r.slot, ("", ""))[1] == cand_org
-            and _slot_is_healthy_for_session(
-                r,
+    # Offer/execute global-login restore ONLY when all live followers unanimously share one owner
+    # (never stranding followers started under another owner!).
+    if unanimous_follower_owner is not None:
+        u_row = rows.get(unanimous_follower_owner)
+        if u_row is not None:
+            if enforce_fable and accounts.row_lacks_fable_quota(u_row):
+                skipped_non_fable_owners.add(u_row.slot)
+            elif _slot_is_healthy_for_session(
+                u_row,
                 sentinels,
                 fleet_rows=row_list,
                 fable_guard=fable_guard,
                 ignore_scoped=scoped_fallback_active,
+            ):
+                best_owner = u_row
+    elif not mixed_follower_owners:
+        for cand_org, _cnt in sorted(org_weights.items(), key=lambda kv: kv[1], reverse=True):
+            if cand_org == active_org and _slot_is_healthy_for_session(
+                active,
+                sentinels,
+                fleet_rows=row_list,
+                fable_guard=fable_guard,
+                ignore_scoped=scoped_fallback_active,
+            ):
+                best_owner = active
+                break
+            same_org_rows = [
+                r for r in row_list
+                if identities.get(r.slot, ("", ""))[1] == cand_org
+                and _slot_is_healthy_for_session(
+                    r,
+                    sentinels,
+                    fleet_rows=row_list,
+                    fable_guard=fable_guard,
+                    ignore_scoped=scoped_fallback_active,
+                )
+            ]
+            if enforce_fable:
+                same_org_rows = [r for r in same_org_rows if not accounts.row_lacks_fable_quota(r)]
+                for r in row_list:
+                    if identities.get(r.slot, ("", ""))[1] == cand_org and accounts.row_lacks_fable_quota(r):
+                        skipped_non_fable_owners.add(r.slot)
+            cand = accounts.harvest_best_slot(
+                same_org_rows,
+                sentinels=sentinels,
+                identities=identities,
+                prefer_org=cand_org,
+                require_fable_if_fleet_has_it=enforce_fable,
+                allow_scoped_fallback=True,
             )
-        ]
-        if enforce_fable:
-            same_org_rows = [r for r in same_org_rows if not accounts.row_lacks_fable_quota(r)]
-            # Track non-Fable seats in this org so we can explain why restore skipped them
-            for r in row_list:
-                if identities.get(r.slot, ("", ""))[1] == cand_org and accounts.row_lacks_fable_quota(r):
-                    skipped_non_fable_owners.add(r.slot)
-        cand = accounts.harvest_best_slot(
-            same_org_rows,
-            sentinels=sentinels,
-            identities=identities,
-            prefer_org=cand_org,
-            require_fable_if_fleet_has_it=enforce_fable,
-            allow_scoped_fallback=True,
-        )
-        if cand is not None and not (enforce_fable and accounts.row_lacks_fable_quota(cand)):
-            best_owner = cand
-            break
+            if cand is not None and not (enforce_fable and accounts.row_lacks_fable_quota(cand)):
+                best_owner = cand
+                break
 
     if skipped_non_fable_owners:
         names = ", ".join(
@@ -6139,7 +6365,14 @@ def _cmd_sessions(args: list[str]) -> int:
             f"{DIM}(no included Fable allowance){RESET}"
         )
 
-    if best_owner is not None and best_owner.slot != active_slot:
+    if mixed_follower_owners:
+        print(
+            f"\n  {GOLD}ℹ Restore held:{RESET} live followers span multiple owners, or an owner is unknown — moving global login would strand other followers. "
+            f"Use {ORANGE}bswap shim on{RESET} or {ORANGE}bswap handoff <session>{RESET}."
+        )
+        if do_fix and (policy_updated or pinned_workspaces):
+            _notify_panel_wake(("accounts", "settings"))
+    elif best_owner is not None and best_owner.slot != active_slot:
         print()
         if do_fix:
             accounts.record_cli_switch_marker(bdir, str(best_owner.slot))
@@ -6151,7 +6384,7 @@ def _cmd_sessions(args: list[str]) -> int:
             )
         else:
             print(
-                f"  {GOLD}💡 Tip:{RESET} Run {ORANGE}bswap fix-thinking{RESET} to restore Slot #{best_owner.slot} ({best_owner.alias}) "
+                f"  {GOLD}💡 Tip:{RESET} [Restore #{best_owner.slot}] Run {ORANGE}bswap fix-thinking{RESET} to restore Slot #{best_owner.slot} ({best_owner.alias}) "
                 f"and pin workspaces, or launch future terminals with {ORANGE}bswap claude{RESET} for 100% org isolation."
             )
     elif do_fix and (policy_updated or pinned_workspaces):
@@ -6173,13 +6406,334 @@ def _cmd_sessions(args: list[str]) -> int:
     if latched_sessions:
         print(
             f"\n  {RED}⚡ {len(latched_sessions)} session(s) tripped Claude Code's usage-credits latch — "
-            f"run `/exit` and the `claude --resume` command above to recover on your active Fable seat.{RESET}"
+            f"choose one of the two recovery options above.{RESET}"
         )
     return 0
 
 
-def _cmd_claude_session(args: list[str]) -> int:
-    """Launch Claude Code inside an isolated per-account profile (`cswap run --share-history`) locked to the workspace's thinking org."""
+def _pinned_admission_limits() -> tuple[float, float]:
+    """Return ``(pinned_admission_max_pct, pinned_admission_min_eta_min)`` from widget settings."""
+    from .contracts import SETTINGS_DEFAULTS, normalize_settings
+
+    try:
+        raw = _widget_settings_store().as_dict()
+    except Exception:
+        raw = {}
+    norm = normalize_settings(raw)
+    return (
+        float(norm.get("pinned_admission_max_pct", SETTINGS_DEFAULTS["pinned_admission_max_pct"])),
+        float(norm.get("pinned_admission_min_eta_min", SETTINGS_DEFAULTS["pinned_admission_min_eta_min"])),
+    )
+
+
+def _account_dialog_off_enabled() -> bool:
+    """Whether the opt-in ``account_dialog_off`` setting is on (default False).
+
+    Read only through SettingsStore, whose ``normalize_settings`` refuses a
+    hand-edited ``"false"`` string; a store that cannot be read is OFF, because
+    this opt-in loosens a guard and must never be assumed on."""
+    try:
+        return _widget_settings_store().get("account_dialog_off") is True
+    except Exception:
+        return False
+
+
+def _set_account_dialog_off(enabled: bool) -> None:
+    """Persist ``account_dialog_off`` through SettingsStore (its lock and normalization)."""
+    settings_path = _data_home() / "settings.json"
+    store = _widget_settings_store()
+    store.set("account_dialog_off", bool(enabled))
+    if not settings_path.is_file():
+        store.save(force=True)
+
+
+def _slot_burn_eta_minutes(src: Any, slot: int) -> float | None:
+    """Read per-slot EWMA Fable burn ETA (minutes) from *src* without raising."""
+    eta_fn = getattr(src, "fable_burn_eta_minutes", None)
+    if not callable(eta_fn):
+        return None
+    try:
+        val = eta_fn(slot)
+    except TypeError:
+        try:
+            val = eta_fn()
+        except Exception:
+            return None
+    except Exception:
+        return None
+    return _safe_float(val)
+
+
+def _parse_claude_session_resume_flags(
+    claude_args: list[str],
+) -> tuple[list[str], bool, str | None, bool, bool]:
+    """Parse ``--resume`` / ``-r`` / ``--continue`` / ``-c`` / ``--fork-session`` and strip ``--cross-account``.
+
+    Returns ``(forwarded_args, is_resume, resume_target, is_fork, cross_account)``.
+    """
+    forwarded: list[str] = []
+    is_resume = False
+    resume_target: str | None = None
+    is_fork = False
+    cross_account = False
+
+    idx = 0
+    total = len(claude_args)
+    while idx < total:
+        tok = claude_args[idx]
+        if tok == "--cross-account":
+            cross_account = True
+            idx += 1
+            continue
+        forwarded.append(tok)
+        if tok in {"--resume", "-r"}:
+            is_resume = True
+            if idx + 1 < total and not claude_args[idx + 1].startswith("-"):
+                val = claude_args[idx + 1].strip()
+                if val:
+                    resume_target = val
+                forwarded.append(claude_args[idx + 1])
+                idx += 2
+                continue
+        elif tok.startswith("--resume="):
+            is_resume = True
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                resume_target = val
+        elif tok.startswith("-r="):
+            is_resume = True
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                resume_target = val
+        elif tok in {"--continue", "-c"}:
+            is_resume = True
+        elif tok == "--fork-session":
+            is_fork = True
+            is_resume = True
+        idx += 1
+
+    return forwarded, is_resume, resume_target, is_fork, cross_account
+
+
+def _load_full_identities(
+    backup_dir: Path | None,
+    identities: Mapping[int, Sequence[str]],
+) -> dict[int, tuple[str, str, str]]:
+    """Merge ``fleet.account_full_identities`` (3-tuple ``(email, org, uuid)``) with 2-tuple *identities*."""
+    from . import fleet
+
+    raw_full = fleet.account_full_identities(backup_dir)
+    merged: dict[int, tuple[str, str, str]] = {}
+    for slot, ident in identities.items():
+        email, org, acct = _identity_triple(ident)
+        if not acct and slot in raw_full:
+            cand_email, cand_org, cand_acct = _identity_triple(raw_full[slot])
+            if (cand_email, cand_org) == (email, org):
+                acct = cand_acct
+        merged[int(slot)] = (email, org, acct)
+    for slot, triple in raw_full.items():
+        if int(slot) not in merged and len(triple) >= 2:
+            merged[int(slot)] = _identity_triple(triple)
+    return merged
+
+
+def _identity_triple(ident: Sequence[Any]) -> tuple[str, str, str]:
+    """``(email, org, accountUuid)`` from a 2- or 3-element identity, ``""`` for a missing part."""
+    parts = [str(ident[i] or "") if len(ident) > i else "" for i in range(3)]
+    return parts[0], parts[1], parts[2]
+
+
+def _resolve_resume_owner_slot(
+    cwd: Path,
+    identities: Mapping[int, Sequence[str]],
+    *,
+    active_slot: int | None,
+    resume_target: str | None,
+    full_identities: Mapping[int, Sequence[str]] | None = None,
+) -> int | None:
+    """Resolve the exact owning account slot for a ``--resume`` / ``--continue`` / ``--fork-session`` target."""
+    from . import fleet
+
+    target = (resume_target or "").strip()
+    merged: dict[int, tuple[str, str, str]] = {
+        int(slot): _identity_triple(ident) for slot, ident in identities.items()
+    }
+    if full_identities is not None:
+        for slot, ident in full_identities.items():
+            email, org, acct = _identity_triple(ident)
+            prev = merged.get(int(slot))
+            if prev is None:
+                merged[int(slot)] = (email, org, acct)
+            elif acct and not prev[2]:
+                merged[int(slot)] = (prev[0] or email, prev[1] or org, acct)
+    elif merged and not any(v[2] for v in merged.values()):
+        merged = _load_full_identities(_backup_dir(), merged)
+
+    org_to_slots: dict[str, list[int]] = {}
+    acct_uuids: dict[int, str] = {}
+    for slot in sorted(merged):
+        _email, org, acct = merged[slot]
+        if org:
+            org_to_slots.setdefault(org, []).append(slot)
+        if acct:
+            acct_uuids[slot] = acct
+
+    # 1. Direct transcript file path (`--resume /path/to/<uuid>.jsonl`)
+    if target and (target.endswith(".jsonl") or os.sep in target):
+        cand_path = Path(target).expanduser()
+        if cand_path.is_file():
+            org, owner_acct = fleet.detect_jsonl_owner(cand_path, want_account=bool(acct_uuids))
+            if owner_acct is not None and acct_uuids:
+                # fleet's own account matcher (no public twin): the same rule the panel uses.
+                acct_slot = fleet._slot_for_account(
+                    owner_acct,
+                    merged,
+                    acct_uuids,
+                    current_slot=active_slot,
+                )
+                if acct_slot is not None:
+                    return acct_slot
+            if org and org in org_to_slots:
+                cur_org = merged.get(active_slot, ("", "", ""))[1] if active_slot is not None else ""
+                if active_slot is not None and cur_org == org:
+                    return active_slot
+                return org_to_slots[org][0]
+        if target.endswith(".jsonl"):
+            target = cand_path.stem
+
+    # 2. Live session name lookup (`--resume obsidian-2d` -> sessionId)
+    resolved_sid: str | None = target or None
+    if target:
+        try:
+            recs, _ = fleet.read_registry(fleet.sessions_dir())
+            for rec in recs:
+                if str(rec.get("name") or "").strip() == target:
+                    sid = str(rec.get("sessionId") or "").strip()
+                    if sid:
+                        resolved_sid = sid
+                        break
+        except Exception:
+            pass
+
+    owner_slot, _org_shifted, owner_account_slot, _acct_shifted = fleet.detect_workspace_owner(
+        cwd,
+        merged,
+        current_slot=active_slot,
+        session_id=resolved_sid,
+        account_uuids=acct_uuids,
+    )
+    if owner_account_slot is not None:
+        return owner_account_slot
+    return owner_slot
+
+
+def _owner_reset_display(row: AccountRow | None, *, max_pct: float = 85.0) -> str:
+    """Format the most relevant reset countdown for an unhealthy/spent owner slot."""
+    if row is None:
+        return "reset time unknown"
+    from . import accounts
+
+    now_ts = _now_ts()
+    fable_pct, fable_reset = _fable_pct_and_reset(row)
+    if (
+        fable_pct is not None
+        and fable_reset
+        and not accounts._row_window_expired(row, "Fable")
+        and (fable_pct >= max_pct or fable_pct >= float(row.seven_day_pct or 0.0))
+    ):
+        return f"Fable resets {_format_reset_countdown(fable_reset, now=now_ts)}"
+    if row.seven_day_resets_at and not accounts._row_window_expired(row, "seven_day"):
+        return f"7d resets {_format_reset_countdown(row.seven_day_resets_at, now=now_ts)}"
+    if row.five_hour_resets_at and not accounts._row_window_expired(row, "five_hour"):
+        return f"5h resets {_format_reset_countdown(row.five_hour_resets_at, now=now_ts)}"
+    if fable_reset:
+        return f"resets {_format_reset_countdown(fable_reset, now=now_ts)}"
+    return "reset time unknown"
+
+
+@dataclass
+class _AdmissionContext:
+    """What the pinned-admission gate reads, built once per command.
+
+    ``bswap claude`` and ``bswap handoff`` share it (and handoff launches through
+    :func:`_cmd_claude_session`), so a handoff successor passes the same gate and
+    prints the same warnings a ``bswap claude N`` launch does."""
+
+    src: Any
+    bdir: Path
+    fable_guard: bool
+    pin_max_pct: float
+    pin_min_eta: float
+    identities: dict[int, tuple[str, ...]]
+    full_identities: dict[int, tuple[str, str, str]]
+    row_list: list[AccountRow]
+    rows: dict[int, AccountRow]
+    sentinels: Mapping[int, str]
+    active: AccountRow | None
+    active_slot: int | None
+    enforce_fable: bool
+    scoped_fallback_active: bool
+
+    def admission_reason(self, row: AccountRow | None, *, check_fable_guard: bool = True) -> str | None:
+        """Why *row* fails pinned admission, or ``None`` when it is admitted."""
+        from . import accounts
+
+        eta = _slot_burn_eta_minutes(self.src, row.slot) if row is not None else None
+        return accounts.pinned_admission_rejection(
+            row,
+            sentinels=self.sentinels,
+            fleet_rows=self.row_list,
+            fable_guard=self.fable_guard if check_fable_guard else False,
+            max_pct=self.pin_max_pct,
+            min_eta_min=self.pin_min_eta,
+            burn_eta_min=eta,
+            ignore_scoped=self.scoped_fallback_active,
+        )
+
+
+def _build_admission_context() -> _AdmissionContext:
+    """Read accounts, identities and admission limits once for a launch."""
+    from . import accounts, fleet
+
+    bdir = _backup_dir()
+    fable_guard = _fable_guard_enabled()
+    pin_max_pct, pin_min_eta = _pinned_admission_limits()
+    identities = fleet.account_identities(bdir)
+    full_identities = _load_full_identities(bdir, identities)
+    src = accounts.create_account_source()
+    src.refresh(force=False)
+    row_list = list(src.rows())
+    sentinels = src.sentinels() if callable(getattr(src, "sentinels", None)) else {}
+    active = src.active()
+    enforce_fable = fable_guard and accounts.fleet_has_fable_accounts(row_list, sentinels=sentinels)
+    return _AdmissionContext(
+        src=src,
+        bdir=bdir,
+        fable_guard=fable_guard,
+        pin_max_pct=pin_max_pct,
+        pin_min_eta=pin_min_eta,
+        identities=identities,
+        full_identities=full_identities,
+        row_list=row_list,
+        rows={r.slot: r for r in row_list},
+        sentinels=sentinels,
+        active=active,
+        active_slot=active.slot if active else None,
+        enforce_fable=enforce_fable,
+        scoped_fallback_active=bool(
+            accounts.fleet_exhausted_scoped_models(
+                row_list,
+                sentinels=sentinels,
+                require_fable_if_fleet_has_it=enforce_fable,
+            )
+        ),
+    )
+
+
+def _cmd_claude_session(args: list[str], *, ctx: _AdmissionContext | None = None) -> int:
+    """Launch Claude Code inside an isolated per-account profile (`cswap run --share-history`) locked to the workspace's thinking org.
+
+    *ctx* lets ``bswap handoff`` pass the admission context it already built."""
     from . import accounts, fleet
 
     cswap_bin = _find_cswap()
@@ -6190,22 +6744,27 @@ def _cmd_claude_session(args: list[str]) -> int:
         )
         return 1
 
-    bdir = _backup_dir()
-    fable_guard = _fable_guard_enabled()
-    identities = fleet.account_identities(bdir)
-    src = accounts.create_account_source()
-    src.refresh(force=False)
-    row_list = list(src.rows())
-    rows = {r.slot: r for r in row_list}
-    sentinels = src.sentinels() if callable(getattr(src, "sentinels", None)) else {}
-    active = src.active()
-    active_slot = active.slot if active else None
-    fleet_has_fable = accounts.fleet_has_fable_accounts(row_list, sentinels=sentinels)
-    enforce_fable = fable_guard and fleet_has_fable
+    if ctx is None:
+        ctx = _build_admission_context()
+    bdir = ctx.bdir
+    fable_guard = ctx.fable_guard
+    pin_max_pct, pin_min_eta = ctx.pin_max_pct, ctx.pin_min_eta
+    identities = ctx.identities
+    full_identities = ctx.full_identities
+    src = ctx.src
+    row_list = ctx.row_list
+    rows = ctx.rows
+    sentinels = ctx.sentinels
+    active = ctx.active
+    active_slot = ctx.active_slot
+    enforce_fable = ctx.enforce_fable
+    scoped_fallback_active = ctx.scoped_fallback_active
+    _admission_reason = ctx.admission_reason
 
     explicit_target = False
     target_slot: str | None = None
     share_history = True
+    cross_account = False
     raw_args = list(args)
     if raw_args and raw_args[0] == "--":
         claude_args = raw_args[1:]
@@ -6225,6 +6784,10 @@ def _cmd_claude_session(args: list[str]) -> int:
                 share_history = True
                 idx += 1
                 continue
+            if tok == "--cross-account":
+                cross_account = True
+                idx += 1
+                continue
             if not explicit_target and not claude_args and not tok.startswith("-"):
                 matched_alias = next((r for r in row_list if r.alias.lower() == tok.lower()), None)
                 if tok.isdigit() or matched_alias is not None:
@@ -6235,29 +6798,157 @@ def _cmd_claude_session(args: list[str]) -> int:
             claude_args.append(tok)
             idx += 1
 
-    if explicit_target and target_slot is not None and enforce_fable:
+    claude_args, is_resume, resume_target, _is_fork, args_cross_account = _parse_claude_session_resume_flags(
+        claude_args
+    )
+    cross_account = cross_account or args_cross_account
+
+    if explicit_target and target_slot is not None:
         exp_row = rows.get(int(target_slot)) if target_slot.isdigit() else None
-        if exp_row is not None and accounts.row_lacks_fable_quota(exp_row):
+        if exp_row is not None and enforce_fable and accounts.row_lacks_fable_quota(exp_row):
             print(
                 f"{GOLD}⚠ Warning: Slot #{exp_row.slot} ({exp_row.alias}) lacks included Fable quota "
                 f"— proceeding per explicit slot argument.{RESET}"
             )
+        elif exp_row is not None:
+            exp_reason = _admission_reason(exp_row)
+            if exp_reason is not None:
+                print(
+                    f"{GOLD}⚠ Warning: Slot #{exp_row.slot} ({exp_row.alias}) exceeds pinned admission "
+                    f"({exp_reason}) — proceeding per explicit slot argument.{RESET}"
+                )
 
     cwd = Path.cwd()
     prefer_org: str | None = None
+    pinned_target = False
+    org_pin_forced = False
+    resume_owner_forced = False
+
+    # 0. Owner-routed `--resume` / `-r` / `--continue` / `-c` / `--fork-session`
+    if is_resume:
+        resume_owner_slot = _resolve_resume_owner_slot(
+            cwd,
+            identities,
+            active_slot=active_slot,
+            resume_target=resume_target,
+            full_identities=full_identities,
+        )
+        if resume_owner_slot is not None:
+            owner_row = rows.get(resume_owner_slot)
+            owner_reason = _admission_reason(owner_row)
+            fable_guard_only_skip = (
+                owner_row is not None
+                and enforce_fable
+                and accounts.row_lacks_fable_quota(owner_row)
+                and _admission_reason(owner_row, check_fable_guard=False) is None
+            )
+
+            def _pick_cross_account_best(exclude_slot: int) -> AccountRow | None:
+                cands = [
+                    r for r in row_list
+                    if r.slot != exclude_slot and _admission_reason(r) is None
+                ]
+                chosen_alt = accounts.harvest_best_slot(
+                    cands,
+                    sentinels=sentinels,
+                    identities=identities,
+                    require_fable_if_fleet_has_it=enforce_fable,
+                    allow_scoped_fallback=True,
+                )
+                if chosen_alt is not None:
+                    return chosen_alt
+                fallback_pool = [
+                    r for r in row_list
+                    if r.slot != exclude_slot and (not enforce_fable or not accounts.row_lacks_fable_quota(r))
+                ]
+                return accounts.harvest_best_slot(
+                    fallback_pool,
+                    sentinels=sentinels,
+                    identities=identities,
+                    require_fable_if_fleet_has_it=enforce_fable,
+                    allow_scoped_fallback=True,
+                )
+
+            def _print_cross_account_refusal(
+                reason_text: str,
+                suggested_slot_str: str,
+            ) -> None:
+                owner_alias = owner_row.alias if owner_row is not None else f"slot-{resume_owner_slot}"
+                reset_txt = _owner_reset_display(owner_row, max_pct=pin_max_pct)
+                handoff_arg = shlex.quote(resume_target) if resume_target else "<session>"
+                resume_flag_str = (
+                    f"--resume {shlex.quote(resume_target)}"
+                    if resume_target
+                    else ("--continue" if any(t in {"--continue", "-c"} for t in claude_args) else "--resume")
+                )
+                cross_cmd = f"bswap claude {suggested_slot_str} --cross-account -- {resume_flag_str}"
+                print(
+                    f"{RED}⛔ Refusing cross-account resume: owner Slot #{resume_owner_slot} ({owner_alias}) "
+                    f"is unavailable ({reason_text}).{RESET}"
+                )
+                if fable_guard_only_skip:
+                    print(
+                        f"  {CYAN}• Resume on the owner anyway (no included Fable quota):{RESET} "
+                        f"{ORANGE}bswap claude {resume_owner_slot} -- {resume_flag_str}{RESET}"
+                    )
+                print(f"  {GOLD}• Owner reset:{RESET} {reset_txt}")
+                print(f"  {CYAN}• Handoff cleanly:{RESET} {ORANGE}bswap handoff {handoff_arg}{RESET}")
+                print(
+                    f"  {GOLD}• Explicit cross-account continuation:{RESET} {ORANGE}{cross_cmd}{RESET}\n"
+                    f"    {DIM}(Cost: one \"Copy to ... and continue\" prompt, full transcript reread, "
+                    f"and Fable/Mythos reasoning regenerated){RESET}"
+                )
+
+            # A Fable-Guard skip of the owner is a cross-account resume like any other: it brings on
+            # the "Copy to ... and continue" prompt (and, across orgs, a thinking drop), so it needs
+            # --cross-account and gets the same warning (review SHOULD 4).
+            if explicit_target and target_slot is not None:
+                if target_slot == str(resume_owner_slot):
+                    resume_owner_forced = True
+                else:
+                    if not cross_account:
+                        refusal_reason = owner_reason or "requested different slot than session owner"
+                        _print_cross_account_refusal(refusal_reason, target_slot)
+                        return 1
+                    print(
+                        f"{GOLD}⚠ Cross-account resume on Slot #{target_slot} "
+                        f"(session owner is Slot #{resume_owner_slot}; expects one \"Copy to ... and continue\" "
+                        f"prompt, full reread, and Fable/Mythos reasoning regenerated).{RESET}"
+                    )
+            elif owner_reason is None and owner_row is not None:
+                target_slot = str(owner_row.slot)
+                resume_owner_forced = True
+                prefer_org = identities.get(owner_row.slot, ("", ""))[1] or None
+                print(
+                    f"{GREEN}🛡️  Resuming on owner Slot #{owner_row.slot} ({owner_row.alias}){RESET} "
+                    f"{DIM}(matches session owner){RESET}"
+                )
+            else:
+                best_alt = _pick_cross_account_best(resume_owner_slot)
+                best_slot_str = str(best_alt.slot) if best_alt is not None else "<slot>"
+                if not cross_account:
+                    _print_cross_account_refusal(owner_reason or "owner slot unavailable", best_slot_str)
+                    return 1
+                if best_alt is not None:
+                    target_slot = str(best_alt.slot)
+                    print(
+                        f"{GOLD}⚠ Cross-account resume on Slot #{best_alt.slot} ({best_alt.alias}) "
+                        f"(owner Slot #{resume_owner_slot} unavailable: {owner_reason}; expects one "
+                        f"\"Copy to ... and continue\" prompt, full reread, and Fable/Mythos reasoning regenerated).{RESET}"
+                    )
+
     if target_slot is None:
-        # 1. Honour directory pin or transcript organization owner when healthy & Fable-safe
+        # 1. Honour directory pin or transcript organization owner when admissible & Fable-safe
         mappings = fleet.load_mappings(bdir, identities)
         mapped = fleet._mapping_for(str(cwd), mappings)
         if mapped is not None and mapped.slot is not None:
             mapped_row = rows.get(mapped.slot)
-            if _slot_is_healthy_for_session(
-                mapped_row, sentinels, max_5h=92.0, max_7d=96.0, fleet_rows=row_list, fable_guard=fable_guard
-            ):
-                r = rows[mapped.slot]
-                target_slot = str(r.slot)
+            mapped_reason = _admission_reason(mapped_row)
+            if mapped_reason is None and mapped_row is not None:
+                target_slot = str(mapped_row.slot)
+                pinned_target = True
                 print(
-                    f"{GREEN}🛡️  Locked to Pinned Slot #{r.slot} ({r.alias}){RESET} "
+                    f"{GREEN}🛡️  Locked to Pinned Slot #{mapped_row.slot} ({mapped_row.alias}){RESET} "
                     f"{DIM}(directory mapping){RESET}"
                 )
             elif enforce_fable and mapped_row is not None and accounts.row_lacks_fable_quota(mapped_row):
@@ -6265,31 +6956,21 @@ def _cmd_claude_session(args: list[str]) -> int:
                     f"{GOLD}🛡️  Fable Guard skipped pinned non-Fable Slot #{mapped_row.slot} ({mapped_row.alias}){RESET} "
                     f"{DIM}(selecting Fable-capable seat instead){RESET}"
                 )
+            elif mapped_row is not None and mapped_reason is not None:
+                print(
+                    f"{GOLD}🛡️  Skipped pinned Slot #{mapped_row.slot} ({mapped_row.alias}): {mapped_reason}{RESET} "
+                    f"{DIM}(selecting another admissible seat instead){RESET}"
+                )
         if target_slot is None:
             owner_slot, _shifted = fleet.detect_workspace_owner_slot(
                 cwd, identities, current_slot=active_slot
             )
             if owner_slot is not None:
                 prefer_org = identities.get(owner_slot, ("", ""))[1] or None
-                scoped_fallback_active = bool(
-                    accounts.fleet_exhausted_scoped_models(
-                        row_list,
-                        sentinels=sentinels,
-                        require_fable_if_fleet_has_it=enforce_fable,
-                    )
-                )
                 same_org_candidates = [
                     r for r in row_list
                     if prefer_org and identities.get(r.slot, ("", ""))[1] == prefer_org
-                    and _slot_is_healthy_for_session(
-                        r,
-                        sentinels,
-                        max_5h=92.0,
-                        max_7d=96.0,
-                        fleet_rows=row_list,
-                        fable_guard=fable_guard,
-                        ignore_scoped=scoped_fallback_active,
-                    )
+                    and _admission_reason(r) is None
                 ]
                 if enforce_fable:
                     same_org_candidates = [
@@ -6305,20 +6986,22 @@ def _cmd_claude_session(args: list[str]) -> int:
                 )
                 if chosen_org_row is not None:
                     target_slot = str(chosen_org_row.slot)
+                    org_pin_forced = True
                     print(
                         f"{GREEN}🛡️  Locked to Slot #{chosen_org_row.slot} ({chosen_org_row.alias}){RESET} "
                         f"{DIM}(matches this workspace's Preserved Thinking organization){RESET}"
                     )
 
     if target_slot is None:
-        # 2. Pick healthiest Fable-safe slot via Perishable-Quota & Org-Aware Harvester
+        # 2. Pick healthiest admissible Fable-safe slot via Perishable-Quota & Org-Aware Harvester
         pool = (
             [r for r in row_list if not accounts.row_lacks_fable_quota(r)]
             if enforce_fable
             else list(row_list)
         )
+        admissible_pool = [r for r in pool if _admission_reason(r) is None]
         chosen = accounts.harvest_best_slot(
-            pool,
+            admissible_pool,
             sentinels=sentinels,
             identities=identities,
             prefer_org=prefer_org,
@@ -6332,41 +7015,67 @@ def _cmd_claude_session(args: list[str]) -> int:
                 f"{DIM}(perishable-quota & org-aware selection){RESET}"
             )
         else:
-            fallback_slot: int | None = active_slot
-            if enforce_fable:
-                active_row = rows.get(active_slot) if active_slot is not None else None
-                if active_row is None or accounts.row_lacks_fable_quota(active_row):
-                    fable_fallbacks = [
-                        r for r in row_list
-                        if r.slot >= 0
-                        and not r.disabled
-                        and r.switchable
-                        and not r.attention_note
-                        and r.slot not in sentinels
-                        and accounts.row_has_fable_quota(r)
-                    ]
-                    if fable_fallbacks:
-                        fable_fallbacks.sort(
-                            key=lambda r: (
-                                _fable_pct_and_reset(r)[0] if _fable_pct_and_reset(r)[0] is not None else 100.0,
-                                float(r.five_hour_pct or 0.0),
-                            )
-                        )
-                        fallback_slot = fable_fallbacks[0].slot
-            target_slot = str(fallback_slot if fallback_slot is not None else 1)
-
-    # Guarantee true CLAUDE_CONFIG_DIR isolation without creating duplicate refresh tokens:
-    # `cswap run N` falls back to unisolated `~/.claude` if N is currently the active default login.
-    # When no busy default-profile sessions hold `~/.claude`, rotate the global default login onto
-    # another healthy Fable-safe slot first so N runs inside `<backup>/sessions/N-.../` with shared history!
-    if active_slot is not None and target_slot == str(active_slot):
-        scoped_fallback_active = bool(
-            accounts.fleet_exhausted_scoped_models(
-                row_list,
+            chosen_over = accounts.harvest_best_slot(
+                pool,
                 sentinels=sentinels,
+                identities=identities,
+                prefer_org=prefer_org,
                 require_fable_if_fleet_has_it=enforce_fable,
+                allow_scoped_fallback=True,
             )
-        )
+            if chosen_over is not None:
+                target_slot = str(chosen_over.slot)
+                over_reason = _admission_reason(chosen_over)
+                print(
+                    f"{GOLD}⚠ No seat met pinned admission ({pin_max_pct:g}% / {pin_min_eta:g}m ETA) "
+                    f"— launching on healthiest available Slot #{chosen_over.slot} ({chosen_over.alias})"
+                    f"{f' ({over_reason})' if over_reason else ''}.{RESET}"
+                )
+            else:
+                fallback_slot: int | None = active_slot
+                if enforce_fable:
+                    active_row = rows.get(active_slot) if active_slot is not None else None
+                    if active_row is None or accounts.row_lacks_fable_quota(active_row):
+                        fable_fallbacks = [
+                            r for r in row_list
+                            if r.slot >= 0
+                            and not r.disabled
+                            and r.switchable
+                            and not r.attention_note
+                            and r.slot not in sentinels
+                            and accounts.row_has_fable_quota(r)
+                        ]
+                        if fable_fallbacks:
+                            fable_fallbacks.sort(
+                                key=lambda r: (
+                                    _fable_pct_and_reset(r)[0] if _fable_pct_and_reset(r)[0] is not None else 100.0,
+                                    float(r.five_hour_pct or 0.0),
+                                )
+                            )
+                            fallback_slot = fable_fallbacks[0].slot
+                if fallback_slot is None:
+                    # No seat qualifies and no default login is known. A hard-coded slot 1
+                    # may not exist, may be disabled or spent (re-read CONSIDER, 5 Dec 2026):
+                    # refuse, as `bswap handoff` does, and let the person name a seat.
+                    print(
+                        f"{RED}⛔ No seat qualifies for a new session and no default login is known, "
+                        f"so nothing was launched.{RESET}\n"
+                        f"  {DIM}Choose one yourself with `bswap claude <N>` (it warns why the seat "
+                        f"was refused), or wait for a reset.{RESET}"
+                    )
+                    return 1
+                target_slot = str(fallback_slot)
+
+    dialog_off = _dialog_off_state()
+
+    # Guarantee true CLAUDE_CONFIG_DIR isolation without breaking live default-profile followers:
+    # `cswap run N` falls back to unisolated `~/.claude` if N is currently the active default login.
+    # NEVER move the default login while ANY live default-profile interactive session (busy, idle,
+    # etc.) exists, and count a record or a registry we could not read as one. The one exception
+    # is the opt-in `account_dialog_off`, and only when every live follower is KNOWN to suppress
+    # the account dialog and the standby is in the followers' own organization
+    # (`_rotation_under_followers_refusal`).
+    if active_slot is not None and target_slot == str(active_slot):
         other_healthy = [
             r for r in row_list
             if r.slot != active_slot
@@ -6382,16 +7091,46 @@ def _cmd_claude_session(args: list[str]) -> int:
         ]
         if enforce_fable:
             other_healthy = [r for r in other_healthy if not accounts.row_lacks_fable_quota(r)]
+        other_admissible = [r for r in other_healthy if _admission_reason(r) is None]
+        registry_read = True
         try:
-            default_recs, _ = fleet.read_registry(fleet.sessions_dir())
-            default_busy = sum(1 for rec in default_recs if str(rec.get("status") or "").lower() == "busy")
+            default_recs, default_unreadable = fleet.read_registry(fleet.sessions_dir())
         except Exception:
-            default_busy = 0
-        if other_healthy and default_busy == 0:
+            default_recs, default_unreadable, registry_read = (), 0, False
+        default_live = len(default_recs)
+        followers_present = default_live > 0 or default_unreadable > 0 or not registry_read
+        followers_txt = _live_followers_phrase(default_live, default_unreadable, registry_read)
+
+        standby_pool = other_healthy
+        same_org: str | None = None
+        refusal: str | None = None
+        if followers_present:
+            refusal = _rotation_under_followers_refusal(
+                default_recs,
+                unreadable=default_unreadable,
+                registry_read=registry_read,
+                dialog_off=dialog_off,
+            )
+            if refusal is None:
+                same_org = str(identities.get(active_slot, ("", ""))[1] or "") or None
+                if same_org is None:
+                    refusal = "the default login's organization is unknown"
+                else:
+                    standby_pool = [
+                        r for r in other_healthy if identities.get(r.slot, ("", ""))[1] == same_org
+                    ]
+                    if not standby_pool:
+                        refusal = (
+                            "no healthy standby in the followers' organization "
+                            "(moving across organizations drops their thinking)"
+                        )
+
+        if other_healthy and refusal is None:
             standby = accounts.harvest_best_slot(
-                other_healthy,
+                standby_pool,
                 sentinels=sentinels,
                 identities=identities,
+                prefer_org=same_org,
                 require_fable_if_fleet_has_it=enforce_fable,
                 allow_scoped_fallback=True,
             )
@@ -6399,22 +7138,149 @@ def _cmd_claude_session(args: list[str]) -> int:
                 accounts.record_cli_switch_marker(bdir, str(standby.slot))
                 src.switch_to(str(standby.slot))
                 _notify_panel_wake(("accounts",))
-        elif other_healthy and not explicit_target and not prefer_org:
-            alt = accounts.harvest_best_slot(
-                other_healthy,
-                sentinels=sentinels,
-                identities=identities,
-                require_fable_if_fleet_has_it=enforce_fable,
-                allow_scoped_fallback=True,
+                if followers_present:
+                    print(
+                        f"{GOLD}ℹ Moved the default login to Slot #{standby.slot} ({standby.alias}) under "
+                        f"{followers_txt}: every one was started with CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG and "
+                        f"the standby is in their organization (account_dialog_off).{RESET}"
+                    )
+        elif followers_present:
+            if dialog_off[0] and refusal:
+                print(f"{DIM}ℹ Not moving the default login under live followers: {refusal}.{RESET}")
+            forced_on_active = (
+                explicit_target
+                or pinned_target
+                or org_pin_forced
+                or resume_owner_forced
+                or bool(prefer_org)
             )
-            if alt is not None:
-                target_slot = str(alt.slot)
+            diverted = False
+            if not forced_on_active and other_admissible:
+                alt = accounts.harvest_best_slot(
+                    other_admissible,
+                    sentinels=sentinels,
+                    identities=identities,
+                    require_fable_if_fleet_has_it=enforce_fable,
+                    allow_scoped_fallback=True,
+                )
+                if alt is not None:
+                    target_slot = str(alt.slot)
+                    diverted = True
+                    print(
+                        f"{CYAN}🛡️  Keeping default login Slot #{active_slot} undisturbed "
+                        f"({followers_txt}) — launching isolated on Slot #{alt.slot} ({alt.alias}).{RESET}"
+                    )
+            if not diverted:
+                act_alias = active.alias if active is not None else f"slot-{active_slot}"
+                print(
+                    f"{GOLD}ℹ Slot #{active_slot} ({act_alias}) has {followers_txt} on the default profile "
+                    f"— launching unisolated (follows default login; not moving default login).{RESET}"
+                )
 
     history_flag = "--share-history" if share_history else "--no-share-history"
     run_cmd = [str(cswap_bin), "run", target_slot, history_flag]
     if claude_args:
         run_cmd.extend(["--", *claude_args])
+    child_env = _claude_child_env(dialog_off)
+    if child_env is not None:
+        return subprocess.run(run_cmd, env=child_env).returncode
     return subprocess.run(run_cmd).returncode
+
+
+_DIALOG_OFF_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+"""The variable's name, for messages and the child environment; what proves a
+follower will not ask is :func:`accounts.follower_dialog_off`, the panel's rule too."""
+
+
+def _dialog_off_state() -> tuple[bool, str | None]:
+    """``(opted in, installed Claude Code version)``, probing ``claude --version``
+    at most once per launch and only when opted in (review CONSIDER 10)."""
+    if not _account_dialog_off_enabled():
+        return False, None
+    from . import hooks
+
+    return True, hooks.claude_code_version()
+
+
+def _process_env_value(pid: int, key: str) -> str | None:
+    """ONE named variable of a live process's start-up environment, or ``None`` when
+    it is absent or could not be read. Read through :mod:`procs`; never shown or logged."""
+    from . import procs
+
+    table = procs.default_table()
+    if table is None:
+        return None
+    return table.env_value(int(pid), key)
+
+
+def _live_followers_phrase(live: int, unreadable: int, registry_read: bool) -> str:
+    """The follower count as a person reads it; an unread registry is said, never shown as 0."""
+    if not registry_read:
+        return "live followers that could not be counted (the session registry could not be read)"
+    text = f"{live} live follower(s)"
+    if unreadable:
+        text += f" and {unreadable} unreadable session record(s), counted as followers"
+    return text
+
+
+def _rotation_under_followers_refusal(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    unreadable: int,
+    registry_read: bool,
+    dialog_off: tuple[bool, str | None],
+    env_value: Callable[[int, str], str | None] | None = None,
+) -> str | None:
+    """Why the default login may NOT move under these live default-profile sessions,
+    or ``None`` when every one of them is known not to ask which account to use.
+
+    ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` acts only inside a process started with it
+    (E8), so the opt-in setting alone proves nothing about a follower someone started
+    with plain ``claude``. A follower counts as not asking only when its own start-up
+    environment carries the variable AND its registry ``version`` honours it; a
+    record without a version, a pid whose environment could not be read, an
+    unreadable record and an unread registry all count as asking. ``sdk-*`` helpers
+    run in subprocess mode, where Claude Code shows no dialog (E8), so they are not
+    followers (:func:`accounts.count_live_followers`). The organization check is the
+    caller's: this answers only "will anyone be asked"."""
+    from . import accounts
+
+    enabled, installed_version = dialog_off
+    if not registry_read:
+        return "the session registry could not be read"
+    if unreadable:
+        return f"{unreadable} session record(s) could not be read"
+    if not enabled:
+        return "account_dialog_off is off"
+    if not accounts.account_dialog_off_supported(installed_version):
+        return f"the installed Claude Code does not honour {_DIALOG_OFF_ENV}"
+    read_env = env_value or _process_env_value
+    asking = 0
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            asking += 1
+            continue
+        if accounts.count_live_followers((rec,)) == 0:
+            continue
+        if not accounts.follower_dialog_off(rec, read_env):
+            asking += 1
+    if asking:
+        return f"{asking} live follower(s) not known to have been started with {_DIALOG_OFF_ENV}"
+    return None
+
+
+def _claude_child_env(dialog_off: tuple[bool, str | None] | None = None) -> dict[str, str] | None:
+    """An env exporting ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`` when opted in and the
+    installed Claude Code honours it, else ``None``. *dialog_off* is the launch's one
+    :func:`_dialog_off_state` probe; ``None`` probes here."""
+    from . import accounts
+
+    enabled, installed_version = dialog_off if dialog_off is not None else _dialog_off_state()
+    if not enabled or not accounts.account_dialog_off_supported(installed_version):
+        return None
+    env = dict(os.environ)
+    env[_DIALOG_OFF_ENV] = "1"
+    return env
 
 
 SHIMS_DIR = WIDGET_DIR / "shims"
@@ -6544,6 +7410,593 @@ def _cmd_shim(args: list[str]) -> int:
     return 0
 
 
+def _cmd_hooks(args: list[str], *, settings_path: Path | None = None) -> int:
+    """Manage opt-in Claude Code PreCompact & SessionStart hooks in ``~/.claude/settings.json``."""
+    from . import hooks
+
+    action = (args[0].strip().lower() if args else "status")
+    home = _data_home()
+
+    if action in {"-h", "--help", "help"}:
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap hooks [on|off|status]{RESET}\n"
+            f"  {DIM}Installs/removes pure-POSIX PreCompact & SessionStart(compact) hooks in ~/.claude/settings.json.{RESET}\n"
+            f"  {DIM}Marks file: {hooks.marks_file_path(home)} (0600, bounded 200 lines).{RESET}"
+        )
+        return 0
+
+    if action in {"on", "install", "enable"}:
+        try:
+            st = hooks.install_hooks(settings_path=settings_path, widget_home=home)
+        except Exception as exc:
+            print(f"{RED}✗ Failed to install hooks: {exc}{RESET}", file=sys.stderr)
+            return 1
+        _notify_panel_wake(("settings", "accounts"))
+        events_s = ", ".join(st["events"]) or "none"
+        verb = "Installed" if st.get("changed") else "Already installed"
+        print(f"{GREEN}✓ {verb} Belkins Claude Code hooks ({events_s}){RESET}")
+        print(f"  {DIM}Settings:{RESET} {st['settings_path']}")
+        if st.get("backup_path"):
+            print(f"  {DIM}Backup:{RESET}   {st['backup_path']}")
+        print(f"  {DIM}Marks:{RESET}    {st['marks_path']} {DIM}(0600, bounded){RESET}")
+        return 0
+
+    if action in {"off", "remove", "uninstall", "disable"}:
+        try:
+            st = hooks.uninstall_hooks(settings_path=settings_path, widget_home=home)
+        except Exception as exc:
+            print(f"{RED}✗ Failed to remove hooks: {exc}{RESET}", file=sys.stderr)
+            return 1
+        _notify_panel_wake(("settings", "accounts"))
+        if st.get("changed"):
+            extra = " (restored byte-identical original)" if st.get("restored_exact") else ""
+            print(f"{GREEN}✓ Removed Belkins Claude Code hooks{extra}{RESET}")
+        else:
+            print(f"{DIM}Belkins Claude Code hooks were not installed.{RESET}")
+        return 0
+
+    if action not in {"status", "show", "check"}:
+        print(f"{RED}Usage: bswap hooks [on|off|status]{RESET}", file=sys.stderr)
+        return 2
+
+    st = hooks.hooks_status(settings_path=settings_path, widget_home=home)
+    installed = bool(st["installed"])
+    events_s = ", ".join(st["events"]) if st["events"] else "none"
+    print(
+        f"  {BOLD}Belkins Hooks:{RESET} "
+        f"{GREEN + 'INSTALLED' if installed else DIM + 'NOT INSTALLED'}{RESET}  "
+        f"{DIM}(events: {events_s}){RESET}"
+    )
+    print(f"  {DIM}Settings:{RESET} {st['settings_path']}")
+    print(f"  {DIM}Marks:{RESET}    {st['marks_path']}")
+    print(f"  {DIM}Enable:{RESET} {ORANGE}bswap hooks on{RESET}   {DIM}│  Disable:{RESET} {ORANGE}bswap hooks off{RESET}")
+    return 0
+
+
+_ACCOUNT_DIALOG_NOTICE = (
+    "Continuing a session under another account shares its history with that account "
+    "and does not prevent cross-org thinking drops."
+)
+
+
+def _cmd_account_dialog(args: list[str]) -> int:
+    """Opt-in toggle for ``account_dialog_off`` (``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1``)."""
+    from . import hooks
+
+    action = (args[0].strip().lower() if args else "status")
+    if action in {"-h", "--help", "help"}:
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap account-dialog [on|off|status]{RESET}\n"
+            f"  {DIM}Opt-in switch for exporting CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 (default: OFF).{RESET}\n"
+            f"  {DIM}Requires Claude Code >= {hooks.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF}.{RESET}"
+        )
+        return 0
+
+    if action in {"on", "enable", "true", "1"}:
+        _set_account_dialog_off(True)
+        _notify_panel_wake(("settings", "accounts"))
+        print(f"{GOLD}✓ account_dialog_off ENABLED{RESET} {DIM}(CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 on supported launches){RESET}")
+    elif action in {"off", "disable", "false", "0"}:
+        _set_account_dialog_off(False)
+        _notify_panel_wake(("settings", "accounts"))
+        print(f"{GREEN}✓ account_dialog_off DISABLED{RESET} {DIM}(default; Anthropic's ownership prompt stays active){RESET}")
+    elif action not in {"status", "show", "check"}:
+        print(f"{RED}Usage: bswap account-dialog [on|off|status]{RESET}", file=sys.stderr)
+        return 2
+
+    enabled = _account_dialog_off_enabled()
+    cc_ver = hooks.claude_code_version()
+    from . import accounts
+
+    supported = accounts.account_dialog_off_supported(cc_ver)
+    state_txt = f"{GOLD}ON (opt-in){RESET}" if enabled else f"{GREEN}OFF (default){RESET}"
+    ver_txt = cc_ver or "not found"
+    sup_txt = (
+        f"{GREEN}supported (>= {hooks.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF}){RESET}"
+        if supported
+        else f"{GOLD}unsupported (requires >= {hooks.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF}){RESET}"
+    )
+    print(f"  {BOLD}account_dialog_off:{RESET} {state_txt}")
+    print(f"  {BOLD}Claude Code:{RESET}        {ver_txt}  ({sup_txt})")
+    print(f"  {GOLD}Note:{RESET} {_ACCOUNT_DIALOG_NOTICE}")
+    return 0
+
+
+_HANDOFF_SKILL_MD = """---
+name: handoff
+description: Save a concise handoff note before moving a Claude Code session to a fresh pinned slot via `bswap handoff`.
+---
+
+# Belkins Session Handoff (`/handoff`)
+
+Prepare this workspace so a fresh pinned Claude Code session can continue seamlessly with zero rework:
+
+1. **Commit or stash work in progress** (or note any intentional uncommitted changes clearly).
+2. **Write a concise handoff note inside the repository's git folder**, where git never commits it:
+   run `git rev-parse --git-path belkins-handoff-<YYYYMMDD-HHMM>.md` and write the note to the path it
+   prints. Never write it into the working tree, where `git add -A` would commit it. Outside a git
+   repository, write it to `~/.claude/handoffs/belkins-handoff-${CLAUDE_SESSION_ID}-<YYYYMMDD-HHMM>.md`
+   instead (create the folder if it is missing; the session id in the name is how `bswap handoff`
+   finds this note among other sessions' notes). Use these sections:
+   - **Goal**: What we are building or fixing in 1-2 sentences.
+   - **Done**: Concrete completed changes, files touched, and verified tests.
+   - **Decisions & Why**: Key architectural or trade-off decisions so the next session does not revisit them.
+   - **State of Tree**: Current branch, git status, and any stashes or failing tests.
+   - **Next Step**: Exact first action the successor session should take.
+   - **Do Not Redo**: Dead ends, already-tested hypotheses, or constraints not to repeat.
+   - **Open Questions**: Any unresolved questions for the user.
+3. **Print the launch command** for the user: `bswap handoff ${CLAUDE_SESSION_ID}` (it finds the newest
+   note in the git folder, or outside git this session's newest note under `~/.claude/handoffs/`, shows
+   it and asks before launching), or `bswap handoff ${CLAUDE_SESSION_ID} --note <path>`.
+"""
+
+# SHA-256 of every earlier text of this tool's own SKILL.md, exactly as an earlier
+# `bswap handoff --install-skill` wrote it. Such a file is replaced with the current
+# text; any other file at that path is a person's own skill and is never touched.
+# Add the digest of the text above here whenever it changes.
+_HANDOFF_SKILL_MD_EARLIER_SHA256 = frozenset({
+    # 4265569 (Phase 3): the note went to `.belkins-handoff-*.md` in the repository root,
+    # where `git add -A` commits it.
+    "558776385f04522dd9a3137bcee9b7ca958d77b5f24f481131b145fd63d38094",
+    # 18a9c6e (ownership review): the git folder, but outside git a note named without
+    # the session id, which `bswap handoff <id>` could not find.
+    "b1c07c2a53ed8b53bd5d3a014ad1ca4a3db75f3bec8e38e1581fc7b9c0d24462",
+})
+
+_HANDOFF_NOTE_GLOB = "belkins-handoff-*.md"
+_HANDOFF_PREVIEW_MAX_LINES = 40
+_HANDOFF_PREVIEW_MAX_CHARS = 4000
+
+
+def _install_handoff_skill(skills_root: Path | None = None) -> tuple[Path, str]:
+    """Install the opt-in ``handoff`` skill at ``~/.claude/skills/handoff/SKILL.md``.
+
+    Returns ``(path, outcome)`` with outcome ``installed``, ``updated``,
+    ``unchanged`` or ``refused``. A different file already at that path is someone's
+    own skill of the same common name: it is never overwritten (review CONSIDER 11).
+    The one exception is this tool's own earlier text, byte for byte (its SHA-256 is
+    in :data:`_HANDOFF_SKILL_MD_EARLIER_SHA256`): left in place it would keep telling
+    the model to write notes where git commits them or where ``bswap handoff`` cannot
+    find them, so it is replaced. A symlink is never replaced, even to our own text:
+    the person links it from somewhere they manage."""
+    import hashlib
+
+    base = skills_root or (Path.home() / ".claude" / "skills")
+    target = base / "handoff" / "SKILL.md"
+    if target.is_symlink() or target.exists():
+        try:
+            raw = target.read_bytes()
+            current = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return target, "refused"
+        if current == _HANDOFF_SKILL_MD:
+            return target, "unchanged"
+        if (
+            not target.is_symlink()
+            and target.is_file()
+            and hashlib.sha256(raw).hexdigest() in _HANDOFF_SKILL_MD_EARLIER_SHA256
+        ):
+            _atomic_write_text_mode(target, _HANDOFF_SKILL_MD, 0o644)
+            return target, "updated"
+        return target, "refused"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text_mode(target, _HANDOFF_SKILL_MD, 0o644)
+    return target, "installed"
+
+
+def _handoff_git_dir(search_dir: Path) -> Path | None:
+    """The git folder of the repository holding *search_dir* (a linked worktree's own
+    ``.git/worktrees/<name>``, as ``git rev-parse --git-path`` resolves it), or ``None``.
+
+    Read from disk without running git. A clone cannot ship files into this folder,
+    which is why handoff notes live there and nowhere else is searched."""
+    here = search_dir.absolute()
+    for folder in (here, *here.parents):
+        dot_git = folder / ".git"
+        try:
+            if dot_git.is_dir():
+                return dot_git
+            if dot_git.is_file():
+                text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if not text.startswith("gitdir:"):
+                    return None
+                linked = Path(text.split(":", 1)[1].strip())
+                linked = linked if linked.is_absolute() else (folder / linked)
+                return linked if linked.is_dir() else None
+        except OSError:
+            return None
+    return None
+
+
+def _handoff_notes_dir() -> Path:
+    """Where the ``/handoff`` skill writes a note outside a git repository."""
+    return Path.home() / ".claude" / "handoffs"
+
+
+_HANDOFF_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def _newest_handoff_note(folder: Path, accept: Callable[[str], bool]) -> Path | None:
+    """The newest regular file (never a symlink) in *folder* whose name *accept* takes."""
+    candidates: list[tuple[float, Path]] = []
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                if not accept(entry.name):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        candidates.append((entry.stat(follow_symlinks=False).st_mtime, Path(entry.path)))
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _discover_handoff_note(
+    search_dir: Path,
+    session_id: str | None = None,
+    *,
+    notes_dir: Path | None = None,
+) -> Path | None:
+    """The handoff note for a session: the newest ``belkins-handoff-*.md`` in the git
+    folder of *search_dir*'s repository, else this session's newest note in
+    ``~/.claude/handoffs/``.
+
+    Nothing in the working tree is picked up: a cloned or third-party repository can
+    ship a ``HANDOFF.md`` written by anyone, and its words would run as instructions
+    (review SHOULD 10). Outside a git repository the skill writes the note to
+    ``~/.claude/handoffs/belkins-handoff-<session id>-<stamp>.md`` (re-read CONSIDER,
+    5 Dec 2026: discovery used to look only in the git folder, so the printed
+    ``bswap handoff <id>`` found nothing). That folder is shared by every session, so
+    only a note carrying this exact *session_id* is taken there, never another
+    session's newest. The git folder comes first when both hold a note. A note
+    anywhere else is passed with ``--note``."""
+    import fnmatch
+
+    git_dir = _handoff_git_dir(search_dir)
+    if git_dir is not None:
+        in_git = _newest_handoff_note(git_dir, lambda name: fnmatch.fnmatchcase(name, _HANDOFF_NOTE_GLOB))
+        if in_git is not None:
+            return in_git
+    sid = (session_id or "").strip()
+    if not _HANDOFF_SESSION_ID_RE.fullmatch(sid):
+        return None
+    own_name = re.compile(
+        r"belkins-handoff-" + re.escape(sid) + r"(?:-[0-9]{8}(?:-[0-9]{4,6})?)?\.md"
+    )
+    return _newest_handoff_note(
+        notes_dir if notes_dir is not None else _handoff_notes_dir(),
+        lambda name: own_name.fullmatch(name) is not None,
+    )
+
+
+def _handoff_note_preview(note_path: Path) -> str | None:
+    """The note's first lines with terminal control characters removed (a note must
+    not be able to rewrite the screen it is confirmed on), or ``None`` if unreadable."""
+    try:
+        with note_path.open("r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(_HANDOFF_PREVIEW_MAX_CHARS + 1)
+    except OSError:
+        return None
+    cut = len(text) > _HANDOFF_PREVIEW_MAX_CHARS
+    text = text[:_HANDOFF_PREVIEW_MAX_CHARS]
+    text = "".join(ch for ch in text if ch in "\n\t" or (ch.isprintable() and ch != "\x7f"))
+    lines = text.splitlines()
+    if len(lines) > _HANDOFF_PREVIEW_MAX_LINES:
+        lines = lines[:_HANDOFF_PREVIEW_MAX_LINES]
+        cut = True
+    if cut:
+        lines.append("[... preview cut; the session reads the whole file]")
+    return "\n".join(lines)
+
+
+def _confirm_on_terminal(question: str) -> bool:
+    """Ask *question* on an interactive terminal; anything but yes, or no terminal, is no."""
+    if not sys.stdin.isatty():
+        print(f"{GOLD}ℹ Not a terminal, so nothing was asked: pass --yes to launch.{RESET}")
+        return False
+    try:
+        answer = input(question)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def _print_latched_recovery_options(
+    *,
+    session_id: str,
+    owner_slot: int | None,
+    owner_row: AccountRow | None,
+    best_alt: AccountRow | None,
+    max_pct: float = 85.0,
+) -> None:
+    """Print BOTH exact recovery paths for a latched/spent session (with exact costs)."""
+    sid_q = shlex.quote(session_id) if session_id else "<session_id>"
+    owner_str = str(owner_slot) if owner_slot is not None else "<owner_slot>"
+    owner_alias = f" ({owner_row.alias})" if owner_row is not None else ""
+    reset_txt = _owner_reset_display(owner_row, max_pct=max_pct)
+    best_str = str(best_alt.slot) if best_alt is not None else "<best_slot>"
+    best_alias = f" ({best_alt.alias})" if best_alt is not None else ""
+
+    print(
+        f"    {CYAN}1. Resume on owner after reset{RESET} {DIM}(Slot #{owner_str}{owner_alias}; {reset_txt}):{RESET}\n"
+        f"       {ORANGE}bswap claude {owner_str} -- --resume {sid_q}{RESET}"
+    )
+    print(
+        f"    {GOLD}2. Cross-account now{RESET} {DIM}(Slot #{best_str}{best_alias}; asks once, full reread, reasoning regenerated):{RESET}\n"
+        f"       {ORANGE}bswap claude {best_str} --cross-account -- --resume {sid_q}{RESET}"
+    )
+
+
+def _cmd_handoff(
+    args: list[str],
+    *,
+    skills_root: Path | None = None,
+    confirm: Callable[[str], bool] | None = None,
+) -> int:
+    """Hand off a session to a fresh pinned slot, install the opt-in skill, or print latched recovery.
+
+    The successor launches through :func:`_cmd_claude_session` with the same admission
+    context, so it passes the pinned-admission gate, prints the warnings ``bswap claude N``
+    prints, and keeps the default-login guard. The note is shown and confirmed first
+    (*confirm* stands in for the terminal question in tests)."""
+    from . import accounts, fleet
+
+    if any(a in {"-h", "--help", "help"} for a in args):
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap handoff <session_id_or_name> [--note <path>] [--slot <N>] [--yes] [--install-skill]{RESET}\n"
+            f"  {DIM}--install-skill  Install opt-in ~/.claude/skills/handoff/SKILL.md (replaces only this tool's own earlier text, never another file){RESET}\n"
+            f"  {DIM}--note <path>    Path to a handoff note (default: newest belkins-handoff-*.md in the repository's git folder, "
+            f"else this session's newest note in ~/.claude/handoffs/){RESET}\n"
+            f"  {DIM}--slot <N>       Target slot for the fresh pinned successor session{RESET}\n"
+            f"  {DIM}--yes            Launch without asking (the note is still shown){RESET}"
+        )
+        return 0
+
+    install_skill = False
+    assume_yes = False
+    note_arg: str | None = None
+    explicit_slot: str | None = None
+    positional: list[str] = []
+
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--install-skill":
+            install_skill = True
+            idx += 1
+            continue
+        if tok in {"--yes", "-y"}:
+            assume_yes = True
+            idx += 1
+            continue
+        if tok == "--note" and idx + 1 < len(args):
+            note_arg = args[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--note="):
+            note_arg = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        if tok == "--slot" and idx + 1 < len(args):
+            explicit_slot = args[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--slot="):
+            explicit_slot = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            print(f"{RED}✗ Unknown option for `bswap handoff`: {tok!r}{RESET}", file=sys.stderr)
+            return 2
+        positional.append(tok)
+        idx += 1
+
+    if install_skill:
+        installed_path, outcome = _install_handoff_skill(skills_root=skills_root)
+        if outcome == "refused":
+            print(
+                f"{RED}✗ Not installed: a different file already exists at {installed_path}.{RESET}\n"
+                f"  {DIM}It is left untouched. Move it aside yourself to install the Belkins handoff skill.{RESET}",
+                file=sys.stderr,
+            )
+            return 1
+        verb = {"installed": "Installed", "updated": "Updated this tool's earlier"}.get(outcome, "Already installed")
+        print(f"{GREEN}✓ {verb} opt-in handoff skill:{RESET} {installed_path}")
+        print(f"  {DIM}Run `/handoff` inside Claude Code to write a handoff note before switching slots.{RESET}")
+        if not positional and note_arg is None:
+            return 0
+
+    session_query = positional[0].strip() if positional else ""
+    if not session_query and note_arg is None:
+        print(
+            f"{RED}Usage: bswap handoff <session_id_or_name> [--note <path>] [--slot <N>] [--yes] [--install-skill]{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+
+    ctx = _build_admission_context()
+    row_list = ctx.row_list
+    rows = ctx.rows
+    active_slot = ctx.active_slot
+
+    try:
+        snap = fleet.collect(backup_dir=ctx.bdir, active_slot=active_slot)
+    except Exception:
+        snap = fleet.FleetSnapshot()
+
+    matched_sess = None
+    if session_query:
+        q_low = session_query.lower()
+        for s in snap.sessions:
+            sid = str(getattr(s, "session_id", "") or "")
+            sname = str(getattr(s, "name", "") or "")
+            wname = Path(s.cwd).name if s.cwd else ""
+            if (
+                sid == session_query
+                or (sid and sid.lower().startswith(q_low))
+                or sname.lower() == q_low
+                or wname.lower() == q_low
+            ):
+                matched_sess = s
+                break
+
+    search_dir = Path(matched_sess.cwd) if (matched_sess is not None and matched_sess.cwd) else Path.cwd()
+    sess_id = (
+        str(getattr(matched_sess, "session_id", "") or "").strip()
+        if matched_sess is not None
+        else session_query
+    )
+    owner_slot = (
+        getattr(matched_sess, "owner_account_slot", None)
+        or (matched_sess.owner_slot if matched_sess is not None else None)
+        or (matched_sess.slot if matched_sess is not None else None)
+    )
+    if owner_slot is None and session_query:
+        owner_slot = _resolve_resume_owner_slot(
+            search_dir,
+            ctx.identities,
+            active_slot=active_slot,
+            resume_target=session_query,
+            full_identities=ctx.full_identities,
+        )
+    owner_row = rows.get(owner_slot) if owner_slot is not None else None
+
+    def _pick_best_successor(exclude_slot: int | None = None) -> AccountRow | None:
+        # Admitted seats only: a successor never lands on a seat the gate refused.
+        admissible = [
+            r for r in row_list
+            if (exclude_slot is None or r.slot != exclude_slot)
+            and (not ctx.enforce_fable or not accounts.row_lacks_fable_quota(r))
+            and ctx.admission_reason(r) is None
+        ]
+        return accounts.harvest_best_slot(
+            admissible,
+            sentinels=ctx.sentinels,
+            identities=ctx.identities,
+            require_fable_if_fleet_has_it=ctx.enforce_fable,
+            allow_scoped_fallback=True,
+        )
+
+    is_latched = bool(
+        matched_sess is not None
+        and (
+            getattr(matched_sess, "latched_credits", False)
+            or getattr(matched_sess, "hit_rate_limit", False)
+        )
+    )
+    owner_spent = owner_row is not None and ctx.admission_reason(owner_row) is not None
+
+    note_path: Path | None = None
+    if note_arg is not None:
+        note_path = Path(note_arg).expanduser()
+        if not note_path.is_file():
+            print(f"{RED}✗ Handoff note not found: {note_path}{RESET}", file=sys.stderr)
+            return 1
+    else:
+        note_path = _discover_handoff_note(search_dir, sess_id or session_query)
+
+    best_alt = _pick_best_successor(exclude_slot=owner_slot if (is_latched or owner_spent) else None)
+    if best_alt is None:
+        best_alt = _pick_best_successor(exclude_slot=None)
+
+    if note_path is None:
+        if is_latched or owner_spent:
+            print(
+                f"{RED}⚡ Session {sess_id or session_query} is latched/spent and cannot call the model to write a handoff note.{RESET}"
+            )
+            print(f"  {BOLD}Recovery options:{RESET}")
+            _print_latched_recovery_options(
+                session_id=sess_id or session_query,
+                owner_slot=owner_slot,
+                owner_row=owner_row,
+                best_alt=best_alt,
+                max_pct=ctx.pin_max_pct,
+            )
+            return 0
+        print(
+            f"{GOLD}ℹ No handoff note found in this repository's git folder, "
+            f"nor one for this session in ~/.claude/handoffs/.{RESET}\n"
+            f"  {DIM}Run `/handoff` inside the session (install with `bswap handoff --install-skill`), "
+            f"or pass `--note <path>`.{RESET}"
+        )
+        print(f"  {BOLD}Direct recovery options:{RESET}")
+        _print_latched_recovery_options(
+            session_id=sess_id or session_query,
+            owner_slot=owner_slot,
+            owner_row=owner_row,
+            best_alt=best_alt,
+            max_pct=ctx.pin_max_pct,
+        )
+        return 0
+
+    if explicit_slot is not None:
+        wanted = explicit_slot.strip()
+        matched_row = next((r for r in row_list if r.alias.lower() == wanted.lower()), None)
+        if matched_row is None and wanted.isdigit():
+            matched_row = rows.get(int(wanted))
+        if matched_row is None:
+            print(f"{RED}✗ Unknown slot for `bswap handoff --slot`: {wanted!r}{RESET}", file=sys.stderr)
+            return 2
+        target_slot_str = str(matched_row.slot)
+    elif best_alt is not None:
+        target_slot_str = str(best_alt.slot)
+    else:
+        print(
+            f"{RED}⛔ No seat meets pinned admission ({ctx.pin_max_pct:g}% / {ctx.pin_min_eta:g}m ETA), "
+            f"so no successor was launched.{RESET}\n"
+            f"  {DIM}Choose one yourself with `--slot <N>` (it warns why the seat was refused), "
+            f"or wait for a reset.{RESET}"
+        )
+        return 1
+
+    preview = _handoff_note_preview(note_path)
+    if preview is None:
+        print(f"{RED}✗ Handoff note could not be read: {note_path.name}{RESET}", file=sys.stderr)
+        return 1
+    print(f"{BOLD}Handoff note {note_path.name}{RESET} {DIM}(the new session follows it as instructions):{RESET}")
+    for line in preview.splitlines():
+        print(f"  {DIM}│{RESET} {line}")
+    if not assume_yes:
+        ask = confirm or _confirm_on_terminal
+        if not ask(f"Launch a new Claude session on Slot #{target_slot_str} that follows this note? [y/N] "):
+            print(f"{GOLD}Not launched.{RESET}")
+            return 1
+
+    prompt = f"Read {note_path}. Continue from Next step."
+    print(
+        f"{GREEN}🛡️  Launching fresh pinned successor on Slot #{target_slot_str} "
+        f"from handoff note {note_path.name}{RESET}"
+    )
+    return _cmd_claude_session([target_slot_str, "--", prompt], ctx=ctx)
+
+
 def _cmd_roi(args: list[str]) -> int:
     """Print the 30-day Subscription ROI & Prompt-Cache Efficiency Scorecard."""
     from .state import SettingsStore
@@ -6615,8 +8068,53 @@ def _cmd_roi(args: list[str]) -> int:
         f"  5m Ephemeral Cache Share:  {BOLD}{thrash_pct:.1f}%{RESET} of writes  "
         f"{DIM}({'low thrash ✓' if thrash_pct < 75.0 else 'tip: use `bswap claude` to preserve 1h org cache'}){RESET}"
     )
+    crossings = _recent_session_crossings()
+    if crossings is None:
+        print(
+            f"  Ownership Crossings (30d): {DIM}unknown (no transcript could be read: the transcript "
+            f"folder is missing or cannot be listed, or holds none from the last 30 days){RESET}"
+        )
+    else:
+        acct_cross = crossings["account_crossings"]
+        think_drop = crossings["thinking_drops"]
+        cross_color = GREEN if (acct_cross == 0 and think_drop == 0) else GOLD
+        print(
+            f"  Ownership Crossings (30d): {BOLD}{cross_color}{acct_cross} account crossing(s) · {think_drop} thinking drop(s){RESET}"
+        )
     print()
     return 0
+
+
+def _recent_session_crossings(
+    *,
+    projects_dir: Path | None = None,
+    days: int = 30,
+    max_files: int = 200,
+) -> dict[str, int] | None:
+    """Counts of recent cross-account prompts and thinking drops, from the ONE scanner
+    :func:`fleet.count_session_crossings` (structured E3/E4 fields, bounded reads).
+
+    ``None`` when the count could not be made: the caller says unknown, never 0. That
+    includes a scan that read no transcript at all: the scanner returns zeros without
+    raising when the projects folder is missing or cannot be listed, and a zero there
+    means "not counted", not "no crossings" (re-read CONSIDER, 5 Dec 2026)."""
+    from . import fleet
+
+    try:
+        max_age_s = float(days) * 86400.0
+        res = (
+            fleet.count_session_crossings(max_age_s=max_age_s)
+            if projects_dir is None
+            else fleet.count_session_crossings(projects_dir, max_age_s=max_age_s, max_files=max_files)
+        )
+        if int(res["files_scanned"]) <= 0:
+            return None
+        return {
+            "account_crossings": int(res["account_choice_events"]),
+            "thinking_drops": int(res["thinking_dropped_events"]),
+        }
+    except Exception:
+        return None
 
 
 def _threshold_floor(setting_key: str = "autoswitch.threshold") -> float:
@@ -8968,9 +10466,13 @@ the developer's Mac, and a critical state or a runaway there would flip their
 _CAPACITY_SUBCOMMANDS: tuple[str, ...] = ("sessions", "tools", "why")
 """The views of ``bswap capacity`` that print a part of one sample."""
 
-_CAPACITY_ACTION_SUBCOMMANDS: tuple[str, ...] = ("orphans", "leftovers", "stop")
+_CAPACITY_ACTION_SUBCOMMANDS: tuple[str, ...] = ("orphans", "leftovers", "stop", "end")
 """The subcommands with their own arguments (SPEC-CAPACITY 12.6): ``orphans`` (alias
-``leftovers``) lists every leftover with its token, ``stop`` stops one by its token."""
+``leftovers``) lists every leftover with its token, ``stop`` stops one by its token, and
+``end`` ends one idle session by its exact name (15.6)."""
+
+_CAPACITY_CAN_END_MARK = "· can end"
+"""What `bswap capacity sessions` prints after a row that `bswap capacity end` would take."""
 
 _CAPACITY_JSON_KEYS: tuple[str, ...] = (
     "ok",
@@ -8994,10 +10496,12 @@ _CAPACITY_JSON_KEYS: tuple[str, ...] = (
     "arithmetic",
     "notes",
     "control",
+    "system_big",
 )
 """The stable top-level keys of ``bswap capacity --json``, in order (documented in its help).
 ``control`` (SPEC-CAPACITY 13.7) is the control room's ``bswap.control/1`` document: the
-start-another answer and the joined session rows."""
+start-another answer and the joined session rows. ``system_big`` (15.7) lists root's and
+other users' processes holding 1 GB or more: name, footprint and compressed part only."""
 
 _CAPACITY_LEFTOVER_KEYS: tuple[str, ...] = (
     "token",
@@ -9185,6 +10689,9 @@ def _capacity_sample(
             # table: a reading over a fixture table must never reach the machine. The table
             # handed over is the recording wrapper, so the rule is asked of the one inside.
             foreign_runner=capacity.run_ps if capacity.reads_live_processes(inner) else None,
+            # One ``top`` call for root's and other users' largest processes (SPEC-CAPACITY
+            # 15.7), by the same rule, and not for the quick form (the doctor, the TUI).
+            system_big_runner=capacity.run_ps if (not quick and capacity.reads_live_processes(inner)) else None,
         )
     except Exception as exc:
         return (
@@ -9252,7 +10759,20 @@ def _capacity_issues(snap: Any, settings: Mapping[str, Any], panel_footprint: in
     if snap is not None and getattr(snap, "ok", False):
         states = tuple(getattr(snap, "states", ()) or ())
         if snap.state == capacity.STATE_CRITICAL or capacity.STATE_CRITICAL in states:
-            issues.append("Machine: memory pressure is critical (see `bswap capacity` for who holds it)")
+            machine = getattr(snap, "machine", None)
+            pressure_critical = "critical" in (
+                str(getattr(machine, "pressure", "") or ""),
+                str(getattr(snap, "pressure_recent", "") or ""),
+            )
+            share = capacity.wall_share(machine)
+            if pressure_critical or share is None:
+                issues.append("Machine: memory pressure is critical (see `bswap capacity` for who holds it)")
+            else:
+                # Critical by the wall (SPEC-CAPACITY 15.7): the pressure words would be untrue.
+                issues.append(
+                    f"Machine: compressed memory is at {capacity.wall_pct(share)}% of what macOS allows, "
+                    f"which ends processes at the limit (see `bswap capacity` for who holds it)"
+                )
         for run in getattr(snap, "runaways", ()) or ():
             issues.append(
                 f"Machine: runaway {run.label} ({run.owner or 'detached'}) at "
@@ -9414,7 +10934,11 @@ def _capacity_room_lines(room: Any) -> list[str]:
                     f"{c[3]:>{widths[3]}}  {c[4]}").rstrip()
 
         out.append(row(heads))
-        out.extend(row(c) for c in cells)
+        for line, c in zip(room.sessions, cells):
+            out.append(row(c) + (f"  {_CAPACITY_CAN_END_MARK}" if line.can_end else ""))
+        if any(line.can_end for line in room.sessions):
+            out.append(f"{_CAPACITY_CAN_END_MARK}: idle 15 minutes or more; `bswap capacity end <name>` ends it, "
+                       "and its conversation is saved")
     helpers = control.helpers_line(room)
     if helpers:
         out.append(helpers)
@@ -9569,7 +11093,19 @@ def _cap_leftover_why(left: Any) -> str:
     return evidence if evidence.startswith(word) else f"{word} · {evidence}"
 
 
+def _cap_system_json(proc: Any) -> dict[str, Any]:
+    """One row of ``system_big``: the kernel's short name and two sizes, never a command line."""
+    return {
+        "name": str(proc.name),
+        "footprint_bytes": int(proc.footprint),
+        "compressed_bytes": int(proc.compressed),
+    }
+
+
 def _cap_machine_json(machine: Any) -> dict[str, Any]:
+    from . import capacity
+
+    share = capacity.wall_share(machine)
     return {
         "ram_total_bytes": int(machine.ram_total),
         "wanted_bytes": int(machine.wanted),
@@ -9587,6 +11123,10 @@ def _cap_machine_json(machine: Any) -> dict[str, Any]:
         "thermal": str(machine.thermal),
         "disk_free_bytes": int(machine.disk_free),
         "disk_total_bytes": int(machine.disk_total),
+        # The compressor's segments and its limit (SPEC-CAPACITY 15.7); null when unread.
+        "wall_used": None if machine.wall_used is None else int(machine.wall_used),
+        "wall_limit": None if machine.wall_limit is None else int(machine.wall_limit),
+        "wall_share": None if share is None else round(share, 4),
     }
 
 
@@ -9676,6 +11216,7 @@ def _capacity_payload(
         "notes": [str(n) for n in (getattr(snap, "notes", ()) or ())] + [str(n) for n in extra_notes],
         # The model's own allow-list serializer; no field of it is built here.
         "control": _control_json(room),
+        "system_big": [_cap_system_json(p) for p in getattr(snap, "system_big", ()) or ()] if ok else None,
     }
     if ok and not snap.runaways:
         payload["notes"].append(_CAPACITY_RUNAWAY_NOTE)
@@ -9706,6 +11247,13 @@ def _print_capacity_machine(snap: Any) -> None:
         f"    Compressor      {capacity.fmt_gb(m.compressor_occupied)} of RAM holding "
         f"{capacity.fmt_gb(m.compressor_stored)}"
     )
+    share = capacity.wall_share(m)
+    if share is not None:
+        # SPEC-CAPACITY 15.7: nothing is printed when the counters are unread (no guess).
+        print(
+            f"    Memory limit    compressed memory at {capacity.wall_pct(share)}% of what macOS allows"
+            f"  ·  it ends processes at the limit"
+        )
     print(f"    Pressure        {m.pressure}")
     busy = f"{m.cpu_busy_pct:.0f}% busy" if m.cpu_busy_pct is not None else "busy share not rated"
     print(f"    CPU             {busy}  ·  load {m.load1:.1f} / {m.load5:.1f} on {m.ncpu} cores")
@@ -9752,6 +11300,23 @@ def _print_capacity_groups(title: str, groups: Iterable[Any], empty: str) -> Non
         print(
             f"    {BOLD}{str(group.label)[:28]:<28}{RESET} {capacity.fmt_size(group.footprint):>8}"
             f"  {group.procs} proc{'s' if group.procs != 1 else ''}  {group.cpu_pct:.0f}% CPU{largest}"
+        )
+    print()
+
+
+def _print_capacity_system_big(snap: Any) -> None:
+    """Root's and other users' processes holding 1 GB or more (SPEC-CAPACITY 15.7), from one
+    ``top`` call: the kernel's short name, the footprint and its compressed part."""
+    from . import capacity
+
+    rows = tuple(getattr(snap, "system_big", ()) or ())
+    print(f"  {BOLD}{CYAN}System and other users' processes (1 GB or more){RESET}")
+    if not rows:
+        print(f"    {DIM}None listed.{RESET}")
+    for proc in rows:
+        print(
+            f"    {str(proc.name)[:28]:<28} {capacity.fmt_size(proc.footprint):>8}"
+            f"  {DIM}{capacity.fmt_size(proc.compressed)} compressed{RESET}"
         )
     print()
 
@@ -9903,7 +11468,14 @@ def _capacity_help() -> None:
         f"  {DIM}is refused). Reads it again, says what it is and why, asks [y/N] on a terminal, and wakes{RESET}\n"
         f"  {DIM}the panel after a stop. Stop asks it to quit and forces nothing; --force ends it and its{RESET}\n"
         f"  {DIM}children at once, and unsaved work in them is lost. With no terminal, --yes is required.{RESET}\n"
-        f"  {DIM}Exit 0 only when the signal was sent; 1 when refused or declined; 2 on a usage error.{RESET}"
+        f"  {DIM}Exit 0 only when the signal was sent; 1 when refused or declined; 2 on a usage error.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap capacity end <name>{RESET}\n"
+        f"  {DIM}End one idle session by the exact name `bswap capacity sessions` prints (rows marked{RESET}\n"
+        f"  {DIM}\"{_CAPACITY_CAN_END_MARK}\": idle 15 minutes or more). Says what it is, asks [y/N] on a terminal, reads{RESET}\n"
+        f"  {DIM}the session again and sends it one quit request; nothing is forced. Its conversation is{RESET}\n"
+        f"  {DIM}saved: claude --resume in its folder continues it. There is no --yes: with no terminal{RESET}\n"
+        f"  {DIM}nothing is ended. Exit 0 only when the request was sent; 1 when refused or declined.{RESET}"
     )
 
 
@@ -9915,6 +11487,8 @@ def _cmd_capacity(args: list[str]) -> int:
         rest = args[:action] + args[action + 1 :]
         if args[action].lower() == "stop":
             return _cmd_capacity_stop(rest)
+        if args[action].lower() == "end":
+            return _cmd_capacity_end(rest)
         return _cmd_capacity_orphans(rest)
 
     if any(a in {"-h", "--help", "help"} for a in args):
@@ -9986,12 +11560,14 @@ def _cmd_capacity(args: list[str]) -> int:
     elif sub == "tools":
         _print_capacity_groups("AI tools", snap.tools, "No AI tool running.")
         _print_capacity_groups("Other heavy apps (1 GB or more)", snap.other_apps, "None.")
+        _print_capacity_system_big(snap)
     else:
         _print_capacity_machine(snap)
         _print_capacity_room(room)
         _print_capacity_sessions(snap)
         _print_capacity_groups("AI tools", snap.tools, "No AI tool running.")
         _print_capacity_groups("Other heavy apps (1 GB or more)", snap.other_apps, "None.")
+        _print_capacity_system_big(snap)
         _print_capacity_busiest_and_runaways(snap)
         if _cap_leftovers(snap):
             _print_capacity_leftovers(_cap_leftovers(snap))
@@ -10208,6 +11784,446 @@ def _cmd_capacity_stop(
     return 0
 
 
+def _capacity_end_matches(room: Any, wanted: str) -> list[Any]:
+    """The session lines *wanted* names, as `bswap capacity sessions` prints them: a name
+    (or, for a row with none, its place) given whole, else a name that ends with the
+    printed ellipsis matches each row whose name starts with the part before it. That
+    table cuts a name over 28 characters to 27 and an ellipsis (review C3), so a name copied
+    from it must still find its session; a cut name that fits several is refused by the
+    caller, never guessed."""
+    def shown(line: Any) -> str:
+        return str(getattr(line, "name", "") or getattr(line, "place", "") or "")
+
+    exact = [line for line in room.sessions if shown(line) == wanted]
+    if exact or not wanted.endswith("…") or len(wanted) < 2:
+        return exact
+    head = wanted[:-1]
+    return [line for line in room.sessions if shown(line).startswith(head) and len(shown(line)) > len(head)]
+
+
+def _capacity_end_candidates(room: Any) -> list[str]:
+    """The sessions `bswap capacity end` would take, one line each: name and idle time."""
+    from . import control
+
+    if room is None:
+        return []
+    return [f"  {line.name}  ({control.state_cell(line, at=room.built_at)})"
+            for line in room.sessions if line.can_end]
+
+
+def _cmd_capacity_end(
+    args: list[str],
+    *,
+    read_sessions: Callable[[], Any] | None = None,
+    table: Any = None,
+    killer: Callable[[int, int], None] | None = None,
+    ask: Callable[[str], str] | None = None,
+    is_terminal: Callable[[], bool] | None = None,
+    waker: Callable[[], Any] | None = None,
+    now: Callable[[], float] | None = None,
+) -> int:
+    """``bswap capacity end <name>`` (SPEC-CAPACITY 15.6): end one idle session.
+
+    The name is one listed session's, as `bswap capacity sessions` prints it (a name cut
+    there with an ellipsis matches by the part before it). None or several: refused, and the
+    sessions that can be ended are listed. One that may not be ended (working, waiting, idle
+    under 15 minutes...) is refused with the reason. Otherwise the command prints the sheet's
+    words, asks ``[y/N]`` on a terminal (there is no ``--yes``: without a terminal nothing is
+    ended), reads the registry and the process table again, and :func:`session_end.end`
+    sends one SIGTERM only if it is still the same idle session. Exit 0 only when sent.
+
+    The keyword arguments are seams for tests: ``read_sessions`` (the fleet's rows),
+    ``table`` (the process table), ``killer`` (``None`` lets :mod:`session_end` choose,
+    which signals nothing under ``CC_USAGE_WIDGET_NO_REVEAL``), ``ask``, ``is_terminal``,
+    ``waker`` (the panel's ``accounts`` and ``capacity`` wake) and ``now`` (the clock)."""
+    from . import capacity, control, session_end
+
+    names: list[str] = []
+    for arg in args:
+        if arg in {"-h", "--help", "help"}:
+            _capacity_help()
+            return 0
+        if arg in {"--yes", "-y"}:
+            print(f"{RED}`bswap capacity end` has no --yes: it always asks, on a terminal.{RESET}", file=sys.stderr)
+            return 2
+        if arg.startswith("-"):
+            print(f"{RED}Unknown option for `bswap capacity end`: {arg!r}. "
+                  f"Usage: bswap capacity end <name>{RESET}", file=sys.stderr)
+            return 2
+        names.append(arg)
+    if len(names) != 1:
+        print(f"{RED}`bswap capacity end` takes one session name, as `bswap capacity sessions` prints it.{RESET}",
+              file=sys.stderr)
+        return 2
+    wanted = names[0]
+    reader = read_sessions if read_sessions is not None else _capacity_live_fleet_rows
+    if read_sessions is None and not _capacity_live_reads_allowed():
+        print(f"{GOLD}Nothing was ended: sessions are not read under CC_USAGE_WIDGET_NO_REVEAL.{RESET}",
+              file=sys.stderr)
+        return 1
+    clock = now or _now_ts
+    settings = _capacity_settings()
+    try:
+        rows = tuple(reader())
+        snap, _host = _capacity_sample(rows, settings, quick=True)
+        room = _capacity_control_room(snap, rows, settings, now=float(clock()), spend=None)
+    except Exception as exc:
+        print(f"{GOLD}Nothing was ended: the reading failed ({type(exc).__name__}).{RESET}", file=sys.stderr)
+        return 1
+    matches = _capacity_end_matches(room, wanted)
+    if len(matches) != 1:
+        many = f"{len(matches)} sessions are named {wanted!r}" if matches else f"No live session is named {wanted!r}"
+        print(f"{RED}✗ {many}, so nothing was ended.{RESET}", file=sys.stderr)
+        candidates = _capacity_end_candidates(room)
+        if candidates:
+            print("Sessions that can be ended:", file=sys.stderr)
+            for text in candidates:
+                print(text, file=sys.stderr)
+        elif any(line.end_note == control.END_NOTES["process"] for line in room.sessions):
+            print("No session can be ended now: the processes of the idle sessions could not be read.", file=sys.stderr)
+        else:
+            print("No session can be ended now: none has been idle for 15 minutes or more.", file=sys.stderr)
+        return 1
+    line = matches[0]
+    if not line.can_end:
+        print(f"{RED}✗ {line.name} cannot be ended from here: {line.end_note or 'not read'}.{RESET}", file=sys.stderr)
+        return 1
+    title, body, _button = session_end.sheet(line, at=room.built_at)
+    print(f"{BOLD}{title}{RESET}")
+    for part in body.split("\n\n"):
+        print(f"  {part}")
+    terminal = (is_terminal or _capacity_stdin_is_terminal)()
+    if not terminal:
+        print(f"{GOLD}Nothing was ended: there is no terminal to ask on, and ending a session always asks.{RESET}",
+              file=sys.stderr)
+        return 1
+    try:
+        answer = (ask or _capacity_ask)("End it? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if str(answer or "").strip().lower() not in {"y", "yes"}:
+        print("Nothing was ended.")
+        return 1
+    try:
+        fresh = tuple(reader())
+        live = table if table is not None else capacity.default_table()
+    except Exception:
+        fresh, live = None, None
+    result = session_end.end(line.pid, line.start_us, sessions=fresh, table=live, killer=killer,
+                             now=float(clock()))
+    if result.outcome == session_end.OUTCOME_REFUSED:
+        print(f"{RED}✗ {line.name}: {result.message}{RESET}", file=sys.stderr)
+        return 1
+    if result.outcome != session_end.OUTCOME_SENT:
+        print(f"{GOLD}{line.name}: {result.message}{RESET}", file=sys.stderr)
+        return 1
+    print(f"{GREEN}✓ {line.name}: {result.message}{RESET}")
+    try:
+        (waker or (lambda: _notify_panel_wake(("accounts", "capacity"))))()
+    except Exception:
+        pass  # best effort: the panel redraws on its own next pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Room (SPEC-CAPACITY.md section 16.1): `bswap room`, the panel's answer for agents, read from
+# the file the panel writes after each Capacity pass. It never runs a pass of its own: an agent
+# that asks every few seconds must not walk the process table each time.
+# ---------------------------------------------------------------------------
+
+ROOM_EXIT: Mapping[str, int] = {"yes": 0, "tight": 2, "no": 3, "unknown": 4}
+"""``bswap room``'s exit status by the machine half of the answer (SPEC 16.1)."""
+ROOM_USAGE_EXIT = 1
+"""A usage error: not 2, which here means ``tight``."""
+ROOM_REREAD_S = 5.0
+"""``--wait`` re-reads the file this often (SPEC 16.1)."""
+ROOM_WAIT_CAP_S = 3600.0
+_ROOM_USAGE = "Usage: bswap room [--json] [--wait SECONDS] [--max-age SECONDS]"
+
+
+def _room_help() -> None:
+    print(
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap room [--json] [--wait SECONDS] [--max-age SECONDS]{RESET}\n"
+        "  Whether this Mac has room for one more agent, as the usage bar last answered it.\n"
+        "  Reads the panel's answer file; never measures the Mac itself.\n"
+        "  --wait S      while the machine says no, read again every 5 s, for at most S seconds\n"
+        "  --max-age S   an answer older than S seconds (default 60) is unknown\n"
+        "  Exit status (the machine half): 0 yes, 2 tight, 3 no, 4 unknown; 1 a usage error."
+    )
+
+
+def _room_seconds(value: str, low: float, high: float) -> float | None:
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) and low <= number <= high else None
+
+
+def _cmd_room(
+    args: list[str],
+    *,
+    path: str | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] = time.time,
+) -> int:
+    """``bswap room [--json] [--wait SECONDS] [--max-age SECONDS]`` (SPEC-CAPACITY 16.1).
+
+    The keyword arguments are seams: *path* the answer file (default the panel's), *sleep*,
+    *monotonic* and *clock* the waits and the age, so a test runs a 90 s wait in no time."""
+    from . import room as room_mod
+
+    as_json = False
+    wait = 0.0
+    max_age = room_mod.MAX_AGE_SECONDS
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in {"-h", "--help", "help"}:
+            _room_help()
+            return 0
+        if arg in {"--json", "-j"}:
+            as_json = True
+        elif arg.split("=", 1)[0] in {"--wait", "--max-age"}:
+            flag = arg.split("=", 1)[0]
+            if "=" in arg:
+                value = arg.split("=", 1)[1]
+            else:
+                value = args[i + 1] if i + 1 < len(args) else ""
+                i += 1
+            if flag == "--wait":
+                parsed = _room_seconds(value, 0.0, ROOM_WAIT_CAP_S)
+            else:
+                parsed = _room_seconds(value, 1.0, 86400.0)
+            if parsed is None:
+                bounds = f"0 to {ROOM_WAIT_CAP_S:.0f}" if flag == "--wait" else "1 to 86400"
+                print(f"{RED}`{flag}` takes a number of seconds from {bounds}, not {value!r}. {_ROOM_USAGE}{RESET}",
+                      file=sys.stderr)
+                return ROOM_USAGE_EXIT
+            if flag == "--wait":
+                wait = parsed
+            else:
+                max_age = parsed
+        else:
+            print(f"{RED}Unknown option for `bswap room`: {arg!r}. {_ROOM_USAGE}{RESET}", file=sys.stderr)
+            return ROOM_USAGE_EXIT
+        i += 1
+
+    def read() -> dict[str, Any] | None:
+        return room_mod.read_room(path, max_age=max_age, now=clock())
+
+    def machine_of(doc: dict[str, Any] | None) -> str:
+        return "unknown" if doc is None else str(doc.get("machine") or "unknown")
+
+    doc = read()
+    if wait > 0 and machine_of(doc) == "no":
+        deadline = monotonic() + wait
+        while machine_of(doc) == "no":
+            left = deadline - monotonic()
+            if left <= 0:
+                break
+            sleep(min(ROOM_REREAD_S, left))
+            doc = read()
+    status = ROOM_EXIT.get(machine_of(doc), ROOM_EXIT["unknown"])
+    if as_json:
+        print(json.dumps(doc if doc is not None else {"schema": room_mod.ROOM_SCHEMA, "machine": "unknown",
+                                                      "verdict": "unknown"}, indent=2))
+        return status
+    for line in room_mod.room_words(doc, now=clock()):
+        print(line)
+    return status
+
+
+# ---------------------------------------------------------------------------
+# Apps (SPEC-CAPACITY.md section 16.3): `bswap apps`, `bswap apps quit|restart <name>`. The
+# words and the rules are :mod:`apps`'s: what is printed names an app by its own name, never a
+# path. A quit is polite (the app may ask to save); a restart opens the app again only once it
+# has quit. Both always ask, on a terminal: there is no --yes.
+# ---------------------------------------------------------------------------
+
+
+def _apps_help() -> None:
+    print(f"{BOLD}bswap apps{RESET} [--json]  The apps holding the most memory, and whether Quit and Restart are offered")
+    print(f"{BOLD}bswap apps quit <name>{RESET}     Ask one app to quit, as its own Quit does, after saying what stops and asking")
+    print(f"{BOLD}bswap apps restart <name>{RESET}  Quit it, wait up to a minute for it to quit, then open it again")
+    print(f"  {DIM}<name> is the app's name as `bswap apps` prints it. Asks [y/N] on a terminal; there is no --yes.{RESET}")
+
+
+def _apps_live_reads() -> tuple[Any, Any, Any, Any]:
+    """``(capacity reading, running apps, (hosts, parent_of), process table)`` read now,
+    read-only, with one process table for the listing, the hosts and each app's own figure."""
+    from . import apps, capacity
+
+    rows = _capacity_live_fleet_rows()
+    snap, _host = _capacity_sample(rows, _capacity_settings(), quick=True)
+    table = capacity.default_table()
+    return (snap, apps.list_running_apps(table=table), (apps.session_hosts(table, rows), apps.table_parent_of(table)),
+            table)
+
+
+def _apps_fresh_hosts(table: Any) -> Any:
+    """The session hosts read now, right before a quit or restart is sent: the fleet rows and
+    the process table, nothing more (no Capacity sample and no second app listing between the
+    person's yes and the send). *table* is the one the list was read with; a live table reads
+    the kernel at each call, so it is fresh. ``None``: open the live one."""
+    from . import apps, capacity
+
+    return apps.session_hosts(table if table is not None else capacity.default_table(), _capacity_live_fleet_rows())
+
+
+def _apps_row_words(offer: Any) -> str:
+    if offer.can_quit:
+        return "Quit, Restart"
+    return f"not offered: {offer.note}" if offer.note else "not offered"
+
+
+def _cmd_apps(
+    args: list[str],
+    *,
+    reads: Callable[[], tuple[Any, Any, Any]] | None = None,
+    running: Callable[[], Any] | None = None,
+    hosts: Callable[[], Any] | None = None,
+    terminator: Callable[[Any], bool] | None = None,
+    opener: Callable[[str], bool] | None = None,
+    waiter: Callable[[Any, float], bool] | None = None,
+    ask: Callable[[str], str] | None = None,
+    is_terminal: Callable[[], bool] | None = None,
+    waker: Callable[[], Any] | None = None,
+) -> int:
+    """``bswap apps [--json]`` and ``bswap apps quit|restart <name>`` (SPEC-CAPACITY 16.3).
+
+    The list prints every group of 1 GiB or more with its memory, its process count, and
+    whether Quit and Restart are offered and why not. The actions take one app's name as the
+    list prints it, refuse one that is not offered with the reason, print the sheet's words,
+    ask ``[y/N]`` on a terminal (no terminal: nothing is sent), list the running apps again
+    and act only on the same app. Exit 0 only when sent.
+
+    Two offers may share a title (the container VM's row and Docker Desktop's own row are
+    both "Docker Desktop"): the one that allows the verb asked is acted on, and the name is
+    refused as shared only when more than one does.
+
+    Seams for tests: ``reads`` (the reading, the running apps, the hosts, and optionally the
+    process table they were read with, at once),
+    ``running`` and ``hosts`` (the fresh reads at the moment of acting), ``terminator``,
+    ``opener`` and ``waiter`` (``None`` lets :mod:`apps` choose: nothing is sent or opened
+    under ``CC_USAGE_WIDGET_NO_REVEAL``), ``ask``, ``is_terminal`` and ``waker``."""
+    from . import apps, capacity
+
+    verb = ""
+    want_json = False
+    words: list[str] = []
+    for arg in args:
+        if arg in {"-h", "--help", "help"}:
+            _apps_help()
+            return 0
+        if arg in {"--yes", "-y"}:
+            print(f"{RED}`bswap apps` has no --yes: Quit and Restart always ask, on a terminal.{RESET}", file=sys.stderr)
+            return 2
+        if arg == "--json":
+            want_json = True
+            continue
+        if arg.startswith("-"):
+            print(f"{RED}Unknown option for `bswap apps`: {arg!r}. Usage: bswap apps [quit|restart <name>]{RESET}",
+                  file=sys.stderr)
+            return 2
+        if not verb and not words and arg.lower() in {"quit", "restart"}:
+            verb = arg.lower()
+            continue
+        words.append(arg)
+    if not verb and words:
+        print(f"{RED}Unknown `bswap apps` command: {words[0]!r}. Usage: bswap apps [quit|restart <name>]{RESET}",
+              file=sys.stderr)
+        return 2
+    if verb and (not words or want_json):
+        print(f"{RED}`bswap apps {verb}` takes one app's name, as `bswap apps` prints it.{RESET}", file=sys.stderr)
+        return 2
+    if reads is None and not _capacity_live_reads_allowed():
+        print(f"{GOLD}Nothing was read: apps are not listed under CC_USAGE_WIDGET_NO_REVEAL.{RESET}", file=sys.stderr)
+        return 1
+    try:
+        got = tuple((reads or _apps_live_reads)())
+        snap, listed, (host_pids, parent_of) = got[:3]
+        table = got[3] if len(got) > 3 else None
+        offers = apps.offers(snap, host_pids, listed, parent_of=parent_of, table=table)
+    except Exception as exc:
+        print(f"{GOLD}Nothing was read: the reading failed ({type(exc).__name__}).{RESET}", file=sys.stderr)
+        return 1
+    if not verb:
+        if want_json:
+            print(json.dumps({"schema": "bswap.apps/1", "apps": [
+                {"key": o.key, "name": o.title, "footprint": o.footprint, "procs": o.procs,
+                 "can_quit": o.can_quit, "can_restart": o.can_restart, "note": o.note} for o in offers]}, indent=2))
+            return 0
+        if not bool(getattr(snap, "ok", False)):
+            print(f"{GOLD}The memory reading failed, so no app is listed.{RESET}")
+            return 1
+        if listed is None:
+            print(f"{GOLD}The running apps could not be listed, so none is offered.{RESET}")
+        if not offers:
+            print("No app holds 1 GB or more.")
+            return 0
+        print(f"{BOLD}Apps holding the most memory{RESET}")
+        for offer in offers:
+            size = "—" if offer.footprint is None else capacity.fmt_size(offer.footprint)
+            procs = f"{offer.procs} process{'' if offer.procs == 1 else 'es'}"
+            print(f"  {offer.title:<24} {size:>8}  {procs:<14} {_apps_row_words(offer)}")
+        return 0
+    wanted = " ".join(words)
+    matches = [o for o in offers if o.title == wanted] or [o for o in offers if o.title.casefold() == wanted.casefold()]
+    if len(matches) > 1:
+        able = [o for o in matches if (o.can_restart if verb == "restart" else o.can_quit)]
+        if len(able) == 1:
+            matches = able
+    if len(matches) != 1:
+        many = f"{len(matches)} apps are named {wanted!r}" if matches else f"No listed app is named {wanted!r}"
+        print(f"{RED}✗ {many}, so nothing was sent.{RESET}", file=sys.stderr)
+        offered = [o.title for o in offers if o.can_quit]
+        if offered:
+            print("Apps that can be quit or restarted: " + ", ".join(offered), file=sys.stderr)
+        return 1
+    offer = matches[0]
+    allowed = offer.can_restart if verb == "restart" else offer.can_quit
+    if not allowed:
+        print(f"{RED}✗ {offer.title} is not offered: {offer.note or 'not read'}{RESET}", file=sys.stderr)
+        return 1
+    title, body, _button = apps.sheet(offer, verb)
+    print(f"{BOLD}{title}{RESET}")
+    for part in body.split("\n\n"):
+        print(f"  {part}")
+    if not (is_terminal or _capacity_stdin_is_terminal)():
+        print(f"{GOLD}Nothing was sent: there is no terminal to ask on, and {verb} always asks.{RESET}",
+              file=sys.stderr)
+        return 1
+    try:
+        answer = (ask or _capacity_ask)(f"{verb.capitalize()} it? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if str(answer or "").strip().lower() not in {"y", "yes"}:
+        print("Nothing was sent.")
+        return 1
+    fresh_running = running or (lambda: apps.list_running_apps(table=table))
+    fresh_hosts = hosts or (lambda: _apps_fresh_hosts(table))
+    if verb == "restart":
+        print(f"{DIM}Waiting up to a minute for {offer.title} to quit…{RESET}")
+        result = apps.restart(offer.identity, running_apps=fresh_running, terminator=terminator, opener=opener,
+                              waiter=waiter, hosts=fresh_hosts)
+    else:
+        result = apps.quit(offer.identity, running_apps=fresh_running, terminator=terminator, hosts=fresh_hosts)
+    if result.outcome == apps.OUTCOME_REFUSED:
+        print(f"{RED}✗ {offer.title}: {result.message}{RESET}", file=sys.stderr)
+        return 1
+    if result.outcome != apps.OUTCOME_SENT:
+        print(f"{GOLD}{offer.title}: {result.message}{RESET}", file=sys.stderr)
+        return 1
+    print(f"{GREEN}✓ {offer.title}: {result.message}{RESET}")
+    try:
+        (waker or (lambda: _notify_panel_wake(("capacity",))))()
+    except Exception:
+        pass  # best effort: the panel redraws on its own next pass
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Worktrees (SPEC-CAPACITY.md section 14): `bswap worktrees`, `why`, `trash`, and the doctor's
 # line. Everything here goes through the engine's public names (:mod:`worktrees`) and the
@@ -10242,8 +12258,11 @@ _WORKTREES_JSON_KEYS: tuple[str, ...] = (
     "counts",
     "rows",
     "notes",
+    "sizes_left",
+    "moving",
 )
-"""The top-level keys of ``bswap worktrees --json`` (schema ``bswap.worktrees/1``), in order."""
+"""The top-level keys of ``bswap worktrees --json`` (schema ``bswap.worktrees/1``), in order.
+Wave 3 (SPEC 15.4, 15.5) added ``sizes_left`` and ``moving`` at the end and changed none."""
 
 _WORKTREES_ROW_KEYS: tuple[str, ...] = (
     "token",
@@ -10257,9 +12276,25 @@ _WORKTREES_ROW_KEYS: tuple[str, ...] = (
     "size_partial",
     "offered",
     "refusal",
+    "tier",
+    "on_branch",
+    "local_count",
 )
 """The keys of one row of ``bswap worktrees --json``. No path and no branch name: a row is the
-repository's folder name, the worktree's own folder name and its token."""
+repository's folder name, the worktree's own folder name and its token. Wave 3 added ``tier``,
+``on_branch`` and ``local_count``; the names of ignored files (``local_names``) are never here:
+they reach one folder's ``why`` and the question of ``trash`` only (SPEC 15.2)."""
+
+_WORKTREES_TIER_WORDS: dict[str, str] = {
+    "safe": "Safe: made by Claude Code, clean, its commits on a branch that stays, only caches ignored",
+    "yours": "Yours: made by you or another tool, otherwise as safe",
+    "local": "Holds ignored files that are not caches",
+    "work": "Holds work only that folder has (one folder at a time)",
+}
+"""The groups of SPEC 15.2, in the order of ``worktrees.WORKTREE_TIERS``."""
+
+_WORKTREES_GROUP_TIERS: tuple[str, ...] = ("safe", "yours", "local")
+"""What ``trash --tier`` may move: never ``work`` (SPEC 15.4)."""
 
 _WORKTREES_AT_RISK: tuple[str, ...] = ("only_here", "changes", "unmerged")
 """What could be lost, in the order the view leads with (SPEC 14.8)."""
@@ -10308,9 +12343,6 @@ _WORKTREES_RULE_WORDS: dict[str, str] = {
 """One line per rule of SPEC 14.4, in the order of ``worktrees.TRASH_RULES``."""
 
 _WORKTREES_OUTCOME_WORDS: dict[Any, str] = {True: "held", False: "did not hold", None: "could not be read"}
-
-_WORKTREES_TOKEN_RE = re.compile(r"wt:[0-9a-f]{10}")
-"""The shape of a token (``worktrees.token_for``), checked before anything is read."""
 
 _WORKTREES_TOKEN_HINT = "Take the token from `bswap worktrees` (it reads wt: and ten letters or digits)."
 
@@ -10368,7 +12400,21 @@ def _worktrees_engine() -> Any:
             pass  # a table that fails mid-read leaves the folders found so far
     engine = worktrees.WorktreeEngine(table=table, root=_worktrees_root(settings))
     engine.discover(session_dirs, process_dirs)
+    _worktrees_load_sizes(engine)
     return engine
+
+
+def _worktrees_load_sizes(engine: Any, home: Path | None = None) -> bool:
+    """Give *engine* the sizes the panel measured (``worktree_sizes.json`` in the data home, the
+    file the panel's job keeps), read only: a run starts from what is known instead of walking
+    every worktree's whole tree again. A missing or broken file is sizes not walked yet; this
+    writes nothing and prints nothing. Returns whether the file was read."""
+    from .worktrees_job import SIZES_FILE, load_sizes
+
+    try:
+        return load_sizes(engine, str((home or _data_home()) / SIZES_FILE))
+    except Exception:
+        return False  # a size not read is a dash, never a failed command
 
 
 def _worktrees_session_dirs() -> list[str | None]:
@@ -10400,11 +12446,18 @@ def _worktrees_read(
     *,
     progress: Callable[[str], None] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
+    size_tier: str | None = None,
 ) -> tuple[Any, float]:
     """Read in the engine's own slices until the read is complete or *wait* seconds pass
     (``None``: to the end). Returns ``(the last snapshot, seconds spent)``. Each slice is at
     most the engine's slice (2 s), so a run stops close to *wait*; a slice that a short wait
-    cuts leaves its rows ``not read yet``, never guessed."""
+    cuts leaves its rows ``not read yet``, never guessed.
+
+    Once the states are read, sizes are walked (SPEC 15.5), never past the read's wait: up to
+    *wait* from the start, or, with no wait, for :data:`_WORKTREES_WAIT_S` more. A whole-tree
+    walk of every worktree runs at about 4,000 entries a second and could hold a question
+    for minutes. With *size_tier* only that group's rows are walked: the rows a move is about
+    to list. A row still unsized is drawn with a dash, and its group's figure says at least."""
     from . import worktrees
 
     start = monotonic()
@@ -10415,12 +12468,40 @@ def _worktrees_read(
         budget = min(worktrees.SLICE_SECONDS, max(0.0, limit - spent))
         snap = engine.read_slice(budget)
         spent = monotonic() - start
-        if not getattr(snap, "ok", False) or not getattr(snap, "partial", False) or spent >= limit:
+        if not getattr(snap, "ok", False) or spent >= limit:
             return snap, spent
+        if not getattr(snap, "partial", False):
+            break
         if progress is not None and monotonic() - last_note >= _WORKTREES_PROGRESS_S:
             last_note = monotonic()
             total = len(getattr(snap, "items", ()))
             progress(f"worktrees: {total - _worktrees_unread(snap)} of {total} read, {spent:.0f} s so far")
+    walk = getattr(engine, "walk_sizes", None)
+    if walk is None:
+        return snap, spent
+    size_end = limit if wait is not None else min(limit, spent + _WORKTREES_WAIT_S)
+    if size_tier is None:
+        tokens = None
+        left = int(getattr(snap, "sizes_left", 0) or 0)
+    else:
+        tokens = tuple(str(w.token) for w in getattr(snap, "items", ()) if getattr(w, "tier", "") == size_tier)
+        left = len(tokens)  # walk_sizes says how many of them are still due
+    walked = False
+    while left > 0:
+        spent = monotonic() - start
+        if spent >= size_end:
+            break
+        step = min(worktrees.SIZE_STEP_SECONDS, size_end - spent)
+        left = int(walk(step) if tokens is None else walk(step, tokens=tokens))
+        walked = True
+    if walked:
+        # One more slice puts the walked sizes on the rows; cached rows cost a stat each. Its
+        # budget is the states' (a row whose key moved meanwhile is read, not left partial).
+        # Always a real slice: one with no budget reads nothing and calls a complete read partial
+        # (the re-read of 5 Dec 2026); a slice is bounded, so this costs at most its 2 s.
+        snap = engine.read_slice(worktrees.SLICE_SECONDS)
+        spent = monotonic() - start
+    return snap, spent
 
 
 def _wt_age(seconds: float | None) -> str:
@@ -10454,6 +12535,18 @@ def _wt_size_words(items: Iterable[Any]) -> str:
     return text + (" (partial)" if partial else "")
 
 
+def _wt_group_size(rows: list[Any]) -> str:
+    """A group's figure (SPEC 15.5): the sum of its sized rows, ``at least`` always, and
+    ``(partial)`` while a row in it is unsized or its walk is under way; a dash when none is."""
+    from . import capacity
+
+    known = [int(i.size_min) for i in rows if i.size_min is not None]
+    if not known:
+        return "size: —"
+    partial = len(known) < len(rows) or any(i.size_partial for i in rows)
+    return f"at least {capacity.fmt_size(sum(known))}{' (partial)' if partial else ''}"
+
+
 def _wt_row_json(item: Any) -> dict[str, Any]:
     row = {
         "token": str(item.token),
@@ -10468,6 +12561,10 @@ def _wt_row_json(item: Any) -> dict[str, Any]:
         "offered": bool(item.offered),
         "refusal": str(item.refusal or ""),
     }
+    row["tier"] = str(getattr(item, "tier", "") or "")
+    on_branch = getattr(item, "on_branch", None)
+    row["on_branch"] = None if on_branch is None else bool(on_branch)
+    row["local_count"] = int(getattr(item, "local_count", 0) or 0)
     return {key: row[key] for key in _WORKTREES_ROW_KEYS}
 
 
@@ -10490,6 +12587,8 @@ def _worktrees_payload(snap: Any, notes: Iterable[str]) -> dict[str, Any]:
         "counts": {state: sum(1 for i in items if i.state == state) for state in worktrees.WORKTREE_STATES} if ok else None,
         "rows": [_wt_row_json(i) for i in items] if ok else None,
         "notes": [str(n) for n in notes],
+        "sizes_left": int(getattr(snap, "sizes_left", 0) or 0) if ok else None,
+        "moving": list(snap.moving) if ok and getattr(snap, "moving", None) else None,
     }
     return {key: payload[key] for key in _WORKTREES_JSON_KEYS}
 
@@ -10511,12 +12610,11 @@ def _print_wt_rows(items: Iterable[Any], *, offered: bool = False) -> None:
                 else "size not read"
             )
             print(f"        {DIM}{size} · bswap worktrees trash {item.token}{RESET}")
-        elif item.state == "merged" and item.refusal:
+        elif getattr(item, "tier", ""):
+            print(f"        {DIM}group: {item.tier} · {item.token}{RESET}")
+        elif item.state in ("merged", "unmerged", "changes", "only_here") and item.refusal and not item.offered:
             print(f"        {DIM}kept: {worktrees_trash.refusal_sentence(item.refusal)} · {item.token}{RESET}")
-        elif item.state == "merged" and item.maker != "claude_code":
-            # Rule 2 is read from where it lives, so it is known without a judge (SPEC 14.4).
-            print(f"        {DIM}kept: {worktrees_trash.refusal_sentence('maker')} · {item.token}{RESET}")
-        elif item.state == "merged":
+        elif item.state in ("merged", "unmerged", "changes", "only_here"):
             print(f"        {DIM}not judged yet: `bswap worktrees why {item.token}` · {item.token}{RESET}")
         else:
             print(f"        {DIM}{item.token}{RESET}")
@@ -10543,9 +12641,13 @@ def _worktrees_help() -> None:
         f"  {DIM}could not be read), and why it is kept.{RESET}\n"
         f"\n"
         f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees trash <token>{RESET}\n"
-        f"  {DIM}Moves one folder that every rule allows to the Trash, after saying what it is, why it may go and{RESET}\n"
+        f"  {DIM}Moves one folder of any group to the Trash, after saying what it is, what only it holds and{RESET}\n"
         f"  {DIM}what it costs, and asking [y/N] on a terminal. There is no --yes: with no terminal nothing moves.{RESET}\n"
-        f"  {DIM}Nothing is deleted and git's record is left alone. Exit 0 only when the folder moved.{RESET}"
+        f"  {DIM}Nothing is deleted and git's record is left alone. Exit 0 only when the folder moved.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees trash --tier safe|yours|local{RESET}\n"
+        f"  {DIM}Reads every worktree to the end, lists that group with its size, asks one [y/N] on a terminal{RESET}\n"
+        f"  {DIM}and moves each folder that is still in the group when it is read again. Never work, no --yes.{RESET}"
     )
 
 
@@ -10695,17 +12797,26 @@ def _print_worktrees_view(snap: Any) -> None:
         _print_wt_rows(rows)
     print()
 
-    offered = [i for i in items if i.offered]
-    print(f"  {BOLD}{CYAN}May go to the Trash ({len(offered)}){RESET}")
-    if not offered:
-        print(f"    {DIM}None: every rule must hold (`bswap worktrees why <token>` shows which did not).{RESET}")
-    else:
-        print(f"    {DIM}{_wt_size_words(offered)}{RESET}")
-        _print_wt_rows(offered, offered=True)
+    tiered = [i for i in items if getattr(i, "tier", "")]
+    print(f"  {BOLD}{CYAN}May go to the Trash, by group ({len(tiered)}){RESET}")
+    if not tiered:
+        print(f"    {DIM}None so far (`bswap worktrees why <token>` says what keeps a folder).{RESET}")
+    for tier in worktrees.WORKTREE_TIERS:
+        rows = sorted((i for i in tiered if i.tier == tier), key=lambda w: (w.repo, w.name))
+        if not rows:
+            continue
+        print(f"    {BOLD}{_WORKTREES_TIER_WORDS[tier]} ({len(rows)}){RESET}  {DIM}{_wt_group_size(rows)}{RESET}")
+        _print_wt_rows(rows, offered=True)
+    left = int(getattr(snap, "sizes_left", 0) or 0)
+    if tiered and left:
+        noun = "folder" if left == 1 else "folders"
+        print(f"    {DIM}Sizes are still being measured: {left} {noun} to go.{RESET}")
+    if any(i.tier in _WORKTREES_GROUP_TIERS for i in tiered):
+        print(f"    {DIM}A group moves with `bswap worktrees trash --tier safe|yours|local`, after one question.{RESET}")
     print()
 
     rest_states = [s for s in worktrees.WORKTREE_STATES if s not in _WORKTREES_AT_RISK]
-    rest = {s: [i for i in by_state.get(s, []) if not i.offered] for s in rest_states}
+    rest = {s: [i for i in by_state.get(s, []) if not getattr(i, "tier", "")] for s in rest_states}
     # A row this read did not reach is "not read yet", which is not the same as a failed read.
     not_read = [i for i in rest.get("unknown", []) if i.evidence == worktrees.EVIDENCE_NOT_READ]
     rest["unknown"] = [i for i in rest.get("unknown", []) if i.evidence != worktrees.EVIDENCE_NOT_READ]
@@ -10739,8 +12850,10 @@ def _wt_parse_token(args: list[str], verb: str) -> tuple[str | None, int]:
         tokens.append(arg)
     if len(tokens) != 1:
         return None, _wt_usage_error(f"`bswap worktrees {verb}` takes one token. {_WORKTREES_TOKEN_HINT}")
+    from .worktrees import TOKEN_RE  # the shape token_for gives, checked before anything is read
+
     token = tokens[0].strip().lower()
-    if not _WORKTREES_TOKEN_RE.fullmatch(token):
+    if not TOKEN_RE.fullmatch(token):
         return None, _wt_usage_error(f"{tokens[0]!r} is not a worktree token. {_WORKTREES_TOKEN_HINT}")
     return token, 0
 
@@ -10790,7 +12903,56 @@ def _cmd_worktrees_why(args: list[str], *, engine_factory: Callable[[], Any] | N
         print(f"  {GREEN}✓ It may go to the Trash: `bswap worktrees trash {token}`.{RESET}")
     else:
         print(f"  {GOLD}Kept: {worktrees_trash.refusal_sentence(verdict.refusal)}{RESET}")
+    _print_wt_tier(verdict, token)
     return 0
+
+
+_WT_ON_BRANCH_WORDS: dict[Any, str] = {
+    True: "yes: a branch or a remote ref holds its commit, and it stays when the folder goes",
+    False: "no: HEAD is on no branch, and only this folder's record keeps its commits",
+    None: "could not be read",
+}
+
+
+def _wt_holds(verdict: Any) -> list[str]:
+    """What only this folder holds, in plain words (SPEC 15.4), from a fresh verdict: changes
+    nobody committed, commits on no branch, ignored files that are not caches (with at most three
+    names, the last path part only), and a line when whether HEAD is on a branch could not be
+    read. Empty when it holds none of these."""
+    lines: list[str] = []
+    if verdict.check("status_clean") is False:
+        lines.append("uncommitted or untracked files: they exist only in this folder")
+    on_branch = getattr(verdict, "on_branch", None)
+    if on_branch is False:
+        lines.append("commits on no branch: only this folder's record of them keeps them")
+    elif on_branch is None:
+        # Not read is not "none": a dirty folder is ``work`` before this is read (SPEC 15.2
+        # line c), so the question must not read as if its commits were known to be safe.
+        lines.append("whether its commits are on a branch could not be read: it may also hold commits "
+                     "only this folder keeps")
+    count = int(getattr(verdict, "local_count", 0) or 0)
+    if count:
+        names = ", ".join(getattr(verdict, "local_names", ()) or ())
+        noun = "ignored entry that is not a cache" if count == 1 else "ignored entries that are not caches"
+        more = f" (among them {names})" if names else ""
+        lines.append(f"{count} {noun}{more}: they could be secrets or work, and git cannot bring them back")
+    return lines
+
+
+def _print_wt_tier(verdict: Any, token: str) -> None:
+    """The group a fresh verdict puts the folder in (SPEC 15.2), whether HEAD is on a branch, and
+    what only it holds. The names of ignored files are printed here and in ``trash``'s question
+    for one folder, and nowhere else."""
+    tier = str(getattr(verdict, "tier", "") or "")
+    print(f"  Group: {_WORKTREES_TIER_WORDS.get(tier, 'kept: no action moves it from here')}")
+    print(f"  On a branch: {_WT_ON_BRANCH_WORDS.get(getattr(verdict, 'on_branch', None), 'could not be read')}")
+    holds = _wt_holds(verdict)
+    if holds:
+        print("  Only this folder holds:")
+        for line in holds:
+            print(f"    {line}")
+    if tier:
+        print(f"  {DIM}`bswap worktrees trash {token}` moves it after one question.{RESET}")
 
 
 def _cmd_worktrees_trash(
@@ -10808,6 +12970,10 @@ def _cmd_worktrees_trash(
     folder moved."""
     from . import worktrees_trash
 
+    tier_arg = [a for a in args if a == "--tier" or a.startswith("--tier=")]
+    if tier_arg:
+        return _cmd_worktrees_trash_tier(args, engine_factory=engine_factory, trasher=trasher, ask=ask,
+                                         is_terminal=is_terminal, sessions_now=sessions_now)
     token, rc = _wt_parse_token(args, "trash")
     if token is None:
         return rc
@@ -10816,14 +12982,28 @@ def _cmd_worktrees_trash(
         return rc
     verdict = engine.judge(token)
     label = f"{verdict.repo} / {verdict.name}"
-    if not verdict.offered:
+    tier = str(getattr(verdict, "tier", "") or "")
+    if not tier and verdict.offered:
+        tier = "safe"
+    if not tier:
         print(f"{RED}✗ {label}: kept. {worktrees_trash.refusal_sentence(verdict.refusal)}{RESET}", file=sys.stderr)
         print(f"{DIM}  `bswap worktrees why {token}` shows every rule.{RESET}", file=sys.stderr)
         return 1
 
     print(f"{BOLD}Move to the Trash: {label}{RESET}  {DIM}({token}){RESET}")
-    print(f"  Why it may go: made by Claude Code, clean, already in the default branch (as of the last fetch),")
-    print(f"  only caches among its ignored files, nobody works in it, untouched for 2 hours: all ten rules held.")
+    if verdict.offered:
+        print(f"  Why it may go: made by Claude Code, clean, already in the default branch (as of the last fetch),")
+        print(f"  only caches among its ignored files, nobody works in it, untouched for 2 hours: all ten rules held.")
+    else:
+        print(f"  Group: {_WORKTREES_TIER_WORDS[tier]}.")
+        print(f"  Nobody works in it and nothing in it changed in the last 2 hours.")
+        holds = _wt_holds(verdict)
+        if holds:
+            print(f"  {GOLD}Only this folder holds:{RESET}")
+            for line in holds:
+                print(f"    {GOLD}{line}{RESET}")
+        else:
+            print(f"  It holds nothing that only it has: its commits stay on their branch.")
     print(f"  {_WORKTREES_NOTHING_DELETED}")
     for cost in _WORKTREES_COSTS:
         print(f"  {GOLD}{cost}{RESET}")
@@ -10850,7 +13030,9 @@ def _cmd_worktrees_trash(
         sessions_now = _worktrees_session_dirs
     if sessions_now is not None:
         engine.set_session_dirs([d for d in sessions_now() if d])
-    result = worktrees_trash.trash(token, engine=engine, trasher=trasher)
+    # The person agreed to this folder as it is now: the same tier, read again after the yes.
+    # An offered folder keeps today's rule (all ten, read again); any other keeps its tier.
+    result = worktrees_trash.trash(token, engine=engine, allow=None if verdict.offered else (tier,), trasher=trasher)
     name = result.name or verdict.name
     if result.outcome == worktrees_trash.OUTCOME_MOVED:
         print(f"{GREEN}✓ {result.repo or verdict.repo} / {name}: {result.message}{RESET}")
@@ -10867,6 +13049,106 @@ def _cmd_worktrees_trash(
         return 1
     print(f"{GOLD}✗ {label}: {result.message}{RESET}", file=sys.stderr)
     return 1
+
+
+def _cmd_worktrees_trash_tier(
+    args: list[str],
+    *,
+    engine_factory: Callable[[], Any] | None = None,
+    trasher: Callable[[str], str] | None = None,
+    ask: Callable[[str], str] | None = None,
+    is_terminal: Callable[[], bool] | None = None,
+    sessions_now: Callable[[], Iterable[str | None]] | None = None,
+) -> int:
+    """``bswap worktrees trash --tier safe|yours|local`` (SPEC 15.4): reads every worktree to the
+    end, lists that group with its size, asks one ``[y/N]`` on a terminal, then moves each folder
+    with :func:`worktrees_trash.trash` while its fresh verdict is still in that group. No
+    ``--yes``, no terminal no move, never ``work``. Exit 0 only when every folder of the group
+    moved."""
+    from . import capacity, worktrees_trash
+
+    tier = ""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in {"-h", "--help", "help"}:
+            _worktrees_help()
+            return 0
+        if arg in {"--yes", "-y"}:
+            return _wt_usage_error(
+                "`bswap worktrees trash` has no --yes: it moves folders only after a yes typed on a terminal."
+            )
+        if arg == "--tier" or arg.startswith("--tier="):
+            value = arg.split("=", 1)[1] if "=" in arg else (args[i + 1] if i + 1 < len(args) else "")
+            i += 0 if "=" in arg else 1
+            tier = value.strip().lower()
+        else:
+            return _wt_usage_error(
+                f"Unknown argument for `bswap worktrees trash --tier`: {arg!r}. "
+                f"Usage: bswap worktrees trash --tier safe|yours|local"
+            )
+        i += 1
+    if tier == "work":
+        return _wt_usage_error(
+            "Folders that hold work go one at a time: `bswap worktrees trash <token>`, after a question about that folder."
+        )
+    if tier not in _WORKTREES_GROUP_TIERS:
+        return _wt_usage_error(f"`--tier` takes safe, yours or local, not {tier!r}.")
+    engine, why_not = _worktrees_open(engine_factory)
+    if engine is None:
+        print(f"{GOLD}Nothing was read: {why_not}.{RESET}", file=sys.stderr)
+        return 1
+    progress = lambda line: print(f"{DIM}{line}{RESET}", file=sys.stderr, flush=True)  # noqa: E731
+    snap, _spent = _worktrees_read(engine, None, progress=progress, size_tier=tier)
+    if not getattr(snap, "ok", False) or getattr(snap, "partial", False):
+        print(f"{GOLD}Nothing was moved: the worktrees could not be read to the end.{RESET}", file=sys.stderr)
+        return 1
+    rows = sorted((w for w in snap.items if getattr(w, "tier", "") == tier), key=lambda w: (w.repo, w.name))
+    if not rows:
+        print(f"No folder is in that group now ({_WORKTREES_TIER_WORDS[tier]}).")
+        return 1
+    noun = "folder" if len(rows) == 1 else "folders"
+    print(f"{BOLD}Move to the Trash: {len(rows)} {noun}{RESET}  {DIM}{_WORKTREES_TIER_WORDS[tier]}{RESET}")
+    for w in rows:
+        maker = _WORKTREES_MAKER_WORDS.get(w.maker, _WORKTREES_MAKER_WORDS["unknown"])
+        size = f"at least {capacity.fmt_size(w.size_min)}" if w.size_min is not None else "size: —"
+        print(f"  {_wt_name(w)[:44]:<44} {maker:<16} {w.evidence}  {DIM}{size} · {w.token}{RESET}")
+    print(f"  {DIM}{_wt_group_size(rows)} in these {noun}, released when you empty the Trash, possibly less.{RESET}")
+    if tier == "yours":
+        print("  None of them was made by Claude Code: you, Codex or another tool made them.")
+    if tier == "local":
+        print(f"  {GOLD}Each holds ignored files that are not caches: they could be secrets or work, and git cannot bring them back.{RESET}")
+    print("  Each one's commits stay on their branch. Each folder is read again just before it moves.")
+    print(f"  {_WORKTREES_NOTHING_DELETED}")
+    for cost in _WORKTREES_COSTS:
+        print(f"  {GOLD}{cost}{RESET}")
+    if not (is_terminal or _capacity_stdin_is_terminal)():
+        print(
+            f"{GOLD}Nothing was moved: there is no terminal to ask on, and this command has no --yes.{RESET}",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        answer = (ask or _capacity_ask)(f"Move these {len(rows)} to the Trash? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if str(answer or "").strip().lower() not in {"y", "yes"}:
+        print("Nothing was moved.")
+        return 1
+    if sessions_now is None and engine_factory is None:
+        sessions_now = _worktrees_session_dirs
+    moved = 0
+    for w in rows:
+        if sessions_now is not None:
+            engine.set_session_dirs([d for d in sessions_now() if d])
+        result = worktrees_trash.trash(w.token, engine=engine, allow=(tier,), trasher=trasher)
+        if result.outcome == worktrees_trash.OUTCOME_MOVED:
+            moved += 1
+            print(f"{GREEN}✓ {_wt_name(w)}: {result.message}{RESET}")
+        else:
+            print(f"{GOLD}✗ {_wt_name(w)}: kept. {result.message}{RESET}", file=sys.stderr)
+    print(f"{moved} of {len(rows)} moved. To put one back, drag its folder out of the Trash to where it was.")
+    return 0 if moved == len(rows) else 1
 
 
 def _worktrees_doctor_view(
@@ -11284,11 +13566,16 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "fable-guard": ("on", "off", "status"),
     "fable": ("on", "off", "status"),
     "shim": ("on", "off", "status"),
+    "hooks": ("on", "off", "status"),
+    "handoff": ("--install-skill", "--note", "--slot"),
+    "account-dialog": ("on", "off", "status"),
     "doctor": ("--fix", "--json", "--strict"),
-    "capacity": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "--json", "--force", "--yes"),
-    "cap": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "--json", "--force", "--yes"),
-    "machine": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "--json", "--force", "--yes"),
+    "capacity": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "--json", "--force", "--yes"),
+    "cap": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "--json", "--force", "--yes"),
+    "machine": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "--json", "--force", "--yes"),
     "worktrees": ("why", "trash", "--json", "--wait", "--all"),
+    "room": ("--json", "--wait", "--max-age"),
+    "apps": ("quit", "restart", "--json"),
     "dashboard": ("--no-open", "--path"),
     "update": ("--force", "--no-runtime"),
     "upgrade": ("--force", "--no-runtime"),
@@ -11446,9 +13733,12 @@ def _cmd_help() -> int:
     print(f"  {ORANGE}bswap capacity [sessions|tools|why] [--json]{RESET} How full this Mac is, who holds it & how many more sessions fit (aliases: cap, machine)")
     print(f"  {ORANGE}bswap capacity orphans [--json]{RESET} Developer processes nobody is waiting for, each with its token (alias: leftovers)")
     print(f"  {ORANGE}bswap capacity stop <token> [--force] [--yes]{RESET} Stop one leftover by its token, after it says what and why and asks")
+    print(f"  {ORANGE}bswap room [--json] [--wait SECONDS] [--max-age SECONDS]{RESET} Whether this Mac has room for one more agent (exit 0 yes, 2 tight, 3 no, 4 unknown)")
     print(f"  {ORANGE}bswap worktrees [--json] [--wait SECONDS] [--all]{RESET} Git worktrees by what could be lost, and which may go to the Trash")
     print(f"  {ORANGE}bswap worktrees why <token>{RESET} Every rule for the Trash with its outcome for one folder")
     print(f"  {ORANGE}bswap worktrees trash <token>{RESET} Move one folder every rule allows to the Trash, after asking (no --yes)")
+    print(f"  {ORANGE}bswap apps [--json]{RESET} The apps holding the most memory, and whether Quit and Restart are offered")
+    print(f"  {ORANGE}bswap apps quit|restart <name>{RESET} Quit or restart one app by its name, after saying what stops and asking (no --yes)")
     print(f"  {ORANGE}bswap update{RESET} / {ORANGE}bswap upgrade{RESET} Pull latest {APP_BRAND} & runtime engine, refresh launchers/plist & restart")
     print(f"  {ORANGE}bswap version [--json]{RESET}     Show {APP_BRAND} & runtime version (aliases: --version, -V)")
     print(f"  {ORANGE}bswap completions [zsh|bash|fish]{RESET} Print shell completion script")
@@ -11462,6 +13752,9 @@ def _cmd_help() -> int:
     print(f"  {ORANGE}bswap priority [slot] [0..1000|--unset]{RESET} List or set per-account priority tiers (auto-switch policy)")
     print(f"  {ORANGE}bswap claude [slot] [--no-share-history] [args]{RESET} Launch Claude Code in a Fable-safe org-locked profile")
     print(f"  {ORANGE}bswap shim [on|off|status]{RESET} Install/remove auto-isolating `claude` & `codex` CLI shims")
+    print(f"  {ORANGE}bswap hooks [on|off|status]{RESET} Install/remove opt-in Claude Code PreCompact & SessionStart hooks")
+    print(f"  {ORANGE}bswap handoff <session> [--note <file>] [--slot <N>] [--install-skill]{RESET} Hand off a session cleanly to a fresh pinned slot")
+    print(f"  {ORANGE}bswap account-dialog [on|off|status]{RESET} Opt-in toggle for CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG (>= 2.1.337)")
     print(f"  {ORANGE}bswap sessions{RESET} / {ORANGE}bswap fix-thinking{RESET} Inspect & restore live Claude Preserved-Thinking orgs")
     print(f"  {ORANGE}bswap unpin [dir]{RESET}          Remove workspace directory pin (defaults to current directory)")
     print()
@@ -11623,6 +13916,11 @@ def _dispatch_command(args: list[str]) -> tuple[int, bool]:
         return _cmd_capacity(args[1:]), True
     if cmd == "worktrees":
         return _cmd_worktrees(args[1:]), True
+    if cmd == "room":
+        # No update notice: agents poll this, and the notice may reach the network.
+        return _cmd_room(args[1:]), False
+    if cmd == "apps":
+        return _cmd_apps(args[1:]), True
     if cmd in {"fable-guard", "fable_guard", "fableguard", "fable"}:
         return _cmd_fable_guard(args[1:]), True
     if cmd.isdigit():
@@ -11677,6 +13975,12 @@ def _dispatch_command(args: list[str]) -> tuple[int, bool]:
         return _cmd_claude_session(args[1:]), False
     if cmd in {"shim", "shims"}:
         return _cmd_shim(args[1:]), True
+    if cmd in {"hooks", "hook"}:
+        return _cmd_hooks(args[1:]), True
+    if cmd == "handoff":
+        return _cmd_handoff(args[1:]), False
+    if cmd in {"account-dialog", "account_dialog", "account-dialog-off"}:
+        return _cmd_account_dialog(args[1:]), True
     if cmd in {"roi", "value", "savings"}:
         return _cmd_roi(args[1:]), True
     if cmd in {"threshold", "thresh"}:

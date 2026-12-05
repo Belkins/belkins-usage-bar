@@ -1361,6 +1361,143 @@ def _wall_section(
     )
 
 
+OWNERSHIP_HEADING: Final[str] = "Session Ownership & Isolation"
+OWNERSHIP_NOTE: Final[str] = (
+    "Pinned sessions run on their own account profile; followers ride the default "
+    "login and move when it switches. Counts and slot numbers only."
+)
+
+
+def _sess_flag(session: Any, *names: str) -> bool:
+    """``True`` when any of *names* is a truthy attribute of *session* (``getattr``-safe)."""
+    for name in names:
+        try:
+            if bool(getattr(session, name, False)):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _sess_owner_slot(session: Any) -> int | None:
+    """The account slot a session is attributed to, or ``None``."""
+    for name in ("owner_account_slot", "owner_slot"):
+        value = getattr(session, name, None)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return value
+    return None
+
+
+def ownership_summary(
+    sessions: Sequence[Any] = (), *, rereads: int | None = None
+) -> dict[str, Any]:
+    """Counts behind :func:`_ownership_section`; pure and PII-free.
+
+    ``followers_by_owner`` maps an owner slot (``None`` = unattributed) to the
+    number of NON-pinned sessions on it. ``rereads`` is the caller's
+    ownership/crossing re-read counter, else the sum of a per-session
+    ``ownership_rereads`` attribute when any session carries one, else ``None``.
+    """
+    rows = tuple(sessions or ())
+    pinned = 0
+    followers: dict[int | None, int] = {}
+    asking = thinking = shifted = 0
+    per_session_rereads: int | None = None
+    for sess in rows:
+        if _sess_flag(sess, "pinned"):
+            pinned += 1
+        else:
+            owner = _sess_owner_slot(sess)
+            followers[owner] = followers.get(owner, 0) + 1
+        if _sess_flag(sess, "awaiting_account_choice", "waiting_account_choice"):
+            asking += 1
+        if _sess_flag(sess, "thinking_dropped"):
+            thinking += 1
+        if _sess_flag(sess, "account_shifted", "org_shifted"):
+            shifted += 1
+        raw = getattr(sess, "ownership_rereads", None)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            per_session_rereads = (per_session_rereads or 0) + raw
+    if isinstance(rereads, bool) or not isinstance(rereads, int) or rereads < 0:
+        rereads = per_session_rereads
+    return {
+        "total": len(rows),
+        "pinned": pinned,
+        "followers": sum(followers.values()),
+        "followers_by_owner": followers,
+        "asking": asking,
+        "thinking_dropped": thinking,
+        "shifted": shifted,
+        "rereads": rereads,
+    }
+
+
+def _ownership_section(sessions: Sequence[Any] = (), *, rereads: int | None = None) -> str:
+    """Follower-vs-pinned breakdown plus ownership forensics, or ``""``.
+
+    Absent when there is no live session and no re-read counter: an empty
+    table would read as "nothing is wrong" rather than "nothing was read".
+    Renders slot numbers (``#7``) and counts only — never an alias, email,
+    folder or session id.
+    """
+    try:
+        summary = ownership_summary(sessions, rereads=rereads)
+    except Exception:
+        return ""
+    if not summary["total"] and summary["rereads"] is None:
+        return ""
+
+    def _owner_label(slot: int | None) -> str:
+        return f"#{slot}" if isinstance(slot, int) and slot > 0 else "unattributed"
+
+    groups = sorted(
+        summary["followers_by_owner"].items(),
+        key=lambda item: (item[0] is None, item[0] if isinstance(item[0], int) else 0),
+    )
+    owner_rows = "".join(
+        f"<tr><td>{_esc(_owner_label(slot))}</td>"
+        f'<td class="num">{_esc(_int(count))}</td></tr>'
+        for slot, count in groups
+    )
+    mixed = len([slot for slot, _count in groups if slot is not None]) > 1
+    kpis = [
+        ("Live sessions", summary["total"], ""),
+        ("Pinned", summary["pinned"], ""),
+        ("Followers", summary["followers"], "warn" if mixed else ""),
+        ("Asking for account", summary["asking"], "warn" if summary["asking"] else ""),
+        ("Thinking dropped", summary["thinking_dropped"], "crit" if summary["thinking_dropped"] else ""),
+        ("Account/org shifted", summary["shifted"], "crit" if summary["shifted"] else ""),
+    ]
+    if summary["rereads"] is not None:
+        kpis.append(("Ownership re-reads", summary["rereads"], ""))
+    kpi_rows = "".join(
+        f'<tr><td>{_esc(label)}</td><td class="num{(" " + kind) if kind else ""}">'
+        f"{_esc(_int(int(value)))}</td></tr>"
+        for label, value, kind in kpis
+    )
+    body = (
+        '<div class="windows ownership">'
+        '<div class="window"><h3>Fleet ownership</h3>'
+        '<table><thead><tr><th>Signal</th><th class="num">Sessions</th></tr></thead>'
+        f"<tbody>{kpi_rows}</tbody></table></div>"
+    )
+    if owner_rows:
+        caption = (
+            "Followers span more than one owner: restoring one owner would move the others."
+            if mixed
+            else "Followers by owning account slot."
+        )
+        body += (
+            '<div class="window"><h3>Followers by owner</h3>'
+            f'<p class="note">{_esc(caption)}</p>'
+            '<table><thead><tr><th>Owner slot</th><th class="num">Followers</th></tr></thead>'
+            f"<tbody>{owner_rows}</tbody></table></div>"
+        )
+    return body + "</div>"
+
+
 def _unpriced_section(cells: Sequence[Cell], today: DayKey) -> str:
     """Volume nobody publishes a rate for: tokens and names, never a dollar."""
     scoped = _window_cells(cells, day_keys_back(today, max(WINDOW_DAYS)))
@@ -3540,6 +3677,7 @@ def _style() -> str:
         ".banner{color:var(--accent);border:1px solid var(--accent);border-radius:6px;"
         "padding:8px 12px;margin:0 0 10px;font-size:12px;font-weight:600}"
         ".note.warn{color:var(--accent)}.note.crit{color:var(--accent);font-weight:600}"
+        "td.num.warn{color:var(--accent)}td.num.crit{color:var(--accent);font-weight:600}"
         ".windows{display:flex;flex-wrap:wrap;gap:20px}"
         ".window{flex:1 1 420px;min-width:0}"
         ".headline{display:flex;gap:12px;align-items:baseline;margin:0 0 10px}"
@@ -3750,6 +3888,8 @@ def render_dashboard(
     fable_guard: bool = True,
     reset_radar: Any = None,
     antigravity: Any = None,
+    sessions: Sequence[Any] = (),
+    ownership_rereads: int | None = None,
 ) -> str:
     """One self-contained HTML document describing what the stores hold.
 
@@ -3780,6 +3920,12 @@ def render_dashboard(
         workflow_runs: ``attribution.WorkflowRun`` values for the workflow
             table (F1); empty, the section is absent. :func:`build_dashboard`
             reads them from the attribution cache beside *rollups*.
+        sessions: live ``fleet.SessionRow`` values for the ownership section
+            (pinned vs followers, asking / thinking-dropped / shifted counts).
+            Every attribute is read with ``getattr`` defaults; empty and with
+            no *ownership_rereads*, the section is absent.
+        ownership_rereads: the adapter's ownership/crossing re-read counter,
+            or ``None`` when it exposes none.
     """
     stamp = time.time() if now is None else float(now)
     today = local_day_key(stamp)
@@ -3822,6 +3968,17 @@ def render_dashboard(
                 ident="roi",
             ),
             False,
+        ),
+        (
+            "ownership",
+            "Ownership",
+            _section(
+                OWNERSHIP_HEADING,
+                _ownership_section(sessions, rereads=ownership_rereads),
+                note=OWNERSHIP_NOTE,
+                ident="ownership",
+            ),
+            True,
         ),
         (
             "fleet-reset-radar",
@@ -4048,6 +4205,8 @@ def build_dashboard(
     fable_guard: bool = True,
     reset_radar: Any = None,
     antigravity: Any = None,
+    sessions: Sequence[Any] = (),
+    ownership_rereads: int | None = None,
 ) -> Path:
     """Render and write in one call. Returns the file written.
 
@@ -4071,6 +4230,8 @@ def build_dashboard(
         fable_guard=fable_guard,
         reset_radar=reset_radar,
         antigravity=antigravity,
+        sessions=sessions,
+        ownership_rereads=ownership_rereads,
     )
     destination = (
         Path(path)

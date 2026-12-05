@@ -88,7 +88,7 @@ def test_a_move_takes_a_fresh_verdict_and_moves_that_one_folder() -> None:
     assert (result.outcome, result.repo, result.name, result.refusal) == ("moved", "orbit", "lane-a", ""), result
     assert result.ok and trasher.calls == [str(a)], trasher.calls
     assert not a.exists() and b.exists()
-    assert lines == ["worktrees · orbit · lane-a · moved"], lines
+    assert lines == ["worktrees · orbit · lane-a · safe · moved"], lines
     snapshot = eng.read_slice(100.0)
     assert [t.name for t in snapshot.trashed] == ["lane-a"] and [w.name for w in snapshot.items] == ["lane-b"], snapshot
     assert snapshot.trashed[0].token == result.token, snapshot.trashed
@@ -116,7 +116,7 @@ def test_anything_not_offered_is_refused_with_the_verdicts_code() -> None:
     assert made_by_hand.message == worktrees_trash.refusal_sentence("maker") and made_by_hand.message
     assert (unknown.outcome, unknown.refusal) == ("refused", "gone"), unknown
     assert trasher.calls == [] and hand.exists()
-    assert lines == ["worktrees · orbit · hand · refused · maker"], lines
+    assert lines == ["worktrees · orbit · hand · yours · refused · maker"], lines  # the tier rides along (15.4)
 
 
 def _race(change: Any, code: str) -> None:
@@ -211,7 +211,7 @@ def test_put_back_restores_a_worktree_that_works_at_once() -> None:
     assert (a / "node_modules" / "pkg" / "index.js").exists(), "the ignored files came back with it"
     snapshot = eng.read_slice(100.0)
     assert snapshot.trashed == () and _item(snapshot, "lane-a").state != "gone", snapshot
-    assert lines == ["worktrees · orbit · lane-a · moved"], lines
+    assert lines == ["worktrees · orbit · lane-a · moved"], lines  # Put back takes no verdict: no tier
 
 
 def test_put_back_refuses_a_place_that_is_taken() -> None:

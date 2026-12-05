@@ -340,16 +340,19 @@ def test_every_layout_shows_the_section_and_its_key_figures() -> None:
         tail = "\n".join(_layout_text(app, "tail", snap))
         assert "node vitest  95% CPU · orbit-7c" in tail, tail
         assert "Open Activity Monitor" in tail, tail
-    # Belkins carries the headline and the two largest holders on the strip
-    # itself; every other figure rides in its tooltip.
+    # Belkins carries the headline and the ONE largest holder on the strip itself (a figure is
+    # never cut mid-number); every other figure rides in its tooltip.
     with _belkins_sandbox():
-        quiet = [d["text"] for d in _paint([_strip(_snapshot(_cap(runaways=())))])]
-        assert any(t.startswith("Mac +4 · Browser 3.4 GB · orbit-7c 2.0 GB") for t in quiet), quiet
+        quiet_block = _strip(_snapshot(_cap(runaways=())))
+        quiet = [d["text"] for d in _paint([quiet_block])]
+        assert any(t == "Mac · 4 slots · Browser 3.4 GB" for t in quiet), quiet
+        assert not any("orbit-7c 2.0 GB" in t for t in quiet), quiet
+        assert "orbit-7c" in (quiet_block.tooltip or ""), quiet_block.tooltip
         assert "calm" in quiet, quiet
         # With the fixture's runaway the alarm takes the holders' place, on the strip itself.
         block = _strip(snap)
         drawn = [d["text"] for d in _paint([block])]
-        assert any(t.startswith("Mac +4 · node vitest · grew fast") for t in drawn), drawn
+        assert any(t.startswith("Mac · 4 slots · node vitest · grew fast") for t in drawn), drawn
         assert "runaway" in drawn and "calm" not in drawn, drawn
         tip = block.tooltip
         for fig in ("Memory: 12.0 of 16.0 GB wanted", "Cursor: 1.5 GB", "node vitest: orbit-7c · grew fast",
@@ -691,7 +694,7 @@ def test_hub_strip_fits_the_760pt_budget_in_every_hub_view() -> None:
     the strip stays on the Hub and leads into it."""
     import test_ui_excellence as uix
 
-    assert len(belkins_theme.TABS) == 8 and belkins_theme.TABS[1] == ("mac", "Mac"), belkins_theme.TABS
+    assert len(belkins_theme.TABS) == 5 and ("mac", "Mac") in belkins_theme.TABS, belkins_theme.TABS
     with _belkins_sandbox():
         for upd in (True, False):
             for view in ("luxury", "detailed", "bento", "cleanmymac"):

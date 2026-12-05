@@ -23,7 +23,7 @@ What every caller may rely on:
   review, where a guard read one process while the action reached a tree).
 * **Nothing here changes anything.** No git command that writes, no prune, no move, no
   delete. The engine runs ``git status``, ``ls-files -v``, ``rev-list``,
-  ``merge-base --is-ancestor`` and ``for-each-ref`` only, with none of the caller's ``GIT_``
+  ``merge-base --is-ancestor``, ``symbolic-ref -q HEAD`` and ``for-each-ref`` only, with none of the caller's ``GIT_``
   variables (:func:`_git_env`).
 
 Standard library only: this module imports with ``rumps`` and ``claude_swap`` masked.
@@ -31,11 +31,13 @@ Standard library only: this module imports with ``rumps`` and ``claude_swap`` ma
 
 from __future__ import annotations
 
+import bisect
 import ctypes
 import ctypes.util
 import hashlib
 import json
 import os
+import re
 import stat as stat_mod
 import struct
 import subprocess
@@ -56,10 +58,25 @@ WORKTREE_MAKERS = ("claude_code", "codex", "app", "unknown")
 
 TRASH_REFUSALS = ("gone", "changed", "not_a_worktree", "maker", "locked", "leased", "status_unreadable",
                   "changes", "not_merged", "ignored_files", "nested", "in_use", "recent", "other_volume",
-                  "panel_blind")
-"""Why a folder is not offered. ``status_unreadable`` covers every read that could not be made
-in full (status, ancestry, the ignored list, a walk of the folder past its budget): a failed
-read means not offered (SPEC 14.4)."""
+                  "panel_blind", "tier_changed")
+"""Why a folder is not offered, or not moved. ``status_unreadable`` covers every read that could
+not be made in full (status, ancestry, the ignored list, whether HEAD is on a branch, a walk of
+the folder past its budget): a failed read means not offered (SPEC 14.4). ``tier_changed`` is
+the move's own (SPEC 15.4): the folder is now in another tier than the person agreed to."""
+
+WORKTREE_TIERS = ("safe", "yours", "local", "work")
+"""Which action may move a folder (SPEC 15.2); ``""`` means kept. Read from one fresh verdict,
+the first line of 15.2's table that holds: see :func:`_tier_of`."""
+
+JUDGED_STATES = ("merged", "unmerged", "changes", "only_here")
+"""The states whose rows need a verdict to have a tier (SPEC 15.2). Every other state keeps its
+folder by itself (in use, leased, locked, recent, gone, unknown), so its tier is ``""`` with no
+judge. The clean ones are judged first: they are the ones that can go as a group."""
+
+LOCAL_NAMES_SHOWN = 3
+LOCAL_NAME_CHARS = 32
+"""At most three names of ignored entries that are not regenerable, the last path part only, cut
+at 32 characters each (SPEC 15.2). They reach one folder's sheet and ``why`` and nothing else."""
 
 RECENT_SECONDS = 7200.0
 """Rule 9 and the ``recent`` state: anything changed in the last 120 minutes (``wt-gc.sh``)."""
@@ -73,6 +90,19 @@ CACHE_NAMES = ("node_modules", ".next", ".turbo", "coverage", "playwright-report
 """Rule 6's regenerable caches, by an ignored entry's own name (``wt-gc.sh`` lines 55 and 78)."""
 CACHE_SUFFIXES = (".tsbuildinfo",)
 
+REGENERABLE_NAMES = ("dist", "build", ".vercel", ".astro", ".nuxt", ".output", ".svelte-kit", ".cache",
+                     ".parcel-cache", ".vite", ".swc", ".eslintcache", ".pytest_cache", ".mypy_cache",
+                     ".ruff_cache", ".tox", ".gradle", ".dart_tool", "Pods", ".wrangler", ".expo",
+                     "storybook-static", ".nyc_output", ".ipynb_checkpoints", ".venv", "venv", "target", ".temp")
+"""Rule 6 widened (SPEC 15.3): build outputs and tool caches, by an ignored entry's own name, on
+top of :data:`CACHE_NAMES`. Left out on purpose, because they can be work or secrets: ``out``,
+``tmp``, ``logs``, ``*.log``, ``.local``, ``.data``, ``shots``, ``media``, every ``.env*``,
+``.secrets``. Measured on this Mac (``worktree-ignored-names.txt``): ``dist``, ``.vercel`` and
+``.astro`` alone kept 94, 81 and 76 clean worktrees from any offer."""
+REGENERABLE_SUFFIXES = (".egg-info",)
+HUSKY_GENERATED = (".husky", "_")
+"""Every entry under ``.husky/_/`` is husky's generated hook files (SPEC 15.3)."""
+
 GIT_TIMEOUT_SECONDS = 10.0
 """Each git call (SPEC 14.6)."""
 SLICE_SECONDS = 2.0
@@ -83,11 +113,23 @@ ROOT_WALK_SECONDS = 3600.0
 WALK_ENTRY_BUDGET = 200_000
 """The judge's walk of one folder. Past it the walk is incomplete, and an incomplete walk is a
 failed read: the folder is not offered."""
-SIZE_FILES_PER_PASS = 5_000
-"""Entries one pass of a size walk lstats in a :meth:`WorktreeEngine.read_slice`, folders and
-links counted with files (SPEC 14.7: capped per pass); the pass also stops at the slice's end."""
+SIZE_FILES_PER_PASS = 20_000
+"""Entries one call of :meth:`WorktreeEngine.walk_sizes` lstats at most, folders and links
+counted with files (SPEC 14.7: capped per pass); the call also stops at its time budget, which
+is what binds on this Mac (about 4,000 entries a second, ``worktree-tiers.txt``)."""
+SIZE_STEP_SECONDS = 2.0
+SIZE_PERIOD_SECONDS = 10.0
+"""At most 2 s of size walking in any 10 s (SPEC 15.5), paced by the job."""
+SIZE_RECHECK_SECONDS = 86400.0
+"""A size is walked again after 24 hours whatever its key (SPEC 15.5)."""
 OFFER_RECHECK_SECONDS = 600.0
 """How long a slice trusts an offer before judging again; the move always judges again."""
+VERDICT_RECHECK_SECONDS = 21600.0
+"""How long a slice trusts a verdict that offers nothing before judging again: six hours. Every row
+in :data:`JUDGED_STATES` has one now, and each judge walks its whole folder: the first full read on
+this Mac judged 69 rows in 388 s and 214 s of CPU (5 December 2026), so an hourly round would cost
+that every hour. A verdict only sorts a row into its group on screen; the move always judges again,
+and a row whose key or state moves loses its verdict at once."""
 STATE_RECHECK_SECONDS = 3600.0
 """A state reading older than this is read again whatever its key, the oldest first and inside
 the slice budget. The key cannot see an edit to a tracked file in a subfolder (no index write
@@ -156,10 +198,21 @@ class Worktree:
     age_seconds: float | None = None
     """Since the newest change the state reader saw, or ``None`` when it could not tell."""
     size_min: int | None = None
-    """At least this many bytes would be released once the Trash is emptied; offered rows only."""
+    """At least this many bytes would be released once the Trash is emptied; filled for every
+    row the size walk has reached (SPEC 15.5), ``None`` for one it has not (never a zero)."""
     size_partial: bool = False
+    """The figure is from a walk under way, or from before the row's key moved."""
     offered: bool = False
     refusal: str = ""
+    tier: str = ""
+    """One of :data:`WORKTREE_TIERS`, or ``""``: kept, or not judged yet (SPEC 15.2)."""
+    on_branch: bool | None = None
+    """HEAD is on a branch, or a branch or remote ref holds it; ``None`` when not read."""
+    local_count: int = 0
+    """Ignored entries that are not regenerable (SPEC 15.3)."""
+    local_names: tuple[str, ...] = ()
+    """At most three of them, last path part only. For one folder's sheet and ``why`` only:
+    never a log line, a notification or JSON."""
 
 
 @dataclass(frozen=True)
@@ -183,6 +236,19 @@ class WorktreeSnapshot:
     repos_holding: int = 0
     """How many of the ``repos`` searched hold at least one listed worktree. Most repositories a
     source leads to hold none (:func:`repos_phrase`)."""
+    sizes_left: int = 0
+    """Rows whose size is not walked yet, or is due again (SPEC 15.5)."""
+    moving: tuple[int, int] | None = None
+    """``(done, total)`` while a batch moves to the Trash (SPEC 15.4); set by the job."""
+    moving_tier: str = ""
+    """The group of the batch now moving (``safe`` for an ask that keeps 14.5's rule, whose
+    folders are all offered and so all safe); empty when no batch moves or its ask named several.
+    In the data, not the view, so every surface draws the progress under the same group."""
+    last_batch: tuple[str, ...] = ()
+    """The tokens of the last batch the job ran, whatever each folder's outcome: a surface counts
+    what moved by matching them against :attr:`trashed`."""
+    last_batch_tier: str = ""
+    """The group of :attr:`last_batch`, under the same rule as :attr:`moving_tier`."""
 
 
 def repos_phrase(snapshot: Any) -> str:
@@ -206,7 +272,13 @@ class WorktreeVerdict:
     name: str = ""
     offered: bool = False
     refusal: str = ""
+    """``""`` when offered. With a tier, the first rule of the ten that did not hold; with no
+    tier, the reason it is kept (the first line of 15.2's table that keeps it)."""
     checks: tuple[tuple[str, bool | None], ...] = ()
+    tier: str = ""
+    on_branch: bool | None = None
+    local_count: int = 0
+    local_names: tuple[str, ...] = ()
 
     def check(self, rule: str) -> bool | None:
         for code, outcome in self.checks:
@@ -316,6 +388,12 @@ def _inside(child: str, parent: str) -> bool:
     return child == parent or child.startswith(parent.rstrip("/") + "/")
 
 
+TOKEN_RE = re.compile(r"wt:[0-9a-f]{10}")
+"""The shape :func:`token_for` gives: ``wt:`` and ten hex characters. The one copy: the size file
+reader here, the worker's payload check (``app``) and the command line all check tokens with it,
+so a change to :func:`token_for` cannot leave a second pattern refusing every new token."""
+
+
 def token_for(admin: str) -> str:
     return "wt:" + hashlib.sha256(_real(admin).encode("utf-8", "surrogateescape")).hexdigest()[:10]
 
@@ -332,8 +410,67 @@ def _main_checkout(common: str) -> str | None:
 
 
 def _is_cache(entry: str) -> bool:
-    base = os.path.basename(entry.rstrip("/"))
-    return base in CACHE_NAMES or base.endswith(CACHE_SUFFIXES)
+    """Whether an ignored entry (a path relative to the worktree, as ``git status`` prints it) is
+    regenerable (SPEC 14.4 rule 6, widened by 15.3): by its own name, by a suffix, or anywhere
+    under ``.husky/_/``."""
+    parts = [part for part in entry.rstrip("/").split("/") if part]
+    if not parts:
+        return False
+    base = parts[-1]
+    if base in CACHE_NAMES or base in REGENERABLE_NAMES:
+        return True
+    if base.endswith(CACHE_SUFFIXES) or base.endswith(REGENERABLE_SUFFIXES):
+        return True
+    return any(tuple(parts[i:i + 2]) == HUSKY_GENERATED for i in range(len(parts) - 1))
+
+
+def _local_names(entries: Sequence[str]) -> tuple[str, ...]:
+    """At most :data:`LOCAL_NAMES_SHOWN` distinct last path parts, each cut at
+    :data:`LOCAL_NAME_CHARS` characters: enough for a person to know what the folder holds,
+    never a path."""
+    names: list[str] = []
+    for entry in entries:
+        parts = [part for part in entry.rstrip("/").split("/") if part]
+        name = (parts[-1] if parts else "?")[:LOCAL_NAME_CHARS]
+        if name not in names:
+            names.append(name)
+        if len(names) >= LOCAL_NAMES_SHOWN:
+            break
+    return tuple(names)
+
+
+_KEPT_RULES = ("registered", "unlocked", "not_nested", "no_process", "untouched", "same_volume")
+"""Line a of SPEC 15.2's table: a rule here that fails or could not be read keeps the folder."""
+
+
+def _tier_of(checks: Mapping[str, bool | None], *, on_branch: bool | None, ignored_read: bool,
+             local_count: int, locked: bool) -> tuple[str, str]:
+    """``(tier, kept)``: the first line of SPEC 15.2's table that holds. *kept* is the refusal
+    code of the line that keeps the folder when the tier is ``""``, else ``""``.
+
+    a. rule 1, 3, 7, 8, 9 or 10 fails or could not be read: kept;
+    b. rule 4 could not be read (status failed, or a tracked file hides its edits): kept;
+    c. rule 4 fails (uncommitted or untracked files): ``work``;
+    d. whether HEAD is on a branch, or the ignored list, could not be read: kept;
+    e. HEAD on no branch and no branch or remote ref holds it: ``work``;
+    f. some ignored entry is not regenerable: ``local``;
+    g. made by Claude Code: ``safe``; h. anything else: ``yours``."""
+    for rule in _KEPT_RULES:
+        outcome = checks.get(rule)
+        if outcome is not True:
+            return "", _refusal_for(rule, outcome, locked=locked)
+    status = checks.get("status_clean")
+    if status is None:
+        return "", "status_unreadable"
+    if status is False:
+        return "work", ""
+    if on_branch is None or not ignored_read:
+        return "", "status_unreadable"
+    if on_branch is False:
+        return "work", ""
+    if local_count:
+        return "local", ""
+    return ("safe" if checks.get("maker") is True else "yours"), ""
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +642,10 @@ class _SizeWalk:
     files: int = 0
     read_any: bool = False
     done: bool = False
+    looked: int = 0
+    """Every entry lstat'd so far."""
+    key: str = ""
+    """The hashed key of the row it was started for (:meth:`WorktreeEngine._size_key`)."""
 
     def figure(self) -> int | None:
         """At least this many bytes, or ``None`` when files were seen and none could be read
@@ -533,6 +674,7 @@ def _size_step(walk: _SizeWalk, budget_entries: int, lstat: Lstat, deadline: flo
             continue
         path = walk.entries.pop()
         seen += 1
+        walk.looked += 1
         try:
             st = lstat(path)
         except OSError:
@@ -591,8 +733,23 @@ class _Reading:
 
 @dataclass
 class _Offer:
+    """A verdict in hand. *key* is the row's state key and its state: a row whose state moved
+    (clean to changes, say) is judged again even when git's files did not move."""
+
     key: tuple[Any, ...]
     verdict: WorktreeVerdict
+    at: float
+
+
+@dataclass(frozen=True)
+class _SizeRecord:
+    """A finished size walk: what ``worktree_sizes.json`` keeps per token. No path, no name: the
+    key is a hash of the row's key (:meth:`WorktreeEngine._size_key`)."""
+
+    key: str
+    bytes: int | None
+    """``None`` when files were seen and none could be read (not APFS): unknown, never zero."""
+    entries: int
     at: float
 
 
@@ -695,10 +852,17 @@ class WorktreeEngine:
         self._cache: dict[str, _Reading] = {}
         self._offers: dict[str, _Offer] = {}
         self._sizes: dict[str, _SizeWalk] = {}
+        """Size walks under way, by token."""
+        self._size_done: dict[str, _SizeRecord] = {}
+        """Finished size walks, by token (SPEC 15.5); saved by the job."""
         self._trashed: dict[str, _Trashed] = {}
         self._session_dirs: tuple[str, ...] = ()
         self._process_dirs: tuple[str, ...] = ()
         self._in_use: dict[str, str] = {}
+        self._folded: list[tuple[str, str]] = []
+        """Each worktree's folder, real and case-folded, read once per discovery: rule 7 compares a
+        folder with every other one, and every row is judged now (SPEC 15.2), so reading them all
+        again per judge would cost the square of the count."""
         self._app_listed: frozenset[str] = frozenset()
         self._app_leased: frozenset[str] = frozenset()
         self._sources: tuple[str, ...] = ()
@@ -785,10 +949,11 @@ class WorktreeEngine:
                 token = token_for(admin)
                 entries[token] = _Entry(token, admin, path, real_common, repo, os.path.basename(path) or "?")
         self._entries = entries
+        self._folded = sorted((_fold(entry.path), token) for token, entry in entries.items())
         self._commons = {c: c for c in commons}
         self._defaults = {c: self._default_tip(c) for c in commons}
         live = set(entries)
-        for store in (self._cache, self._offers, self._sizes):
+        for store in (self._cache, self._offers, self._sizes, self._size_done):
             for token in [t for t in store if t not in live]:
                 del store[token]
         self._strikes &= live
@@ -1110,10 +1275,8 @@ class WorktreeEngine:
             complete = True
         else:
             complete = False
-        items: list[Worktree] = []
+        rows: dict[str, Worktree] = {}
         unread = 0
-        unjudged = 0
-        forced = False
         for token in sorted(self._entries):
             entry = self._entries[token]
             if token in self._trashed:
@@ -1121,19 +1284,10 @@ class WorktreeEngine:
             item = self._state_of(entry, self._cache.get(token), now)
             if item.evidence == EVIDENCE_NOT_READ:
                 unread += 1
-            if item.state == "merged" and item.maker == "claude_code":
-                # A verdict in hand costs no git call and is applied whatever is left of this
-                # slice, so an offered row does not vanish for one snapshot. A row with none is
-                # judged while the slice has time left, and one per slice even when it has none,
-                # so the judging always ends. Until it has, the read is not complete: "0 may go"
-                # would be a count nobody took.
-                timely = self._monotonic() < deadline or self._offer_current(entry)
-                if timely or not forced:
-                    forced = forced or not timely
-                    item = self._with_offer(entry, item, deadline)
-                else:
-                    unjudged += 1
-            items.append(item)
+            rows[token] = item
+        unjudged = self._apply_verdicts(rows, deadline)
+        sizes_left = self._apply_sizes(rows, now)
+        items = list(rows.values())
         order = {state: i for i, state in enumerate(WORKTREE_STATES)}
         items.sort(key=lambda w: (order.get(w.state, len(order)), w.repo, w.name, w.token))
         notes = list(self._notes)
@@ -1149,45 +1303,211 @@ class WorktreeEngine:
         return WorktreeSnapshot(
             read_at=now, ok=True, repos=len(self._commons), sources=self._sources, items=tuple(items),
             trashed=trashed, partial=bool(unread) or bool(unjudged) or not complete, notes=tuple(notes),
-            repos_holding=len(holding),
+            repos_holding=len(holding), sizes_left=sizes_left,
         )
 
-    def _offer_current(self, entry: _Entry) -> bool:
-        """Whether a verdict for this row is in hand and still good: the same key, taken less
-        than :data:`OFFER_RECHECK_SECONDS` ago. Applying it costs no git call."""
-        offer = self._offers.get(entry.token)
-        return (
-            offer is not None
-            and offer.key == (self._key(entry) or ())
-            and self._clock() - offer.at < OFFER_RECHECK_SECONDS
-        )
+    # -- verdicts for every row that could have a tier (SPEC 15.2) ----------------
 
-    def _with_offer(self, entry: _Entry, item: Worktree, deadline: float) -> Worktree:
-        """A merged, Claude Code-made row is judged in full; the verdict is kept until its key
-        moves or :data:`OFFER_RECHECK_SECONDS` pass. Sizes are walked for offered rows only."""
-        key = self._key(entry) or ()
+    def _apply_verdicts(self, rows: dict[str, Worktree], deadline: float) -> int:
+        """Give every row in :data:`JUDGED_STATES` its verdict; return how many are left
+        without one.
+
+        A verdict in hand for the row's key and state costs no git call and is applied whatever
+        is left of the slice, so an offered row never vanishes for one snapshot; one older than
+        its recheck (:data:`OFFER_RECHECK_SECONDS` for an offered row,
+        :data:`VERDICT_RECHECK_SECONDS` for the rest) is still applied and judged again while
+        the slice has time, the oldest first. A row with none (or whose key or state moved) is
+        judged while the slice has time, the clean ones (merged, unmerged) before the rest, and
+        one per slice even when it has none, so the judging always ends. Until it has, the read
+        is not complete: a group with "0 may go" would be a count nobody took."""
+        keys: dict[str, tuple[Any, ...]] = {}
+        missing: list[tuple[int, str]] = []
+        aged: list[tuple[float, str]] = []
         now = self._clock()
-        offer = self._offers.get(entry.token)
-        if offer is None or offer.key != key or now - offer.at >= OFFER_RECHECK_SECONDS:
-            verdict = self.judge(entry.token)
-            offer = _Offer(key, verdict, now)
-            self._offers[entry.token] = offer
-        verdict = offer.verdict
-        if not verdict.offered:
-            self._sizes.pop(entry.token, None)
-            return _replace(item, offered=False, refusal=verdict.refusal)
-        walk = self._sizes.get(entry.token)
-        if walk is None:
+        for token, item in rows.items():
+            if item.state not in JUDGED_STATES:
+                continue
+            key = (self._key(self._entries[token]) or (), item.state)
+            keys[token] = key
+            offer = self._offers.get(token)
+            if offer is None or not _verdict_stands(offer, key):
+                missing.append((0 if item.state in ("merged", "unmerged") else 1, token))
+                continue
+            rows[token] = _with_verdict(item, offer.verdict)
+            recheck = OFFER_RECHECK_SECONDS if offer.verdict.offered else VERDICT_RECHECK_SECONDS
+            if not 0.0 <= now - offer.at < recheck:
+                aged.append((offer.at, token))
+        unjudged = 0
+        forced = False
+        for _group, token in sorted(missing):
+            timely = self._monotonic() < deadline
+            if timely or not forced:
+                forced = forced or not timely
+                rows[token] = _with_verdict(rows[token], self._judge_and_keep(token, keys[token]))
+            else:
+                unjudged += 1
+        for _at, token in sorted(aged):
+            if self._monotonic() >= deadline:
+                break
+            rows[token] = _with_verdict(rows[token], self._judge_and_keep(token, keys[token]))
+        return unjudged
+
+    def _judge_and_keep(self, token: str, key: tuple[Any, ...]) -> WorktreeVerdict:
+        verdict = self.judge(token)
+        self._offers[token] = _Offer(key, verdict, self._clock())
+        return verdict
+
+    # -- sizes for every row (SPEC 15.5) -----------------------------------------
+
+    def _size_key(self, entry: _Entry | None) -> str | None:
+        """A hash of the parts of the row's key that are about its own folder (admin id, HEAD,
+        index time, folder time): the size file holds this and never a path, a branch or a
+        name. The default branch's tip is left out, since a new commit on main changes no
+        folder. ``None`` when the key cannot be read."""
+        if entry is None:
+            return None
+        key = self._key(entry)
+        if key is None:
+            return None
+        return hashlib.sha256(repr(key[:4]).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+    def _size_due(self, token: str, key: str, now: float) -> bool:
+        rec = self._size_done.get(token)
+        return rec is None or rec.key != key or not 0.0 <= now - rec.at < SIZE_RECHECK_SECONDS
+
+    def _size_queue(self, now: float, only: frozenset[str] | None = None) -> list[str]:
+        """The rows whose size is due, in the order SPEC 15.5 walks them: ``safe``, ``yours``,
+        ``local``, ``work``, then kept rows (and rows with no verdict yet). With *only*, just the
+        rows whose token is in it."""
+        rank = {tier: i for i, tier in enumerate(WORKTREE_TIERS)}
+        queue: list[tuple[int, str]] = []
+        for token in sorted(self._entries):
+            if only is not None and token not in only:
+                continue
+            entry = self._entries[token]
+            if token in self._trashed or not os.path.lexists(entry.path):
+                continue
+            key = self._size_key(entry)
+            if key is None or not self._size_due(token, key, now):
+                continue
+            offer = self._offers.get(token)
+            tier = offer.verdict.tier if offer is not None else ""
+            queue.append((rank.get(tier, len(rank)), token))
+        return [token for _rank, token in sorted(queue)]
+
+    def walk_sizes(self, budget_seconds: float = SIZE_STEP_SECONDS, *,
+                   tokens: Iterable[str] | None = None) -> int:
+        """Walk sizes for *budget_seconds* at most, in the order of :meth:`_size_queue`, and
+        return how many rows are still due (of *tokens* alone when given: the command line
+        sizes only the group it is about to move). A walk resumes where it stopped; one whose
+        row's key moved starts again. The job paces the calls (at most 2 s in any 10 s, none
+        while the Mac's answer for memory is no); this only keeps inside the budget it is given
+        and the per-call entry cap.
+
+        The count is the queue this call started from less the walks it finished, with no
+        second pass over every row after the budget is spent (a HEAD read, two stats and a hash
+        each): :meth:`read_slice` counts the due rows again anyway."""
+        deadline = self._monotonic() + max(0.0, float(budget_seconds))
+        now = self._clock()
+        entries_left = self._size_budget
+        only = None if tokens is None else frozenset(t for t in tokens if isinstance(t, str))
+        queue = self._size_queue(now, only)
+        finished = 0
+        for token in queue:
+            if self._monotonic() >= deadline or entries_left <= 0:
+                break
+            entry = self._entries[token]
+            key = self._size_key(entry)
+            if key is None:
+                finished += 1  # its key is gone since the queue was made: not due any more
+                continue
+            walk = self._sizes.get(token)
+            if walk is None or walk.key != key:
+                try:
+                    st = self._lstat(entry.path)
+                except OSError:
+                    continue
+                if not stat_mod.S_ISDIR(st.st_mode):
+                    # A link or a file where the folder was: nothing of its own to measure.
+                    self._sizes.pop(token, None)
+                    self._size_done[token] = _SizeRecord(key, None, 0, now)
+                    finished += 1
+                    continue
+                walk = _SizeWalk([entry.path], st.st_dev, key=key)
+                self._sizes[token] = walk
+            before = walk.looked
+            _size_step(walk, entries_left, self._lstat, deadline, self._monotonic)
+            entries_left -= walk.looked - before
+            if walk.done:
+                figure = walk.figure() if _getattrlist() else None
+                self._size_done[token] = _SizeRecord(key, figure, walk.looked, now)
+                del self._sizes[token]
+                finished += 1
+        return len(queue) - finished
+
+    def _apply_sizes(self, rows: dict[str, Worktree], now: float) -> int:
+        """Put the size each row has on it and return how many are due. A finished walk for the
+        row's key is the figure; a walk under way gives its figure so far, marked partial; a
+        finished walk for an older key is shown, marked partial, until the new one ends. A row
+        the walk has not reached keeps ``None``: unknown, never zero."""
+        left = 0
+        for token, item in rows.items():
+            entry = self._entries[token]
+            if not os.path.lexists(entry.path):
+                continue
+            key = self._size_key(entry)
+            if key is None:
+                continue
+            if self._size_due(token, key, now):
+                left += 1
+            rec = self._size_done.get(token)
+            walk = self._sizes.get(token)
+            if rec is not None and rec.key == key:
+                rows[token] = _replace(item, size_min=rec.bytes, size_partial=False)
+            elif walk is not None and walk.key == key:
+                figure = walk.figure() if _getattrlist() else None
+                rows[token] = _replace(item, size_min=figure, size_partial=True)
+            elif rec is not None:
+                rows[token] = _replace(item, size_min=rec.bytes, size_partial=True)
+        return left
+
+    def export_sizes(self) -> dict[str, dict[str, Any]]:
+        """The finished walks, for ``worktree_sizes.json``: per token its hashed key, bytes,
+        entries and when. No path, no name, no branch."""
+        return {token: {"key": rec.key, "bytes": rec.bytes, "entries": rec.entries, "at": rec.at}
+                for token, rec in sorted(self._size_done.items())}
+
+    def import_sizes(self, rows: Any) -> int:
+        """Adopt what :meth:`export_sizes` gave, from the file of an earlier run. A row that is
+        not one (a wrong type, a token or key of another shape, a negative figure) is dropped;
+        a token this engine already measured keeps its own. Returns how many were adopted.
+        Never raises: a broken file is a size not read yet."""
+        adopted = 0
+        try:
+            pairs = list(rows.items()) if isinstance(rows, Mapping) else []
+        except Exception:  # noqa: BLE001 - see the docstring
+            return 0
+        for token, row in pairs:
             try:
-                dev = self._lstat(entry.path).st_dev
-            except OSError:
-                return _replace(item, offered=True)
-            walk = _SizeWalk([entry.path], dev)
-            self._sizes[entry.token] = walk
-        if not walk.done and self._monotonic() < deadline:
-            _size_step(walk, self._size_budget, self._lstat, deadline, self._monotonic)
-        size = walk.figure() if _getattrlist() else None
-        return _replace(item, offered=True, size_min=size, size_partial=not walk.done)
+                if not (isinstance(token, str) and TOKEN_RE.fullmatch(token) and isinstance(row, Mapping)):
+                    continue
+                key, size, entries, at = row.get("key"), row.get("bytes"), row.get("entries"), row.get("at")
+                if not (isinstance(key, str) and _SIZE_KEY_RE.fullmatch(key)):
+                    continue
+                if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 0):
+                    continue
+                if isinstance(entries, bool) or not isinstance(entries, int) or entries < 0:
+                    continue
+                if isinstance(at, bool) or not isinstance(at, (int, float)) or not at == at or at in (
+                        float("inf"), float("-inf")):
+                    continue
+                if token in self._size_done:
+                    continue
+                self._size_done[token] = _SizeRecord(key, size, entries, float(at))
+                adopted += 1
+            except Exception:  # noqa: BLE001 - see the docstring
+                continue
+        return adopted
 
     # -- the rule for the Trash ---------------------------------------------
 
@@ -1265,12 +1585,18 @@ class WorktreeEngine:
         if default:
             ancestor = self._git(["merge-base", "--is-ancestor", "HEAD", default], entry.path)
             checks["merged"] = None if ancestor is None or ancestor[0] not in (0, 1) else ancestor[0] == 0
-        # 6. every ignored entry is a cache.
+        # Whether HEAD is on a branch (SPEC 15.2, lines d and e): read fresh, never from the state
+        # reader. Detached, it still counts when a branch or a remote ref holds its commit.
+        on_branch = self._on_branch(entry)
+        # 6. every ignored entry is regenerable (15.3); the others are counted and three named.
         ignored = self._git(["status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all"],
                             entry.path)
-        if ignored is not None and ignored[0] == 0:
+        ignored_read = ignored is not None and ignored[0] == 0
+        local: list[str] = []
+        if ignored_read:
             names = [part[3:] for part in ignored[1].split("\0") if part.startswith("!! ")]
-            checks["ignored_caches"] = all(_is_cache(name) for name in names)
+            local = [name for name in names if not _is_cache(name)]
+            checks["ignored_caches"] = not local
         # 7 and 9: one walk of the whole folder, nothing skipped.
         nested, newest = self._walk_folder(entry, folder_st.st_dev)
         checks["not_nested"] = nested
@@ -1294,9 +1620,13 @@ class WorktreeEngine:
         if dirs is not None:
             checks["no_process"] = not any(_inside(_fold(d), mine) for d in (*dirs, *self._session_dirs))
 
+        tier, kept = _tier_of(checks, on_branch=on_branch, ignored_read=ignored_read, local_count=len(local),
+                              locked=locked)
         refusal = ""
         if panel_blind:
             refusal = "panel_blind"
+        elif not tier:
+            refusal = kept  # why it is kept, not the first of the ten (rule 2 keeps nothing now)
         else:
             for rule in TRASH_RULES:
                 outcome = checks[rule]
@@ -1304,7 +1634,24 @@ class WorktreeEngine:
                     continue
                 refusal = _refusal_for(rule, outcome, locked=locked)
                 break
-        return _verdict(token, entry, checks, refusal)
+        return _verdict(token, entry, checks, refusal, tier="" if panel_blind else tier, on_branch=on_branch,
+                        local_count=len(local), local_names=_local_names(local))
+
+    def _on_branch(self, entry: _Entry) -> bool | None:
+        """``True`` when HEAD is on a branch (``git symbolic-ref -q HEAD`` exits 0), or is
+        detached at a commit that a branch or a remote ref holds; ``False`` when detached and
+        none does, so only this folder's registration keeps its commits; ``None`` when either
+        read failed. Tags do not count (SPEC 15.2 names branches and remote refs)."""
+        head = self._git(["symbolic-ref", "-q", "HEAD"], entry.path)
+        if head is None or head[0] not in (0, 1):
+            return None
+        if head[0] == 0:
+            return True
+        refs = self._git(["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)",
+                          "refs/heads", "refs/remotes"], entry.path)
+        if refs is None or refs[0] != 0:
+            return None
+        return bool(refs[1].strip())
 
     def _hidden_edits(self, entry: _Entry) -> bool | None:
         """Whether a tracked file is flagged assume-unchanged or skip-worktree. Git status
@@ -1350,8 +1697,14 @@ class WorktreeEngine:
         budget. Nested is a second ``.git`` anywhere below, a folder on another device (a
         mount point), or another registered worktree's folder at or under this one."""
         top = _fold(entry.path)
-        others = [_fold(e.path) for t, e in self._entries.items() if t != entry.token]
-        nested = not any(_inside(other, top) for other in others)
+        nested = True
+        # Sorted, every folder at or under *top* starts with it and sits from its place onwards.
+        for folded, other in self._folded[bisect.bisect_left(self._folded, (top, "")):]:
+            if not folded.startswith(top):
+                break
+            if other != entry.token and _inside(folded, top):
+                nested = False
+                break
         newest = 0.0
         seen = 0
         stack = [entry.path]
@@ -1443,6 +1796,7 @@ class WorktreeEngine:
         self._cache.pop(token, None)
         self._offers.pop(token, None)
         self._sizes.pop(token, None)
+        self._size_done.pop(token, None)
 
     def trashed_place(self, token: str) -> tuple[str, str, str] | None:
         """``(where it landed, its old place, its admin folder)`` for Put back, or ``None``."""
@@ -1520,7 +1874,11 @@ def _refusal_for(rule: str, outcome: bool | None, *, locked: bool) -> str:
     return "not_a_worktree"
 
 
-def _verdict(token: str, entry: _Entry | None, checks: Mapping[str, bool | None], refusal: str) -> WorktreeVerdict:
+def _verdict(token: str, entry: _Entry | None, checks: Mapping[str, bool | None], refusal: str, *,
+             tier: str = "", on_branch: bool | None = None, local_count: int = 0,
+             local_names: tuple[str, ...] = ()) -> WorktreeVerdict:
+    """The verdict. An offered one is always ``safe``: all ten rules hold means made by Claude
+    Code, clean, on a branch (main holds it) and only caches among its ignored files."""
     ordered = tuple((rule, checks.get(rule)) for rule in TRASH_RULES)
     offered = not refusal and all(outcome is True for _, outcome in ordered)
     return WorktreeVerdict(
@@ -1530,8 +1888,39 @@ def _verdict(token: str, entry: _Entry | None, checks: Mapping[str, bool | None]
         offered=offered,
         refusal="" if offered else (refusal or "status_unreadable"),
         checks=ordered,
+        tier=tier if tier in WORKTREE_TIERS else "",
+        on_branch=on_branch,
+        local_count=int(local_count),
+        local_names=tuple(local_names),
     )
 
 
 def _replace(item: Worktree, **changes: Any) -> Worktree:
     return replace(item, **changes)
+
+
+def _verdict_stands(offer: _Offer, key: tuple[Any, ...]) -> bool:
+    """Whether a verdict in hand still stands for a row whose key and state are now *key*
+    (``(WorktreeEngine._key(...) or (), state)``).
+
+    An offered verdict needs the whole key: rule 5 reads the default branch's tip, the key's
+    last part. One that offers nothing leaves the tip out, as ``_size_key`` does: its tier never
+    reads the tip (``_tier_of``), so a commit or a fetch that moves main must not judge every such
+    row of that repository again (a judge walks the whole folder, about 5.6 s a row on this Mac).
+    A branch the new tip now holds still gets judged at once: its state moves from ``unmerged``
+    to ``merged``, and the state is part of *key*."""
+    if offer.verdict.offered:
+        return offer.key == key
+    (old, old_state), (new, new_state) = offer.key, key
+    return old_state == new_state and tuple(old)[:4] == tuple(new)[:4]
+
+
+def _with_verdict(item: Worktree, verdict: WorktreeVerdict) -> Worktree:
+    """A row with what its verdict says: the offer, the refusal and the tier (SPEC 15.2)."""
+    return replace(item, offered=verdict.offered, refusal=verdict.refusal, tier=verdict.tier,
+                   on_branch=verdict.on_branch, local_count=verdict.local_count,
+                   local_names=verdict.local_names)
+
+
+_SIZE_KEY_RE = re.compile(r"[0-9a-f]{16}")
+"""The shape :meth:`WorktreeEngine._size_key` gives."""

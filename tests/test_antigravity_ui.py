@@ -5,7 +5,7 @@ Covers:
   1. `themes/__init__.py`: `ThemeActions` defaulted callbacks
      (`open_antigravity_app`, `refresh_antigravity`, `set_autoswitch_strategy`).
   2. `themes/belkins.py`:
-     - Weighted 7-tab bar at `W = 360.0` (`bar_w = 336.0 pt`), `sum(_TAB_WIDTHS) == 336.0`,
+     - Spacious 5-tab primary bar at `W = 360.0` (`bar_w = 336.0 pt`), `sum(_TAB_WIDTHS) == 336.0`,
        exact `on_click_x` hit-testing for `"antigravity"` (`AGY`) and every tab,
        zero tab label truncation/overlap, and Gemini Sapphire-Blue palette roles.
      - Dark (DarkAqua) & Light (Aqua) AppKit rendering across all 7 tabs
@@ -479,24 +479,26 @@ def _full_snapshot(
 # ---------------------------------------------------------------------------
 
 
-def test_theme_actions_defaults_and_weighted_7_tab_bar() -> None:
+def test_theme_actions_defaults_and_spacious_5_tab_bar() -> None:
     acts = ThemeActions()
     assert callable(acts.open_antigravity_app) and acts.open_antigravity_app() is None
     assert callable(acts.refresh_antigravity) and acts.refresh_antigravity() is None
     assert callable(acts.set_autoswitch_strategy) and acts.set_autoswitch_strategy("weekly-first") is None
 
-    assert len(belkins_theme.TABS) == 8
-    assert belkins_theme.TABS == (
+    # 5 spacious primary tabs; Evo/Vault/Settings stay reachable views (header pills / dock gear)
+    assert len(belkins_theme.TABS) == 5
+    assert belkins_theme.TABS == belkins_theme.PRIMARY_TABS == (
         ("party", "Hub"),
-        ("mac", "Mac"),
         ("claude", "Claude"),
         ("codex", "Codex"),
+        ("mac", "Mac"),
         ("antigravity", "AGY"),
-        ("dex", "Evo"),
-        ("shop", "Vault"),
-        ("config", "Settings"),
     )
-    assert belkins_theme._TAB_WIDTHS == (36.0, 36.0, 50.0, 46.0, 37.0, 33.0, 41.0, 57.0)
+    assert [t for t, _ in belkins_theme.ALL_TABS] == [
+        "party", "claude", "codex", "mac", "antigravity", "dex", "shop", "config",
+    ]
+    assert belkins_theme._TAB_WIDTHS == (58.0, 74.0, 70.0, 62.0, 72.0)
+    assert min(belkins_theme._TAB_WIDTHS) >= 58.0
     assert sum(belkins_theme._TAB_WIDTHS) == 336.0
     assert sum(belkins_theme._TAB_WIDTHS) == card_base.W - 2.0 * belkins_theme.CARD_X
     assert belkins_theme._TAB_ICONS["antigravity"] == "atom"
@@ -507,33 +509,38 @@ def test_theme_actions_defaults_and_weighted_7_tab_bar() -> None:
         tab_bar = belkins_theme._tab_bar_block(3, 2)
         assert callable(tab_bar.on_click_x)
         bounds = belkins_theme._tab_bounds()
-        assert len(bounds) == 8
+        assert len(bounds) == 5
 
-        # Exact AGY span: 12 + 36 + 36 + 50 + 46 = 180.0 .. 217.0
+        # Exact AGY span: 12 + 58 + 74 + 70 + 62 = 276.0 .. 348.0
         agy_bound = next(b for b in bounds if b[0] == "antigravity")
-        assert agy_bound == ("antigravity", "AGY", 180.0, 217.0), agy_bound
+        assert agy_bound == ("antigravity", "AGY", 276.0, 348.0), agy_bound
 
         # Hit-test midpoint & boundaries of every tab
         for tid, _lbl, x0, x1 in bounds:
             tab_bar.on_click_x((x0 + x1) / 2.0)
             assert belkins_theme.get_active_tab() == tid, (tid, x0, x1)
 
-        tab_bar.on_click_x(179.5)
-        assert belkins_theme.get_active_tab() == "codex"
-        tab_bar.on_click_x(180.5)
+        tab_bar.on_click_x(275.5)
+        assert belkins_theme.get_active_tab() == "mac"
+        tab_bar.on_click_x(276.5)
         assert belkins_theme.get_active_tab() == "antigravity"
-        tab_bar.on_click_x(216.5)
+        tab_bar.on_click_x(347.5)
         assert belkins_theme.get_active_tab() == "antigravity"
-        tab_bar.on_click_x(217.5)
-        assert belkins_theme.get_active_tab() == "dex"
 
-        # Paint tab bar and verify ZERO label truncation on any of the 8 tabs!
+        # Every one of the 8 view ids still routes through set_active_tab
+        for tid, _lbl in belkins_theme.ALL_TABS:
+            belkins_theme.set_active_tab(tid)
+            assert belkins_theme.get_active_tab() == tid
+
+        # Paint tab bar and verify ZERO label truncation on any of the 5 tabs!
         rec = _paint_blocks([tab_bar])
         expected_labels = [lbl for _, lbl in belkins_theme.TABS]
         for lbl in expected_labels:
             matches = [fitted for orig, fitted in rec.fitted_texts if orig == lbl]
             assert matches, f"tab label {lbl!r} was not painted"
             assert all(f == lbl and "…" not in f for f in matches), (lbl, matches)
+        for gone in ("Evo", "Vault", "Settings"):
+            assert not any(orig == gone for orig, _f in rec.fitted_texts), gone
     finally:
         belkins_theme.set_active_tab(orig_tab)
 
@@ -541,6 +548,34 @@ def test_theme_actions_defaults_and_weighted_7_tab_bar() -> None:
 # ---------------------------------------------------------------------------
 # 2. All 7 Tabs Dark & Light Rendering + AGY Tab Deep Checks
 # ---------------------------------------------------------------------------
+
+
+def _every_view() -> list[tuple[str, Any]]:
+    """``(label, show)`` for every view the panel can draw: each id in ``ALL_TABS`` (the 5 bar tabs,
+    Evo and Vault behind the header pills, Settings behind the dock gear) and each subtab of the
+    views that have them. ``show()`` makes that view the active one."""
+
+    def at(tab: str, setter: Any = None, sub: str | None = None) -> Any:
+        def show() -> None:
+            if setter is not None:
+                setter(sub)
+            belkins_theme.set_active_tab(tab)
+        return show
+
+    subs: dict[str, tuple[Any, tuple[str, ...]]] = {
+        "dex": (belkins_theme.set_dex_subtab, ("pokedex", "trophies")),
+        "shop": (belkins_theme.set_shop_subtab, ("gear", "style")),
+        "config": (belkins_theme.set_cfg_subtab, ("display", "engine")),
+        "antigravity": (belkins_theme.set_agy_subtab, ("gemini", "all")),
+    }
+    out: list[tuple[str, Any]] = []
+    for tid, _lbl in belkins_theme.ALL_TABS:
+        if tid in subs:
+            setter, names = subs[tid]
+            out.extend((f"{tid}/{name}", at(tid, setter, name)) for name in names)
+        else:
+            out.append((tid, at(tid)))
+    return out
 
 
 def test_all_7_tabs_dark_light_and_antigravity_tab_features() -> None:
@@ -582,13 +617,18 @@ def test_all_7_tabs_dark_light_and_antigravity_tab_features() -> None:
             keys = [b.key for b in blocks]
             assert len(keys) == len(set(keys)), f"duplicate keys: {keys}"
 
-            # Render all 7 tabs in both Obsidian Dark & Pearl Alabaster Light
-            for tid, _lbl in belkins_theme.TABS:
-                belkins_theme.set_active_tab(tid)
+            # Render EVERY view, not only the 5 bar tabs: Evo and Vault still open from the header
+            # pills and Settings from the dock gear (review SHOULD 14), each with its subtabs.
+            views = _every_view()
+            assert len(belkins_theme.ALL_TABS) == 8, belkins_theme.ALL_TABS
+            assert {"dex/pokedex", "dex/trophies", "shop/gear", "shop/style", "config/display",
+                    "config/engine", "antigravity/all"} <= {lbl for lbl, _ in views}, views
+            for label, show in views:
+                show()
                 vis = [b for b in blocks if b.is_visible is None or b.is_visible()]
-                assert vis, f"no visible blocks on tab {tid}"
+                assert vis, f"no visible blocks on view {label}"
                 rec = _paint_blocks(vis)
-                assert rec.texts, f"no text painted on tab {tid}"
+                assert rec.texts, f"no text painted on view {label}"
 
             if card_base.available():
                 from AppKit import (
@@ -602,8 +642,8 @@ def test_all_7_tabs_dark_light_and_antigravity_tab_features() -> None:
                 try:
                     for app_name in (NSAppearanceNameDarkAqua, NSAppearanceNameAqua):
                         NSAppearance.setCurrentAppearance_(NSAppearance.appearanceNamed_(app_name))
-                        for tid, _lbl in belkins_theme.TABS:
-                            belkins_theme.set_active_tab(tid)
+                        for _label, show in views:
+                            show()
                             vis = [b for b in blocks if b.is_visible is None or b.is_visible()]
                             for blk in vis:
                                 img = NSImage.alloc().initWithSize_((card_base.W, max(1.0, blk.height)))
@@ -614,6 +654,11 @@ def test_all_7_tabs_dark_light_and_antigravity_tab_features() -> None:
                                     img.unlockFocus()
                 finally:
                     NSAppearance.setCurrentAppearance_(prev_app)
+
+            # The sweep leaves each view on its last subtab; put the defaults back.
+            belkins_theme.set_cfg_subtab("display")
+            belkins_theme.set_dex_subtab("pokedex")
+            belkins_theme.set_shop_subtab("gear")
 
             # Deep check on `antigravity` tab (`gemini` subtab)
             belkins_theme.set_active_tab("antigravity")
@@ -1031,7 +1076,7 @@ def test_copy_text_and_open_antigravity_use_spawn_run() -> None:
 
 def main() -> int:
     tests = [
-        test_theme_actions_defaults_and_weighted_7_tab_bar,
+        test_theme_actions_defaults_and_spacious_5_tab_bar,
         test_all_7_tabs_dark_light_and_antigravity_tab_features,
         test_hub_antigravity_strip_views_click_and_disabled,
         test_settings_tab_agy_toggle_plan_and_strategy,

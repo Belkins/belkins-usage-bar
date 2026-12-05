@@ -261,7 +261,7 @@ def test_the_list_leads_with_what_could_be_lost_then_what_may_go() -> None:
     assert "7 worktrees in 1 repository" in out, out
     assert "(partial)" not in out, out
     assert "Looked in: live sessions' folders. A repository none of these lead to is not counted." in out, out
-    lost, may_go, rest = out.index("Could be lost"), out.index("May go to the Trash (1)"), out.index("The rest")
+    lost, may_go, rest = out.index("Could be lost"), out.index("May go to the Trash, by group (6)"), out.index("The rest")
     assert lost < may_go < rest, out
     head = out[lost:may_go]
     assert re.search(r"commits only this folder holds\s+1\s+oldest 3 h", head), head
@@ -274,22 +274,31 @@ def test_the_list_leads_with_what_could_be_lost_then_what_may_go() -> None:
     assert re.search(r"orbit / detached\s+Claude Code\s+1 commit on no branch: only this folder holds them", head), head
     assert re.search(r"orbit / dirty\s+Claude Code\s+1 uncommitted or untracked", head), head
     assert re.search(r"orbit / ahead\s+Claude Code\s+1 commit not in main", head), head
-    offered = out[may_go:rest]
-    assert "orbit / done" in offered and f"bswap worktrees trash {_fx().tok['done']}" in offered, offered
-    assert "released when you empty the Trash, possibly less" in offered and "at least" in offered, offered
+    # SPEC 15.2 and 15.4: the groups by tier, in their order, each with its count and figure.
+    groups = out[may_go:rest]
+    order = [groups.index("Safe: made by Claude Code"), groups.index("Yours: made by you or another tool, otherwise as safe (1)"),
+             groups.index("Holds ignored files that are not caches (1)"),
+             groups.index("Holds work only that folder has (one folder at a time) (2)")]
+    assert order == sorted(order), groups
+    safe = groups[order[0]:order[1]]
+    assert "(2)" in safe.splitlines()[0] and "orbit / done" in safe and "orbit / ahead" in safe, safe
+    assert f"bswap worktrees trash {_fx().tok['done']}" in safe and "at least" in safe.splitlines()[0], safe
+    assert re.search(r"orbit / hand\s+you, or unknown\s+clean, merged into main", groups[order[1]:order[2]]), groups
+    assert "orbit / secret" in groups[order[2]:order[3]], groups
+    assert "orbit / dirty" in groups[order[3]:] and "orbit / detached" in groups[order[3]:], groups
+    assert "trash --tier safe|yours|local" in groups, groups
     assert "frees" not in out.lower(), out
+    # In "Could be lost" a row that may move says its group, never "kept".
+    assert f"group: safe · {_fx().tok['ahead']}" in head, head
     tail = out[rest:]
-    assert re.search(r"orbit / hand\s+you, or unknown\s+clean, merged into main", tail), tail
-    assert "kept: Only worktrees Claude Code made can go to the Trash from here." in tail, tail
-    assert "kept: It holds ignored files that are not caches: they could be secrets or work." in tail, tail
     assert "Locked (1)" in tail and "orbit / locked" in tail, tail
-    assert "orbit / done" not in tail, "an offered folder was listed twice"
+    assert "orbit / done" not in tail and "orbit / hand" not in tail, "a folder with a group was listed as kept"
 
 
 EXPECTED_JSON_KEYS = ["schema", "ok", "read_at", "partial", "repos", "repos_holding", "sources", "total", "counts", "rows",
-                      "notes"]
+                      "notes", "sizes_left", "moving"]
 EXPECTED_ROW_KEYS = ["token", "repo", "name", "maker", "state", "evidence", "age_seconds", "size_min",
-                     "size_partial", "offered", "refusal"]
+                     "size_partial", "offered", "refusal", "tier", "on_branch", "local_count"]
 EXPECTED_STATES = ["in_use", "leased", "locked", "recent", "changes", "only_here", "unmerged", "merged",
                    "gone", "unknown"]
 
@@ -320,12 +329,17 @@ def test_the_json_keys_one_by_one() -> None:
     assert (done["offered"], done["refusal"]) == (True, ""), done
     assert isinstance(done["size_min"], int) and done["size_min"] >= 0 and done["size_partial"] in (True, False), done
     assert isinstance(done["age_seconds"], float) and 3 * 3600 - 600 < done["age_seconds"] < 3 * 3600 + 600, done
-    # Only a merged row Claude Code made is judged while listing; the JSON carries the engine's
-    # refusal as it is and adds none of its own.
-    assert (rows["hand"]["maker"], rows["hand"]["offered"], rows["hand"]["refusal"]) == ("unknown", False, ""), rows["hand"]
-    assert rows["secret"]["refusal"] == "ignored_files", rows["secret"]
-    assert (rows["ahead"]["state"], rows["ahead"]["size_min"]) == ("unmerged", None), rows["ahead"]
-    assert rows["locked"]["evidence"] == "locked", rows["locked"]
+    # Every row that could have a tier is judged while listing (SPEC 15.2); the JSON carries the
+    # engine's refusal and tier as they are and adds none of its own.
+    assert (rows["hand"]["maker"], rows["hand"]["offered"], rows["hand"]["refusal"], rows["hand"]["tier"]) == (
+        "unknown", False, "maker", "yours"), rows["hand"]
+    assert (rows["secret"]["refusal"], rows["secret"]["tier"], rows["secret"]["local_count"]) == (
+        "ignored_files", "local", 1), rows["secret"]
+    assert (rows["ahead"]["state"], rows["ahead"]["tier"], rows["ahead"]["on_branch"]) == ("unmerged", "safe", True)
+    assert (rows["detached"]["tier"], rows["detached"]["on_branch"]) == ("work", False), rows["detached"]
+    assert (rows["locked"]["evidence"], rows["locked"]["tier"], rows["locked"]["on_branch"]) == ("locked", "", None)
+    assert isinstance(doc["sizes_left"], int) and doc["moving"] is None, (doc["sizes_left"], doc["moving"])
+    assert "local_names" not in res.out, "the names of ignored files reached the JSON"
 
     # The real factory under the test flag reads nothing: the process table and the fleet are
     # replaced by sentinels that raise, so a factory that went on would say so, not read this Mac.
@@ -414,6 +428,173 @@ def test_the_read_is_bounded_by_default_and_all_reads_to_the_end() -> None:
     progress = [line for line in res.err.splitlines() if line.startswith("worktrees: ")]
     assert 12 <= len(progress) <= 16, res.err
     assert progress[0].startswith("worktrees: ") and " of 40 read, " in progress[0], progress[0]
+
+
+class _SizingEngine:
+    """States read in one slice; sizes that never finish: each walk takes its whole budget on the
+    command's clock and leaves every row due (a cold engine over many large worktrees)."""
+
+    TIERS = ("safe", "safe", "work", "yours", "")
+
+    def __init__(self, clock: list[float]) -> None:
+        self.clock = clock
+        self.walks: list[tuple[float, tuple[str, ...] | None]] = []
+        self.slices = 0
+        self.items = tuple(
+            worktrees.Worktree(token=f"wt:{n:010x}", repo="orbit", name=f"lane-{n}", maker="claude_code",
+                               state="merged", evidence="clean, merged into main (as of the last fetch)", tier=tier)
+            for n, tier in enumerate(self.TIERS)
+        )
+
+    def read_slice(self, budget: float) -> worktrees.WorktreeSnapshot:
+        self.slices += 1
+        self.clock[0] += min(budget, 0.5)
+        return worktrees.WorktreeSnapshot(read_at=1.0, repos=1, sources=("processes",), items=self.items,
+                                          sizes_left=len(self.items))
+
+    def walk_sizes(self, budget: float, *, tokens: Any = None) -> int:
+        self.walks.append((budget, None if tokens is None else tuple(tokens)))
+        self.clock[0] += budget
+        return len(self.items) if tokens is None else len(tuple(tokens))
+
+
+def test_the_size_walk_never_holds_a_command_past_its_wait() -> None:
+    """15.5's sizes are a nicety; the question in front of a move is not. A cold run walking every
+    worktree's whole tree at about 4,000 entries a second would sit silent for minutes before
+    `trash --tier` asks, and `--all` reads states to the end, not sizes. So the walk stops at the
+    read's own bound: 20 s by default, and 20 s past the states when the read has no bound."""
+    clock = [0.0]
+    eng = _SizingEngine(clock)
+    snap, spent = bswap_cli._worktrees_read(eng, None, monotonic=lambda: clock[0])
+    assert snap.ok and not snap.partial
+    assert 20.0 <= clock[0] <= 23.0 and spent <= 23.0, (clock[0], [b for b, _t in eng.walks])
+    assert max(b for b, _t in eng.walks) <= 2.0, eng.walks
+
+    clock[0] = 0.0
+    eng = _SizingEngine(clock)
+    bswap_cli._worktrees_read(eng, 20.0, monotonic=lambda: clock[0])
+    assert clock[0] <= 20.5, clock[0]
+
+
+def test_the_closing_slice_after_the_walk_has_a_real_budget() -> None:
+    """A slice with no budget reads nothing, and the engine calls such a read partial: after a
+    walk that used the whole wait, a closing slice of max(0, limit - spent) seconds printed
+    'partial read' for a read that was complete (the re-read of 5 Dec 2026). The closing slice
+    always gets the slice's own bound."""
+
+    class _ZeroIsPartial(_SizingEngine):
+        def read_slice(self, budget: float) -> worktrees.WorktreeSnapshot:
+            snap = super().read_slice(budget)
+            if budget <= 0.0:
+                from dataclasses import replace
+                return replace(snap, partial=True)
+            return snap
+
+    clock = [0.0]
+    eng = _ZeroIsPartial(clock)
+    snap, _spent = bswap_cli._worktrees_read(eng, 20.0, monotonic=lambda: clock[0])
+    assert not snap.partial, "a complete read was called partial by a closing slice with no budget"
+
+
+def test_trash_tier_walks_only_the_group_it_is_about_to_move() -> None:
+    """Only the chosen group's sizes are printed above its question; walking the other groups'
+    trees first spends the person's wait on figures nobody is shown."""
+    clock = [0.0]
+    eng = _SizingEngine(clock)
+    bswap_cli._worktrees_read(eng, None, monotonic=lambda: clock[0], size_tier="safe")
+    safe = tuple(w.token for w in eng.items if w.tier == "safe")
+    assert len(safe) == 2 and eng.walks and all(tokens == safe for _b, tokens in eng.walks), eng.walks
+    assert eng.slices >= 2, "the walked sizes never reached the rows: no slice after the walk"
+    # The command itself asks for its group's sizes only (a walk that finishes, so no real wait).
+    eng = _SizingEngine([0.0])
+    eng.walk_sizes = lambda budget, *, tokens=None: (eng.walks.append((budget, tokens and tuple(tokens))), 0)[1]  # type: ignore[method-assign]
+    res = _run(["trash", "--tier", "safe"], engine_factory=lambda: eng, trasher=_Trasher(), answers=("n",))
+    assert res.rc == 1 and "Move these 2 to the Trash? [y/N] " in res.prompts, (res.out, res.err)
+    assert [tokens for _b, tokens in eng.walks] == [safe], eng.walks
+    assert "size: —" in res.out and "0 B" not in res.out, res.out  # unsized rows: a dash, never 0 B
+
+
+def test_the_command_starts_from_the_sizes_the_panel_measured() -> None:
+    """The panel's job keeps worktree_sizes.json in the data home; a command that ignored it would
+    walk every tree the panel already measured. It is read only: the command writes nothing there,
+    and a missing or broken file is sizes not walked yet, never a failed command."""
+    home = Path(tempfile.mkdtemp(prefix="wtcli-home-")).resolve()
+
+    class _Taker:
+        def __init__(self) -> None:
+            self.got: list[Any] = []
+
+        def import_sizes(self, rows: Any) -> int:
+            self.got.append(rows)
+            return len(rows)
+
+    try:
+        taker = _Taker()
+        assert bswap_cli._worktrees_load_sizes(taker, home) is False and taker.got == []  # no file yet
+        rows = {"wt:00000000aa": {"key": "0123456789abcdef", "bytes": 10, "entries": 1, "at": 5.0}}
+        path = home / "worktree_sizes.json"
+        path.write_text(json.dumps({"schema": "cc-usage.worktree-sizes/1", "rows": rows}), encoding="utf-8")
+        before = path.stat().st_mtime_ns
+        assert bswap_cli._worktrees_load_sizes(taker, home) is True and taker.got == [rows], taker.got
+        assert path.stat().st_mtime_ns == before and sorted(p.name for p in home.iterdir()) == ["worktree_sizes.json"]
+        path.write_text("{broken", encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            assert bswap_cli._worktrees_load_sizes(taker, home) is False
+        assert (out.getvalue(), err.getvalue(), len(taker.got)) == ("", "", 1)
+
+        # The real factory loads it, from the data home, after discovery.
+        made: list[Any] = []
+
+        class _Engine(_Taker):
+            def __init__(self, **_kw: Any) -> None:
+                super().__init__()
+                self.order: list[str] = []
+                made.append(self)
+
+            def discover(self, *_a: Any) -> None:
+                self.order.append("discover")
+
+            def import_sizes(self, rows: Any) -> int:
+                self.order.append("import")
+                return super().import_sizes(rows)
+
+        path.write_text(json.dumps({"schema": "cc-usage.worktree-sizes/1", "rows": rows}), encoding="utf-8")
+        from cc_usage_widget import procs
+
+        saved = (os.environ.get("CC_USAGE_WIDGET_NO_REVEAL"), worktrees.WorktreeEngine, procs.default_table,
+                 bswap_cli._worktrees_settings, bswap_cli._worktrees_session_dirs, bswap_cli._data_home)
+        os.environ.pop("CC_USAGE_WIDGET_NO_REVEAL", None)
+        worktrees.WorktreeEngine = _Engine  # type: ignore[misc,assignment]
+        procs.default_table = lambda: None  # type: ignore[assignment]
+        bswap_cli._worktrees_settings = lambda: {}  # type: ignore[assignment]
+        bswap_cli._worktrees_session_dirs = lambda: []  # type: ignore[assignment]
+        bswap_cli._data_home = lambda: home  # type: ignore[assignment]
+        try:
+            engine = bswap_cli._worktrees_engine()
+        finally:
+            env, worktrees.WorktreeEngine, procs.default_table, bswap_cli._worktrees_settings, \
+                bswap_cli._worktrees_session_dirs, bswap_cli._data_home = saved
+            if env is not None:
+                os.environ["CC_USAGE_WIDGET_NO_REVEAL"] = env
+        assert made == [engine] and engine.order == ["discover", "import"] and engine.got == [rows], engine.order
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_the_one_folder_question_says_when_the_branch_could_not_be_read() -> None:
+    """A folder with changes is ``work`` before git is asked whether HEAD is on a branch (15.2 line
+    c before d). Not read is not "no commits of its own": the question must say it could not be read,
+    or the person agrees to a move that may also take commits only this folder keeps."""
+    base = dict(token="wt:00000000ab", repo="orbit", name="lane-x", tier="work",
+                checks=(("status_clean", False),))
+    unread = bswap_cli._wt_holds(worktrees.WorktreeVerdict(**base, on_branch=None))
+    assert unread[0].startswith("uncommitted or untracked files"), unread
+    assert any("could not be read" in line and "on a branch" in line for line in unread), unread
+    known = bswap_cli._wt_holds(worktrees.WorktreeVerdict(**base, on_branch=True))
+    assert not any("could not be read" in line for line in known), known  # the control: read, and on one
+    assert any(line.startswith("commits on no branch") for line in
+               bswap_cli._wt_holds(worktrees.WorktreeVerdict(**base, on_branch=False)))
 
 
 # ---------------------------------------------------------------------------
@@ -560,8 +741,7 @@ def test_anything_but_a_typed_yes_moves_nothing() -> None:
 def test_a_kept_folder_is_refused_with_its_sentence_and_nothing_is_asked() -> None:
     """A folder any rule keeps is refused with that rule's sentence and exit 1, before any
     question: asking would suggest a yes could move it."""
-    for name, sentence in (("hand", "Only worktrees Claude Code made can go to the Trash from here."),
-                           ("ahead", "It holds commits that main does not have (as of the last fetch).")):
+    for name, sentence in (("locked", "It is locked."),):
         trasher = _Trasher()
         res = _run(["trash", _fx().tok[name]], trasher=trasher, answers=("y",))
         assert (res.rc, trasher.calls, res.prompts) == (1, [], []), (name, res.rc, trasher.calls, res.prompts)
@@ -631,6 +811,91 @@ def test_work_added_while_the_question_waits_keeps_the_folder() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Wave 3 (SPEC 15.2, 15.4): tiers on the command line
+# ---------------------------------------------------------------------------
+
+
+def test_why_prints_the_group_whether_head_is_on_a_branch_and_the_local_names() -> None:
+    """A person deciding about one folder needs what only it holds: the group, whether its commits
+    survive the folder, and the names of the ignored files that are not caches."""
+    fx = _fx()
+    res = _run(["why", fx.tok["secret"]])
+    assert res.rc == 0, res.err
+    assert "Group: Holds ignored files that are not caches" in res.out, res.out
+    assert "On a branch: yes" in res.out, res.out
+    assert re.search(r"Only this folder holds:\s+1 ignored entry that is not a cache \(among them \S+\.log\)", res.out), res.out
+    res = _run(["why", fx.tok["detached"]])
+    assert "Group: Holds work only that folder has" in res.out and "On a branch: no" in res.out, res.out
+    assert "commits on no branch" in res.out, res.out
+    res = _run(["why", fx.tok["ahead"]])
+    assert "Group: Safe: made by Claude Code" in res.out and "On a branch: yes" in res.out, res.out
+    res = _run(["why", fx.tok["locked"]])
+    assert "Group: kept: no action moves it from here" in res.out and "On a branch: yes" in res.out, res.out
+
+
+def test_trash_works_for_any_tier_and_says_what_only_that_folder_holds_before_asking() -> None:
+    fx = _fx()
+    for name, says in (("hand", "It holds nothing that only it has"), ("ahead", "It holds nothing that only it has"),
+                       ("dirty", "uncommitted or untracked files"), ("detached", "commits on no branch"),
+                       ("secret", "1 ignored entry that is not a cache")):
+        trasher = _Trasher()
+        res = _run(["trash", fx.tok[name]], trasher=trasher, answers=("y",))
+        before = res.out[: res.out.index("Moved to the Trash.")] if "Moved to the Trash." in res.out else res.out
+        assert (res.rc, trasher.calls) == (0, [str(fx.wt[name])]), (name, res.rc, res.err)
+        assert says in before and res.prompts == ["Move it to the Trash? [y/N] "], (name, before)
+        assert "all ten rules held" not in before, (name, "a folder that is not offered was said to pass all ten")
+
+
+def test_trash_tier_moves_a_group_after_one_question() -> None:
+    """15.4: one [y/N] for the whole group, each folder read again just before it moves."""
+    fx = _fx()
+    trasher = _Trasher()
+    res = _run(["trash", "--tier", "safe"], trasher=trasher, answers=("y",))
+    assert res.rc == 0, (res.out, res.err)
+    assert res.prompts == ["Move these 2 to the Trash? [y/N] "], res.prompts
+    assert sorted(trasher.calls) == sorted([str(fx.wt["done"]), str(fx.wt["ahead"])]), trasher.calls
+    assert "2 of 2 moved." in res.out and "at least" in res.out, res.out
+    for answers in (("n",), ()):
+        trasher = _Trasher()
+        res = _run(["trash", "--tier=yours"], trasher=trasher, answers=answers)
+        assert (res.rc, trasher.calls) == (1, []) and "Nothing was moved." in res.out, (answers, res.out)
+    trasher = _Trasher()
+    res = _run(["trash", "--tier", "local"], trasher=trasher, is_terminal=lambda: False, answers=("y",))
+    assert (res.rc, trasher.calls, res.prompts) == (1, [], []), res.err
+    assert "no terminal to ask on" in res.err, res.err
+
+
+def test_trash_tier_has_no_yes_never_takes_work_and_names_its_tiers() -> None:
+    for argv, needle in ((["trash", "--tier", "safe", "--yes"], "has no --yes"),
+                         (["trash", "--tier", "work"], "one at a time"),
+                         (["trash", "--tier", "kept"], "takes safe, yours or local"),
+                         (["trash", "--tier"], "takes safe, yours or local")):
+        trasher = _Trasher()
+        res = _run(argv, trasher=trasher, answers=("y",))
+        assert (res.rc, trasher.calls, res.prompts) == (2, [], []), (argv, res.rc)
+        assert needle in res.err, (argv, res.err)
+
+
+def test_a_folder_that_left_its_group_while_the_question_waited_is_kept() -> None:
+    """The person agreed to a group as it was listed: a folder that gained work meanwhile is kept
+    and named, and the others still go."""
+    fx = _fx()
+    note = fx.wt["hand"] / "draft-notes.md"
+
+    def ask(_prompt: str) -> str:
+        note.write_text("work written while the question waited\n")
+        return "y"
+
+    trasher = _Trasher()
+    try:
+        res = _run(["trash", "--tier", "yours"], trasher=trasher, ask=ask)
+    finally:
+        note.unlink(missing_ok=True)
+    assert (res.rc, trasher.calls) == (1, []), (res.rc, trasher.calls)
+    assert "orbit / hand: kept." in res.err and "0 of 1 moved." in res.out, (res.out, res.err)
+
+
+# ---------------------------------------------------------------------------
 # 13. Privacy
 # ---------------------------------------------------------------------------
 
@@ -642,13 +907,21 @@ def test_a_canary_never_reaches_stdout_stderr_or_the_json() -> None:
     read, --all, why for every folder, a refused, a declined and a completed trash."""
     fx = _fx()
     runs = [["--wait", "60"], ["--json", "--wait", "60"], ["--wait", "0"], ["--json", "--wait", "0"], ["--all"]]
-    runs += [["why", tok] for tok in fx.tok.values()]
+    runs += [["why", tok] for name, tok in fx.tok.items() if name != "secret"]
     outputs = [_run(argv) for argv in runs]
-    outputs += [_run(["trash", fx.tok["secret"]], trasher=_Trasher(), answers=("y",)),
-                _run(["trash", fx.tok["done"]], trasher=_Trasher(), answers=("n",)),
+    outputs += [_run(["trash", fx.tok["done"]], trasher=_Trasher(), answers=("n",)),
                 _run(["trash", fx.tok["done"]], trasher=_Trasher(str(fx.trash / CANARY)), answers=("y",))]
     assert outputs[-1].rc == 0, outputs[-1].err
-    for argv, res in zip([*runs, ["trash"], ["trash"], ["trash"]], outputs):
+    # SPEC 15.2: the one place an ignored file's own name may show is that one folder's `why` and
+    # the question of `trash` for it, as its last path part. Nothing above it, nothing else.
+    own = f"{CANARY}.log"
+    named = [_run(["why", fx.tok["secret"]]), _run(["trash", fx.tok["secret"]], trasher=_Trasher(), answers=("n",))]
+    for res in named:
+        text = res.out + res.err
+        assert own in text, text
+        assert CANARY not in text.replace(own, ""), text
+        assert str(fx.top) not in text and "lane-" not in text, text
+    for argv, res in zip([*runs, ["trash"], ["trash"]], outputs):
         for stream in (res.out, res.err, *res.prompts):
             assert CANARY not in stream, (argv, stream)
             assert str(fx.top) not in stream, (argv, "a path reached the output")

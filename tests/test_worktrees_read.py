@@ -184,6 +184,13 @@ def _status_runner(seen: list[str], clock: _Clock | None = None, cost: float = 0
 # ---------------------------------------------------------------------------
 
 
+def _no_judge(token: str) -> worktrees.WorktreeVerdict:
+    """A judge that reads nothing. Since wave 3 every merged, unmerged or changed row is judged for
+    its tier (SPEC 15.2), and a judge runs git status too: the tests of the state reader count the
+    reader's own calls and budget, so they put this one in its place."""
+    return worktrees.WorktreeVerdict(token, refusal="status_unreadable")
+
+
 def test_an_edit_in_a_subfolder_is_seen_once_the_reading_is_an_hour_old() -> None:
     """The key (HEAD, index time, top-folder time) cannot see an edit to a tracked file in a
     subfolder. Without a recheck the row would say ``merged`` for ever over uncommitted work."""
@@ -192,6 +199,7 @@ def test_an_edit_in_a_subfolder_is_seen_once_the_reading_is_an_hour_old() -> Non
     wall = _Clock(time.time() + LATER)
     seen: list[str] = []
     eng = repo.engine(clock=wall, runner=_status_runner(seen))
+    eng.judge = _no_judge  # type: ignore[method-assign]  # the state reader is measured here, not the judge
     assert _item(eng.read_slice(100.0), "lane-a").state == "merged"
     entry = eng._entries[_token(path)]  # noqa: SLF001
     key = eng._key(entry)  # noqa: SLF001
@@ -217,6 +225,7 @@ def test_the_hourly_recheck_goes_oldest_first_inside_the_slice_budget() -> None:
     mono = _Clock()
     seen: list[str] = []
     eng = repo.engine(clock=wall, monotonic=mono, runner=_status_runner(seen, mono, 0.4))
+    eng.judge = _no_judge  # type: ignore[method-assign]  # the state reader is measured here, not the judge
     start = wall.t
 
     def read_all() -> None:

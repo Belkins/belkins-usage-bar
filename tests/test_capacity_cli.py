@@ -435,6 +435,8 @@ EXPECTED_TOP_KEYS = [
     "notes",
     # SPEC-CAPACITY 13.7: one key added at the end, the control room; no existing key changes.
     "control",
+    # SPEC-CAPACITY 15.7: root's and other users' processes of 1 GB or more, added at the end.
+    "system_big",
 ]
 EXPECTED_MACHINE_KEYS = [
     "ram_total_bytes",
@@ -453,6 +455,10 @@ EXPECTED_MACHINE_KEYS = [
     "thermal",
     "disk_free_bytes",
     "disk_total_bytes",
+    # SPEC-CAPACITY 15.7: the compressor's segments, its limit and the share, added at the end.
+    "wall_used",
+    "wall_limit",
+    "wall_share",
 ]
 EXPECTED_PROC_KEYS = ["pid", "start_us", "label", "footprint_bytes", "cpu_pct", "owner"]
 EXPECTED_SESSION_KEYS = [
@@ -655,7 +661,7 @@ def test_a_pass_that_cannot_read_prints_the_note_and_no_figure() -> None:
     doc = json.loads(json_out)
     assert list(doc) == EXPECTED_TOP_KEYS
     assert doc["ok"] is False and doc["token"] == ""
-    for key in ("machine", "headroom", "headroom_now", "per_session_bytes", "state", "self_footprint_bytes", "arithmetic", "runaways", "leftovers"):
+    for key in ("machine", "headroom", "headroom_now", "per_session_bytes", "state", "self_footprint_bytes", "arithmetic", "runaways", "leftovers", "system_big"):
         assert doc[key] is None, (key, doc[key])
     for key in ("states", "sessions", "tools", "other_apps", "top_cpu"):
         assert doc[key] == [], (key, doc[key])
@@ -931,6 +937,45 @@ def test_under_no_reveal_capacity_reads_no_live_process() -> None:
     with _isolated(table=counting, live_flag="1"):
         _rc, out, _err = _run(["doctor", "--json"])
     assert reads and json.loads(out)["machine"]["state"] == "critical", reads
+
+
+def test_the_wall_and_the_system_processes_reach_the_command() -> None:
+    """SPEC-CAPACITY 15.7: `bswap capacity` prints one line for the compressor's share of what
+    macOS allows, and nothing when the counters are unread (no guess); `--json` carries the two
+    counters and the share under `machine`, and `system_big` lists root's and other users'
+    processes of 1 GB or more by name and two sizes, never a command line."""
+    with _isolated(table=_table(_host(wall_used=394_016, wall_limit=1_234_882))):
+        rc, out, _err = _run(["capacity"])
+        _rc, js, _e = _run(["capacity", "--json"])
+    text = _plain(out)
+    assert rc == 0 and "Memory limit    compressed memory at 31% of what macOS allows" in text, text
+    machine = json.loads(js)["machine"]
+    assert (machine["wall_used"], machine["wall_limit"], machine["wall_share"]) == (394_016, 1_234_882, 0.3191), machine
+    with _isolated(table=_table()):
+        _rc, out_unread, _err = _run(["capacity"])
+        _rc, js_unread, _e = _run(["capacity", "--json"])
+    assert "Memory limit" not in _plain(out_unread) and "Machine" in _plain(out_unread), "control: the section printed"
+    unread = json.loads(js_unread)["machine"]
+    assert (unread["wall_used"], unread["wall_limit"], unread["wall_share"]) == (None, None, None), unread
+    big = capacity.SystemProc(name="orbitd", footprint=3 * GIB, compressed=1 * GIB, pid=77)
+    with _isolated(snapshot=_snapshot(system_big=(big,))):
+        _rc, out_big, _err = _run(["capacity"])
+        _rc, js_big, _e = _run(["capacity", "--json"])
+        _rc, tools_big, _e = _run(["capacity", "tools"])
+    doc = json.loads(js_big)
+    assert doc["system_big"] == [{"name": "orbitd", "footprint_bytes": 3 * GIB, "compressed_bytes": 1 * GIB}], doc["system_big"]
+    for view in (_plain(out_big), _plain(tools_big)):
+        assert "System and other users' processes (1 GB or more)" in view and "orbitd" in view, view
+        assert re.search(r"orbitd\s+3\.0 GB\s+1\.0 GB compressed", view), view
+    # The doctor's critical issue names the cause: at the wall with normal pressure, the words
+    # "memory pressure is critical" would be untrue.
+    with _isolated(table=_table(_host(wall_used=950, wall_limit=1000))):
+        _rc, doctor_out, _e = _run(["doctor", "--json"])
+    issues = json.loads(doctor_out)["machine"]["issues"]
+    assert issues == [
+        "Machine: compressed memory is at 95% of what macOS allows, which ends processes at the limit "
+        "(see `bswap capacity` for who holds it)"
+    ], issues
 
 
 # ---------------------------------------------------------------------------

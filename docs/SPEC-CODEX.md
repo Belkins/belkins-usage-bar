@@ -143,9 +143,11 @@ logins — two of them the same email in two ChatGPT workspaces — that one row
 answers the wrong question, and it goes silent about the other three entirely.
 So we ask the vendor: one authenticated read per tracked account.
 
-Display only. Switching the active Codex login from the widget is deliberately
-out of scope (the user chose it that way); the widget marks which login the CLI
-is on and never changes it.
+Display only, as first designed: switching the active Codex login from the widget
+was out of scope (the user chose it that way). That has since changed: `bswap
+codex switch <alias|account-id|slot>` and the panel's Codex rows (a standby row,
+or `Best`) switch the active login through `safe_switch_codex_auth`. The quota
+reads below still change nothing.
 
 ### 6.2 Endpoint contract (probed 2026-09-09, HTTP 200)
 
@@ -499,9 +501,11 @@ nowhere to send work). Nothing usable, no registry, or the feature off ⇒ one
 line on stdout and **exit 2**, because the README's `codexb` propagates the code
 and an empty `CODEX_HOME=` silently means `~/.codex`.
 
-`link [--unlink]` symlinks `~/.codex/{config.toml,AGENTS.md,skills,plugins,
-agents,rules,memories}` into each account home when the target exists and the
-name is free. It never overwrites (a real file, or a link that points elsewhere,
+`link [--unlink]` mirrors `~/.codex` into each account home when the target
+exists and the name is free: `config.toml` and `memories`, the names Codex writes
+to, are copied once (`COPY_TARGETS`), never symlinked, and a write-through link
+left by an earlier version is converted to a copy; `AGENTS.md`, `skills`,
+`plugins`, `agents` and `rules` are symlinked (`LINK_TARGETS`). It never overwrites (a real file, or a link that points elsewhere,
 is counted as `kept`), never writes anything under `~/.codex`, and `--unlink`
 removes only links whose target is the matching upstream name. `auth.json`,
 `sessions`, `history.jsonl` and `log` are deliberately not linked — each home

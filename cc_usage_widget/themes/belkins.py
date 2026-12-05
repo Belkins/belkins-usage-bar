@@ -2,8 +2,10 @@
 
 Custom flagship theme for Belkins Usage Panel (`bswap` / `belkins`), inspired by
 PokeTokenBar. Replaces all ``cswap`` references with ``bswap`` and organizes the
-dropdown into 8 clean, in-place tabs (`Hub`, `Mac`, `Claude`, `Codex`, `AGY`, `Evo`,
-`Vault`, `Settings`; the Mac tab is the control room of SPEC-CAPACITY 13.5):
+dropdown into 8 in-place views behind a spacious 5-tab primary bar (`Hub`, `Claude`,
+`Codex`, `Mac`, `AGY`; the Mac tab is the control room of SPEC-CAPACITY 13.5). `Evo`
+and `Vault` open from the compact command header (`Lv.N` / `✦ coins` pills) and share
+one `Evo | Trophies | Vault` switcher; `Settings` opens from the footer dock's `⚙`:
 
 1. **Belkins Companion Hero Card**: Live 14x14 pixel-art evolving AI companion
    (8 stages: Sparkbit -> Outreachik -> Pipelinex -> Contexton -> Belkinosaur
@@ -47,19 +49,24 @@ from ..card_base import W, Block, Pen, register_role
 from ..contracts import APP_BRAND, WIDGET_VERSION, format_pct, format_tokens, format_usd
 from . import ThemeActions
 
-TABS: tuple[tuple[str, str], ...] = (
+ALL_TABS: tuple[tuple[str, str], ...] = (
     ("party", "Hub"),
-    ("mac", "Mac"),
     ("claude", "Claude"),
     ("codex", "Codex"),
+    ("mac", "Mac"),
     ("antigravity", "AGY"),
     ("dex", "Evo"),
     ("shop", "Vault"),
     ("config", "Settings"),
 )
-# SPEC-CAPACITY 13.5: every label keeps its measured need (icon and padding included,
-# .research/probes/mac-tab-budget.txt) plus at least 2 pt; the eight add up to the 336 pt bar.
-_TAB_WIDTHS: tuple[float, ...] = (36.0, 36.0, 50.0, 46.0, 37.0, 33.0, 41.0, 57.0)
+"""Every view id :func:`set_active_tab` accepts (8). Only :data:`PRIMARY_TABS` are drawn in the
+bar: ``dex``/``shop`` open from the command header pills, ``config`` from the dock's gear."""
+PRIMARY_TABS: tuple[tuple[str, str], ...] = ALL_TABS[:5]
+TABS: tuple[tuple[str, str], ...] = PRIMARY_TABS
+# Five spacious pills (10 pt semibold label + 8.5 pt symbol, 24-36 pt of padding each) that add
+# up to the 336 pt bar: no label ever gives way to its icon.
+_TAB_WIDTHS: tuple[float, ...] = (58.0, 74.0, 70.0, 62.0, 72.0)
+_RPG_TABS: tuple[str, ...] = ("dex", "shop")
 _TAB_ICONS: dict[str, str] = {
     "party": "square.grid.2x2.fill",
     "mac": "memorychip",
@@ -81,11 +88,11 @@ _TAB_ACCENTS: dict[str, str] = {
     "config": "belkins_codex_rule",
 }
 _ACTIVE_TAB: str = "party"
-_DEX_SUBTAB: str = "pokedex"     # "pokedex" | "trophies"
+_DEX_SUBTAB: str = "pokedex"     # "pokedex" (Evo) | "trophies"
 _SHOP_SUBTAB: str = "gear"       # "gear" | "style"
 _AGY_SUBTAB: str = "gemini"      # "gemini" | "all"
 _CFG_SUBTAB: str = "display"     # "display" | "engine"
-_MAC_SUBTAB: str = "sessions"    # "sessions" | "worktrees" (SPEC-CAPACITY 14.8)
+_MAC_PAGE: str = "overview"      # the Mac tab's page (SPEC-CAPACITY 15.8): see MAC_PAGES
 _RESET_RADAR_EXPANDED: bool = False
 _LAST_SHOP_NOTE: str = ""
 _LAST_BOSS_NOTE: str = ""
@@ -134,7 +141,7 @@ def get_active_tab() -> str:
 
 def set_active_tab(tab_id: str) -> None:
     global _ACTIVE_TAB, _LAST_CFG_NOTE
-    if any(t[0] == tab_id for t in TABS):
+    if any(t[0] == tab_id for t in ALL_TABS):
         if tab_id != _ACTIVE_TAB:
             _LAST_CFG_NOTE = ""
         _ACTIVE_TAB = tab_id
@@ -156,6 +163,32 @@ def set_dex_subtab(sub: str) -> None:
         _DEX_SUBTAB = sub
 
 
+def get_rpg_view() -> str:
+    """The ``Evo | Trophies | Vault`` switcher's segment: ``evo``, ``trophies`` or ``vault``."""
+    if _ACTIVE_TAB == "shop":
+        return "vault"
+    return "trophies" if _DEX_SUBTAB == "trophies" else "evo"
+
+
+def set_rpg_view(view: str) -> None:
+    """One click from any RPG view to another (``evo`` / ``trophies`` -> ``dex``, ``vault`` -> ``shop``)."""
+    if view == "vault":
+        set_active_tab("shop")
+    elif view in ("evo", "trophies"):
+        set_dex_subtab("trophies" if view == "trophies" else "pokedex")
+        set_active_tab("dex")
+
+
+def _slim_hero_on(snapshot: Any = None) -> bool:
+    """Compact 34 pt command header unless the user opted into the full RPG hero (unset = slim)."""
+    if "belkins_slim_hero" in _LIVE_SETTINGS:
+        return bool(_LIVE_SETTINGS["belkins_slim_hero"])
+    settings = getattr(snapshot, "settings", None)
+    if isinstance(settings, dict) and "belkins_slim_hero" in settings:
+        return bool(settings["belkins_slim_hero"])
+    return True
+
+
 def set_shop_subtab(sub: str) -> None:
     global _SHOP_SUBTAB
     if sub in ("gear", "style"):
@@ -170,16 +203,6 @@ def set_agy_subtab(sub: str) -> None:
     global _AGY_SUBTAB
     if sub in ("gemini", "all"):
         _AGY_SUBTAB = sub
-
-
-def get_mac_subtab() -> str:
-    return _MAC_SUBTAB
-
-
-def set_mac_subtab(sub: str) -> None:
-    global _MAC_SUBTAB
-    if sub in ("sessions", "worktrees"):
-        _MAC_SUBTAB = sub
 
 
 def _tab_bounds() -> list[tuple[str, str, float, float]]:
@@ -205,14 +228,14 @@ def _fmt_compact_coins(n: int) -> str:
 
 # ---------------------------------------------------------------- layout ---
 CARD_X = 12.0
-PAD = 14.0
-CARD_R = 14.0
+PAD = 12.0
+CARD_R = 12.0
 GAP = 10.0
 TOP_GAP = 4.0
 TAIL_GAP = 4.0
-X0 = CARD_X + PAD                          # 26
-X1 = W - CARD_X - PAD                      # 334
-W_INNER = X1 - X0                          # 308
+X0 = CARD_X + PAD                          # 24
+X1 = W - CARD_X - PAD                      # 336
+W_INNER = X1 - X0                          # 312
 HX = X0 + 10
 COL_RESET_W = 62.0
 COL_PCT_R = X1 - COL_RESET_W - 4           # 268
@@ -250,6 +273,7 @@ F: dict[str, tuple[float, str, bool, bool, bool]] = {
     "slot": (10.5, "medium", True, False, False),
     "code": (10.0, "medium", False, True, False),
     "tag": (9.5, "semibold", False, False, False),
+    "tab": (10.0, "semibold", False, False, False),
 }
 
 _WHITE = (255, 255, 255)
@@ -1187,18 +1211,16 @@ def _companion_card(
     open_dash = getattr(actions, "open_dashboard", None)
     dash_enabled = bool(snapshot.settings.get("dashboard_enabled", True))
     act = open_dash if (callable(open_dash) and dash_enabled) else None
-    slim_mode = bool(
-        auto_slim
-        or _LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False))
-    )
+    slim_mode = bool(auto_slim or _slim_hero_on(snapshot))
     animate_enabled = bool(
         _LIVE_SETTINGS.get("belkins_animations_enabled", snapshot.settings.get("belkins_animations_enabled", True))
     )
     hero_blk: Block | None = None
+    live_n = sum(1 for _s in (getattr(snapshot, "sessions", ()) or ()))
 
     def _toggle_slim() -> None:
         global _LAST_CFG_NOTE
-        cur = bool(_LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False)))
+        cur = _slim_hero_on(snapshot)
         nxt = not cur
         _LIVE_SETTINGS["belkins_slim_hero"] = nxt
         _LAST_CFG_NOTE = "Hero: Slim ✓" if nxt else "Hero: Full ✓"
@@ -1208,19 +1230,17 @@ def _companion_card(
     def paint_slim_header(pen: Pen, w: float, bh: float) -> None:
         _draw_cmm_backdrop(pen, w, bh, top_glow=False)
         live = companion_from_snapshot(snapshot)
-        b = 20.5
-        lx = 18.0
-        lv_role = "belkins_flame_rule" if live.mood_key == "overdrive" else "belkins_rpg_gold"
-        wn = pen.text(f"{live.stage.name} ", lx, b, 13.0, "bold", "label", rounded=True)
-        wlv = pen.text(f"Lv.{live.level}", lx + wn, b, 12.5, "bold", lv_role, rounded=True)
-        cx = lx + wn + wlv + 8.0
-        sub = f"·  ✦ {_fmt_compact_coins(live.coins_available)}"
-        if live.cache_mastery_active:
-            sub += f"  ·  ⚡Cache {int(round(live.cache_hit_pct))}%"
-        exp_pill = "▾ Hero"
-        pw = _pill_w(pen, exp_pill)
-        pen.pill(exp_pill, X1 - pw, b - 0.5, F["tag"][0], role="belkins_cmm_sub", bg="belkins_plan_pill", weight="semibold")
-        pen.text(sub, cx, b - 0.5, 11.0, "regular", "belkins_cmm_sub", maxw=max(30.0, X1 - pw - cx - 8.0))
+        lay = _slim_header_layout(pen, live, live_n)
+        b = lay["b"]
+        pen.text(lay["name"], lay["name_x"], b, 13.0, "bold", "label", rounded=True, maxw=lay["name_w"])
+        lv_x0, _lv_x1 = lay["lv"]
+        pen.pill(lay["lv_s"], lv_x0, b - 0.5, F["tag"][0], role="belkins_gold_text", bg="belkins_gold_pill", weight="semibold")
+        co_x0, _co_x1 = lay["coins"]
+        pen.pill(lay["coins_s"], co_x0, b - 0.5, F["tag"][0], role="belkins_purple_text", bg="belkins_purple_pill", weight="semibold")
+        tg_x0, _tg_x1 = lay["toggle"]
+        pen.pill(lay["toggle_s"], tg_x0, b - 0.5, F["tag"][0], role="belkins_cmm_sub", bg="belkins_plan_pill", weight="semibold")
+        if lay["live_s"]:
+            text(pen, lay["live_s"], "caption_med", "belkins_cmm_sub", tg_x0 - 7.0, b - 0.5, right=True)
 
     def paint_header(pen: Pen, w: float, bh: float) -> None:
         _draw_cmm_backdrop(pen, w, bh, top_glow=True)
@@ -1269,7 +1289,8 @@ def _companion_card(
             xp_role = "belkins_xp_fill"
 
         luxury_bar(pen, lx, bar_y, bar_w, xp_pct, "ok", h=4.0, fill_override=xp_role)
-        pen.text("▴", lx + bar_w + 8.0, bar_y + 3.5, 9.5, "semibold", "belkins_cmm_sub")
+        # A real control, not a faint glyph: the pill collapses the hero back to the 34 pt header.
+        pen.pill("▴", lx + bar_w + 8.0, bar_y + 4.0, F["tag"][0], role="belkins_cmm_sub", bg="belkins_plan_pill", weight="semibold")
 
         # Top-right glowing Belkins Cyber-RPG Mascot Emblem (x = w - 64, y = 11, size = 46)
         _draw_game_hero_emblem(
@@ -1284,15 +1305,31 @@ def _companion_card(
         )
 
     def on_hero_click_x(click_x: float) -> None:
-        is_slim = bool(
-            auto_slim
-            or _LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False))
-        )
-        if (is_slim and click_x >= X1 - 54.0) or (not is_slim and 196.0 <= click_x <= 224.0):
+        is_slim = bool(auto_slim or _slim_hero_on(snapshot))
+        if is_slim:
+            lay = _slim_header_layout(_Measure(), companion_from_snapshot(snapshot), live_n)
+            target = _slim_header_hit(lay, float(click_x))
+            if target in ("dex", "shop"):
+                if hero_blk is not None:
+                    hero_blk.keep_open = True
+                set_rpg_view("evo" if target == "dex" else "vault")
+                return
+            if target == "toggle":
+                if hero_blk is not None:
+                    # Structural height change (34pt <-> 68pt): close tracking cleanly before rebuild.
+                    hero_blk.keep_open = False
+                _toggle_slim()
+                return
+        elif 196.0 <= click_x <= 224.0:
             if hero_blk is not None:
-                # Structural height change (31pt <-> 68pt): close tracking cleanly before rebuild.
                 hero_blk.keep_open = False
             _toggle_slim()
+            return
+        elif click_x >= W - 70.0:
+            # The mascot emblem opens Evo, the companion's own view.
+            if hero_blk is not None:
+                hero_blk.keep_open = True
+            set_rpg_view("evo")
             return
         if hero_blk is not None:
             hero_blk.keep_open = False
@@ -1307,14 +1344,14 @@ def _companion_card(
     ]
     if companion.cache_mastery_active:
         tip_lines.append(f"Prompt-Cache Mastery Active ({companion.cache_hit_pct:.1f}% hit ≥ 85%): +15% XP & Coin Bonus!")
-    tip_lines.append("Click to open Command Center (or click ▴/▾ to toggle Slim Hero)")
+    tip_lines.append("Click Lv for Evo, ✦ coins for the Vault, ▾/▴ to toggle the full hero; elsewhere opens the Command Center")
     tip = "\n".join(tip_lines)
 
     class _HeaderWrap:
         def blocks(self, _before: float, _after: float) -> list[Block]:
             nonlocal hero_blk
             hero_blk = Block(
-                31.0 if slim_mode else 68.0,
+                34.0 if slim_mode else 68.0,
                 paint_slim_header if slim_mode else paint_header,
                 key="belkins-companion-hero",
                 tooltip=tip,
@@ -1328,6 +1365,53 @@ def _companion_card(
             return [hero_blk]
 
     return _HeaderWrap()  # type: ignore[return-value]
+
+
+def _slim_header_layout(pen: Any, live: Any, live_n: int) -> dict[str, Any]:
+    """Geometry of the 34 pt command header, shared by its painter and its click map.
+
+    ``Chronoflare [Lv.75] [✦ 10.5K]          6 live [▾]``: the name gives way first, the
+    pills never move off their measured spans, so a click lands where the eye saw it.
+    """
+    b = 22.0
+    lx = 18.0
+    lv_s = f"Lv.{live.level}"
+    coins_s = f"✦ {_fmt_compact_coins(live.coins_available)}"
+    toggle_s = "▾"
+    tg_w = _pill_w(pen, toggle_s)
+    tg_x0 = X1 - tg_w
+    live_s = f"{live_n} live" if live_n > 0 else ""
+    live_w = (text_w(pen, live_s, "caption_med") + 7.0) if live_s else 0.0
+    lv_w = _pill_w(pen, lv_s)
+    co_w = _pill_w(pen, coins_s)
+    name = str(live.stage.name)
+    right_limit = tg_x0 - live_w - 8.0
+    name_w = max(40.0, right_limit - lx - lv_w - co_w - 12.0)
+    drawn_w = min(pen.width(name, 13.0, "bold", rounded=True), name_w)
+    lv_x0 = lx + drawn_w + 6.0
+    co_x0 = lv_x0 + lv_w + 5.0
+    return {
+        "b": b,
+        "name": name,
+        "name_x": lx,
+        "name_w": name_w,
+        "lv_s": lv_s,
+        "lv": (lv_x0, lv_x0 + lv_w),
+        "coins_s": coins_s,
+        "coins": (co_x0, co_x0 + co_w),
+        "toggle_s": toggle_s,
+        "toggle": (tg_x0, tg_x0 + tg_w),
+        "live_s": live_s,
+    }
+
+
+def _slim_header_hit(lay: dict[str, Any], click_x: float) -> str:
+    """``dex`` / ``shop`` / ``toggle`` for a click on a header pill (4 pt of finger slack), else ``""``."""
+    for target, key in (("dex", "lv"), ("shop", "coins"), ("toggle", "toggle")):
+        x0, x1 = lay[key]
+        if x0 - 4.0 <= click_x <= x1 + (12.0 if target == "toggle" else 2.0):
+            return target
+    return ""
 
 
 # --------------------------------------------------------- Specs & Cards ---
@@ -1681,13 +1765,53 @@ def _nice_plan_label(raw_plan: str | None, fallback: str = "") -> str:
     return mapped or (fallback.replace("_", " ") if fallback else "") or raw.replace("_", " ")
 
 
+def _claude_fallback_active(A: Any, snap: Any) -> bool:
+    """Scoped ``5h/7d`` fallback: Fable is exhausted fleet-wide, so Claude runs on 5h/7d headroom.
+
+    Only the engine decides it (``UiSnapshot.scoped_fallback_models`` names Fable, filled on the
+    worker every pass from ``accounts.scoped_fallback_models()``), read through the app's own
+    :func:`app._fable_fallback_active` so the panel and the title cannot disagree. The numbers alone
+    never say it: the engine also weighs ``autoswitch.model``, quarantine, notes and a non-active
+    seat's room, so a panel guess could show a fallback the engine is not in.
+    """
+    return bool(A._fable_fallback_active(snap))
+
+
+def _short_alias(alias: str, max_chars: int = 13) -> str:
+    """A display alias that never needs an ellipsis: ``alexandra.morales`` -> ``a.morales``,
+    ``dev.christina.k`` -> ``dev.christina``; the full alias stays in the tooltip."""
+    s = str(alias or "").strip()
+    if "@" in s:
+        s = s.split("@", 1)[0]
+    if len(s) <= max_chars:
+        return s
+    parts = [p for p in re.split(r"[._\-]", s) if p]
+    seps = re.findall(r"[._\-]", s)
+    sep = seps[0] if seps else "."
+    while len(parts) > 1 and len(parts[-1]) <= 2:
+        parts.pop()
+        cand = sep.join(parts)
+        if len(cand) <= max_chars:
+            return cand
+    if len(parts) >= 2:
+        cand = f"{parts[0][0]}{sep}{parts[-1]}"
+        if len(cand) <= max_chars:
+            return cand
+        if len(parts[0]) <= max_chars:
+            return parts[0]
+    return s[:max_chars]
+
+
 def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -> dict[str, Any] | None:
     if not snap.accounts:
         return None
-    models = tuple(snap.autoswitch_models or ())
+    fallback = _claude_fallback_active(A, snap)
+    # Scoped 5h/7d fallback (Fable exhausted fleet-wide): Claude still answers on every seat whose
+    # 5h/7d windows have room, so the honest binding is max(5h, 7d) - never the dead Fable window.
+    models = () if fallback else tuple(snap.autoswitch_models or ())
     notes = snap.account_notes
     active = snap.active or next((r for r in snap.accounts if getattr(r, "is_active", False)), None)
-    room = A._claude_room(snap)
+    room = A._claude_room(snap)  # counts the 5h/7d room itself while the engine is in fallback
     right = []
     if room:
         right.append(f"{room[0]}/{room[1]} room")
@@ -1732,13 +1856,31 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
             )
             captions.append((cap_text, "warn"))
         raw_plan = A._claude_plan_text(accounts, active) or A.plan_label(active.plan_type)
+        if binding and fallback:
+            big_sev = "crit" if float(binding[1]) >= 100.0 else "warn"
+        elif binding:
+            big_sev = R.severity(binding[1])
+        else:
+            big_sev = "dim"
+        meta_override: list[str] = []
+        if fallback and binding and not note:
+            meta_override.append(f"{binding[0]} {format_pct(binding[1])}")
+            fable_pct = next(
+                (p for n, p in (active.scoped_windows or ()) if p is not None and str(n).lower().startswith("fable")),
+                None,
+            )
+            if fable_pct is not None:
+                meta_override.append(f"Fable {format_pct(fable_pct)}")
         hero = {
             "name": A._display_name(active),
             "slot": active.slot,
             "plan": _nice_plan_label(active.plan_type, raw_plan),
             "sub": active.email,
             "raw_pct": binding[1] if binding else None,
-            "big": (format_pct(binding[1]), binding[0], R.severity(binding[1])) if binding else None,
+            "big": (format_pct(binding[1]), binding[0], big_sev) if binding else None,
+            "fallback": bool(fallback and binding and not note),
+            "free_suffix": f" ({binding[0]})" if (fallback and binding and not note) else "",
+            "meta_override": meta_override,
             "status": (
                 _rebrand_bswap(
                     A._account_status_note(
@@ -1894,6 +2036,8 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
         )
     )
     base_room = f"{room[0]}/{len(accounts)} ready" if room else f"{len(accounts)} slots"
+    if fallback and room:
+        base_room = f"{room[0]}/{room[1]} ready"
     return {
         "title": "Claude Party",
         "icon": "sparkles",
@@ -1901,6 +2045,8 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
         "right": " · ".join(right),
         "right_parts": right,
         "room_badge": base_room,
+        "mode_pill": ("5h/7d fallback", "warn_text", "belkins_warn_pill") if fallback else None,
+        "fallback": fallback,
         "strategy_tag": strat_tag,
         "header_pills": header_pills,
         "relogin_action": relogin_fn if callable(relogin_fn) else (lambda: _copy_cmd_to_pasteboard("bswap add")),
@@ -2178,8 +2324,16 @@ def _card_head(spec: dict[str, Any], *, one_line: bool = False, show_chevron: bo
             cur_r -= pw + 5.0
 
         room_badge = (spec.get("room_badge") or "").replace(" ready", "").strip()
+        left_x = tx + tw
         if room_badge and (tx + tw + 8.0 + text_w(pen, f"·  {room_badge}", "caption_med") <= cur_r - 4.0):
             text(pen, f"·  {room_badge}", "caption_med", "belkins_cmm_sub", tx + tw + 7.5, base - 0.5)
+            left_x = tx + tw + 7.5 + text_w(pen, f"·  {room_badge}", "caption_med")
+        mode = spec.get("mode_pill")
+        if mode:
+            m_lbl, m_role, m_bg = mode
+            m_w = _pill_w(pen, m_lbl)
+            if left_x + 7.0 + m_w <= cur_r - 2.0:
+                pen.pill(m_lbl, left_x + 7.0, base - 0.5, F["tag"][0], role=m_role, bg=m_bg, weight="semibold")
         return base + HEAD_AFTER
 
     return draw
@@ -2256,7 +2410,7 @@ def _hero(hero: dict[str, Any], *, compact: bool = False) -> Callable[[Any, floa
                 badge_role = "good_text"
             if raw_val is not None:
                 free_pct = max(0, 100 - int(round(float(raw_val))))
-                badge_txt = f"{free_pct}% free"
+                badge_txt = f"{free_pct}% free{hero.get('free_suffix') or ''}"
             else:
                 badge_txt = f"{pct_str} · {win_lbl}"
             bw = text_w(pen, badge_txt, "primary_med")
@@ -2334,7 +2488,9 @@ def _hero(hero: dict[str, Any], *, compact: bool = False) -> Callable[[Any, floa
         # Sculptural Minimalist Mode for `Hub`: 1 Master Stamina Bar + 1 Whisper-Clean Telemetry Line
         if compact and not hero["status"]:
             bar_y = b1 + 10.5
-            bar_pct = float(raw_val) if raw_val is not None else 0.0
+            # Stamina polarity: the bar fills by FREE% so it agrees with the "N% free" readout above
+            # it (91% free -> 91% emerald, 19% free -> 19% amber, 0% free -> empty track).
+            bar_pct = max(0.0, 100.0 - float(raw_val)) if raw_val is not None else 0.0
             luxury_bar(
                 pen,
                 px0,
@@ -2348,6 +2504,18 @@ def _hero(hero: dict[str, Any], *, compact: bool = False) -> Callable[[Any, floa
             b_meta = bar_y + 18.0
             meta_parts: list[str] = []
             first_rst = ""
+            override = [str(p) for p in (hero.get("meta_override") or ()) if p]
+            if override:
+                meta_parts = list(override)
+                nxt_unlock = str(hero.get("next_unlock") or "").strip()
+                if nxt_unlock:
+                    meta_parts.append(nxt_unlock)
+                sep = "  ·  "
+                avail = px1 - px0
+                while len(meta_parts) > 1 and text_w(pen, sep.join(meta_parts), "caption") > avail:
+                    meta_parts.pop()
+                text(pen, sep.join(meta_parts), "caption", "belkins_cmm_sub", px0, b_meta, maxw=avail)
+                return b_meta + 12.0
             for label, pct, mark, expired in hero["bars"][:2]:
                 short_m = "ended" if expired else _short_reset_mark(mark, ultra_short=True)
                 if short_m and not first_rst:
@@ -2717,6 +2885,7 @@ def _provider_card(
     key_prefix: str = "belkins",
     expand_attn: bool = False,
     extra_notes: list[str] | None = None,
+    hub_rows: int = 2,
 ) -> _Card:
     card = _Card("belkins_card", "belkins_card_edge", rule=spec.get("rule"))
     key = spec["key"]
@@ -2761,7 +2930,7 @@ def _provider_card(
             and not r.get("no_fable")
             and (r.get("free_pct") is None or r.get("free_pct", 0) > 0)
         ]
-        shown_ready = ready_rows[:2]
+        shown_ready = ready_rows[: max(1, int(hub_rows))]
         hidden_ready = max(0, len(ready_rows) - len(shown_ready))
         capped_cnt = sum(
             1
@@ -2786,18 +2955,29 @@ def _provider_card(
                 )
 
         other_cnt = hidden_ready + capped_cnt + paused_cnt + no_fable_cnt
+        fallback_hint = bool(spec.get("fallback")) and key == "claude"
         if relogin_cnt or other_cnt:
             card.add(_hair(), key=f"{key_prefix}-{key}-attn-rule")
-            if relogin_cnt:
-                sum_str = f"{relogin_cnt} need re-login" + (f"  ·  +{other_cnt} more" if other_cnt else "")
+            if relogin_cnt and fallback_hint:
+                # Fable is out fleet-wide: the dead-token seats are the only Fable left to win back.
+                lead = f"{relogin_cnt} locked · re-login recovers Fable"
+            elif relogin_cnt:
+                lead = f"{relogin_cnt} need re-login"
             else:
-                sum_str = f"+{other_cnt} more in party"
+                lead = ""
+            more = (f"+{other_cnt} more" if relogin_cnt else f"+{other_cnt} more in party") if other_cnt else ""
+            sum_str = "  ·  ".join(p for p in (lead, more) if p)
             all_attn_tips = [it["tip"] for it in (attn_items or ())]
             footer_tip = "\n".join([sum_str] + all_attn_tips + [f"Click to manage all {spec['title']} accounts"])
 
-            def draw_hub_footer(pen: Any, y0: float, s_txt: str = sum_str) -> float:
+            def draw_hub_footer(pen: Any, y0: float, s_lead: str = lead, s_more: str = more) -> float:
                 b = y0 + 16.5
-                text(pen, s_txt, "caption", "belkins_cmm_sub", X0 + 4.0, b, maxw=W_INNER - 74.0)
+                avail = W_INNER - 52.0
+                s_txt = "  ·  ".join(p for p in (s_lead, s_more) if p)
+                if s_lead and s_more and text_w(pen, s_txt, "caption") > avail:
+                    s_txt = s_lead  # the count that matters stays whole; "+N more" is in the tooltip
+                text(pen, s_txt, "caption", "warn_text" if fallback_hint and s_lead else "belkins_cmm_sub",
+                     X0 + 4.0, b, maxw=avail)
                 text(pen, "All ▸", "caption_med", "belkins_cmm_aqua", X1, b, right=True)
                 return b + 8.0
 
@@ -2807,6 +2987,35 @@ def _provider_card(
                 tooltip=footer_tip,
                 ax=_ax(footer_tip),
                 action=lambda t=key: set_active_tab(t),
+                keep_open=True,
+                **ROW_HL,
+            )
+        own = spec.get("ownership") if key == "claude" else None
+        if own and own.get("hub_line"):
+            if not (relogin_cnt or other_cnt):
+                card.add(_hair(), key=f"{key_prefix}-{key}-own-rule")
+            own_line = str(own["hub_line"])
+            own_pill = own.get("hub_pill")
+
+            def draw_own_footer(pen: Any, y0: float, s_txt: str = own_line, pill: Any = own_pill) -> float:
+                b = y0 + 15.0
+                symbol(pen, "person.2.fill", X0 + 4.0, b - 3.8, 9.0, "belkins_cmm_icon", "semibold")
+                right = X1
+                if pill:
+                    p_lbl, p_role, p_bg = pill
+                    p_w = _pill_w(pen, p_lbl)
+                    pen.pill(p_lbl, X1 - p_w, b - 0.5, F["tag"][0], role=p_role, bg=p_bg, weight="semibold")
+                    right = X1 - p_w - 6.0
+                text(pen, s_txt, "caption", "belkins_cmm_sub", X0 + 20.0, b, maxw=max(40.0, right - (X0 + 20.0)))
+                return b + 7.0
+
+            own_tip = str(own.get("tip") or own_line)
+            card.add(
+                draw_own_footer,
+                key=f"{key_prefix}-{key}-ownership",
+                tooltip=own_tip,
+                ax=_ax(own_tip),
+                action=lambda: set_active_tab("claude"),
                 keep_open=True,
                 **ROW_HL,
             )
@@ -2864,13 +3073,147 @@ def _provider_card(
     return card
 
 
+def _owner_of(s: Any) -> int | None:
+    """The slot a session STARTED as (F4 ``owner_account_slot``, else the legacy ``owner_slot``)."""
+    for attr in ("owner_account_slot", "owner_slot"):
+        v = getattr(s, attr, None)
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _is_shifted(s: Any) -> bool:
+    return bool(getattr(s, "account_shifted", False) or getattr(s, "org_shifted", False))
+
+
+def _restore_allowed(owner: int | None, sessions: Any, notes: Any = ()) -> bool:
+    """F5 safety rule: ``Restore #N`` moves the GLOBAL login, which every unpinned follower reads.
+
+    Offer it only when every live follower is attributed to ``#N``; an unattributed follower or one
+    started since on another seat would be moved by the switch, so mixed or unknown owners never get it.
+    The rule itself is :func:`fleet.followers_by_owner` (the one copy the CLI uses too); *notes* are
+    the fleet pass's notes, whose unreadable registry records each count as a follower of unknown owner.
+    """
+    if owner is None:
+        return False
+    from .. import fleet as _fleet
+
+    try:
+        missing = _fleet.unreadable_records(notes or ())
+    except TypeError:
+        missing = 1
+    return set(_fleet.followers_by_owner(sessions or (), unreadable=missing)) == {owner}
+
+
+def _ownership_summary(snapshot: Any) -> dict[str, Any] | None:
+    """Followers (default-profile sessions, grouped by the slot each started as) vs pinned
+    (isolated ``bswap claude N`` profiles), plus the ASKING / THINKING counts. ``None`` when idle."""
+    sessions = tuple(getattr(snapshot, "sessions", ()) or ())
+    if not sessions:
+        return None
+    pinned = [s for s in sessions if getattr(s, "pinned", False)]
+    followers = [s for s in sessions if not getattr(s, "pinned", False)]
+    by_owner: dict[int, int] = {}
+    for s in followers:
+        o = _owner_of(s)
+        if o is not None:
+            by_owner[o] = by_owner.get(o, 0) + 1
+    owners = sorted(by_owner.items(), key=lambda kv: (-kv[1], kv[0]))
+    asking = sum(1 for s in sessions if getattr(s, "awaiting_account_choice", False))
+    thinking = sum(1 for s in sessions if getattr(s, "thinking_dropped", False))
+    shifted = sum(1 for s in followers if _is_shifted(s))
+    n_f, n_p = len(followers), len(pinned)
+    parts: list[str] = []
+    if n_f:
+        noun = "follower" if n_f == 1 else "followers"
+        if len(owners) == 1:
+            parts.append(f"{n_f} {noun} (#{owners[0][0]})")
+        elif owners:
+            parts.append(f"{n_f} {noun} ({len(owners)} owners)")
+        else:
+            parts.append(f"{n_f} {noun}")
+    if n_p:
+        parts.append(f"{n_p} pinned")
+    hub_pill: tuple[str, str, str] | None = None
+    if asking:
+        hub_pill = (f"{asking} asking", "warn_text", "belkins_warn_pill")
+    elif thinking:
+        hub_pill = (f"{thinking} thinking lost", "crit_text", "belkins_crit_pill")
+    groups = [f"{c} started as #{o}" for o, c in owners]
+    tip = [
+        f"{n_f} follower(s) on the shared ~/.claude login, {n_p} pinned (isolated bswap claude N profiles)",
+    ]
+    if groups:
+        tip.append("Followers by owner: " + ", ".join(groups))
+    if asking:
+        tip.append(f"{asking} session(s) asking which account to use (send a message in that terminal)")
+    if thinking:
+        tip.append(f"{thinking} session(s) lost extended thinking after an organization change")
+    if shifted:
+        tip.append(f"{shifted} follower(s) now spend a different account than they started on")
+    tip.append("Click to open the Claude tab")
+    return {
+        "followers": n_f,
+        "pinned": n_p,
+        "owners": owners,
+        "groups": groups,
+        "asking": asking,
+        "thinking": thinking,
+        "shifted": shifted,
+        "hub_line": " \u00b7 ".join(parts),
+        "hub_pill": hub_pill,
+        "tip": "\n".join(tip),
+    }
+
+
+def _hooks_label(snapshot: Any) -> tuple[str, bool | None]:
+    raw = getattr(snapshot, "hooks_installed", None)
+    if raw is None:
+        return "Hooks: n/a", None
+    return ("Hooks: ON" if raw else "Hooks: OFF"), bool(raw)
+
+
+def _ownership_guard_bits(snapshot: Any) -> list[tuple[str, str]]:
+    """``(label, dot_role)`` for the Shim / Hooks / Dialog strip, read straight off the snapshot
+    (the worker fills these; nothing here touches the disk)."""
+    shim_raw = getattr(snapshot, "shim_active", None)
+    if shim_raw is None:
+        shim = ("Shim: n/a", "dead_fill")
+    else:
+        shim = ("Shim: ON", "belkins_good_fill") if shim_raw else ("Shim: OFF", "belkins_warn_fill")
+    h_lbl, h_on = _hooks_label(snapshot)
+    hooks = (h_lbl, "dead_fill" if h_on is None else ("belkins_good_fill" if h_on else "belkins_warn_fill"))
+    settings = getattr(snapshot, "settings", None) or {}
+    dialog_off = bool(_LIVE_SETTINGS.get("account_dialog_off", settings.get("account_dialog_off", False)))
+    supported = bool(getattr(snapshot, "account_dialog_off_supported", False))
+    if dialog_off:
+        dialog = ("Dialog: off", "belkins_warn_fill")
+    elif supported:
+        dialog = ("Dialog: default", "belkins_good_fill")
+    else:
+        dialog = ("Dialog: default", "dead_fill")
+    return [shim, hooks, dialog]
+
+
 def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) -> _Card | None:
-    """Minimalist Active CLI Sessions card on the dedicated `✨ Claude` tab with Preserved-Thinking Guard toggle."""
+    """Ownership-aware Active Sessions card on the `\u2728 Claude` tab.
+
+    Each folder row carries ONE status badge, by priority: ``\u26a1 LATCHED`` > ``ASKING`` (the
+    ownership dialog is waiting) > ``THINKING`` (extended thinking dropped after an org change)
+    > ``\u26a0 ORG SHIFTED`` > ``PINNED #N`` > ``FOLLOWS #N``. ``Restore #N`` (a global switch) is
+    offered only when every live follower started as ``#N`` (:func:`_restore_allowed`); otherwise
+    the row offers ``Resume #N``, which copies ``bswap claude N -- --resume <id>`` and moves nobody.
+    """
     sessions = getattr(snapshot, "sessions", ()) or ()
     if not sessions:
         return None
     card = _Card("belkins_card", "belkins_card_edge", rule="belkins_claude_rule")
     total_sess = len(sessions)
+    summary = _ownership_summary(snapshot) or {}
 
     by_dir: dict[str, list[Any]] = {}
     for s in sessions:
@@ -2887,7 +3230,7 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         global _LAST_CFG_NOTE
         nxt = not _guard_on()
         _LIVE_SETTINGS["belkins_thinking_guard"] = nxt
-        _LAST_CFG_NOTE = "Guard: ON ✓" if nxt else "Guard: OFF"
+        _LAST_CFG_NOTE = "Guard: ON \u2713" if nxt else "Guard: OFF"
         if actions is not None and callable(getattr(actions, "set_setting", None)):
             actions.set_setting("belkins_thinking_guard", nxt)
 
@@ -2895,9 +3238,8 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         base = y0 + HEAD_BASE
         symbol(pen, "terminal.fill", X0, base - 4.0, 11.5, "belkins_claude_rule", "semibold")
         tw = text(pen, "Active Sessions", "title", "label", X0 + 18.0, base)
-        text(pen, f"·  {total_sess}", "caption_med", "belkins_cmm_sub", X0 + 18.0 + tw + 7.0, base - 0.5)
         g_on = _guard_on()
-        badge = "🛡️ Guard ON" if g_on else "🛡️ Guard OFF"
+        badge = "\U0001f6e1\ufe0f Guard ON" if g_on else "\U0001f6e1\ufe0f Guard OFF"
         bw = _pill_w(pen, badge)
         pen.pill(
             badge,
@@ -2908,6 +3250,8 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
             bg="belkins_good_pill" if g_on else "belkins_badge_off",
             weight="semibold",
         )
+        cnt_s = f"\u00b7  {total_sess}"
+        text(pen, cnt_s, "caption_med", "belkins_cmm_sub", X0 + 18.0 + tw + 7.0, base - 0.5)
         return base + HEAD_AFTER
 
     card.add(
@@ -2916,12 +3260,41 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         ax=f"Active Claude CLI Sessions: {total_sess} running. Preserved-Thinking Guard {'ON' if _guard_on() else 'OFF'}",
         tooltip=(
             f"{total_sess} active Claude Code CLI processes across {len(by_dir)} workspaces.\n"
-            "Click [🛡️ Guard ON/OFF] to toggle Preserved-Thinking Guard (holds mid-turn proactive switches <=90s, up to 91.5% Fable / 88% proactive buffer, switching cleanly at turn boundary).\n"
+            "Click [\U0001f6e1\ufe0f Guard ON/OFF] to toggle Preserved-Thinking Guard (holds mid-turn proactive switches <=90s, up to 91.5% Fable / 88% proactive buffer, switching cleanly at turn boundary).\n"
             "Tip: Run `bswap claude` in a project to launch an org-locked session that never loses thinking!"
         ),
         action=_toggle_guard,
         keep_open=True,
     )
+
+    # Followers grouped by the seat each STARTED as (F4): the one fact a Restore depends on.
+    groups = list(summary.get("groups") or ())
+    if groups or summary.get("pinned"):
+        n_f, n_p = int(summary.get("followers", 0)), int(summary.get("pinned", 0))
+        lines: list[str] = []
+        if groups:
+            lines.append(f"{n_f} {'follower' if n_f == 1 else 'followers'}: " + ", ".join(groups)
+                         + (f" \u00b7 {n_p} pinned" if n_p else ""))
+            lines.append(f"{n_f} fol: " + ", ".join(g.replace(" started as ", " as ") for g in groups)
+                         + (f" \u00b7 {n_p} pin" if n_p else ""))
+            lines.append(f"{n_f} followers \u00b7 {len(groups)} owners" + (f" \u00b7 {n_p} pinned" if n_p else ""))
+        else:
+            lines.append(f"{n_p} pinned \u00b7 no followers on the shared login")
+
+        def draw_owner_line(pen: Any, y0: float, cands: list[str] = lines) -> float:
+            b = y0 + 13.0
+            symbol(pen, "person.2.fill", X0 + 1.0, b - 3.6, 9.0, "belkins_cmm_icon", "semibold")
+            avail = W_INNER - 18.0
+            pick = next((c for c in cands if text_w(pen, c, "caption") <= avail), cands[-1])
+            text(pen, pick, "caption", "belkins_cmm_sub", X0 + 16.0, b, maxw=avail)
+            return b + 6.0
+
+        card.add(
+            draw_owner_line,
+            key="belkins-claude-sessions-owners",
+            tooltip=str(summary.get("tip") or ""),
+            ax=_ax(str(summary.get("tip") or "")),
+        )
     card.add(_hair(), key="belkins-claude-sessions-rule")
 
     active_slot_default = getattr(getattr(snapshot, "active", None), "slot", None)
@@ -2933,11 +3306,12 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         full_cwd = items[0][0] or short_dir
         has_abs_cwd = full_cwd.startswith("/")
         cnt = len(items)
-        any_latched = any(bool(getattr(s_obj, "latched_credits", False)) for _c, s_obj in items)
+        objs = [s_obj for _c, s_obj in items]
+        any_latched = any(bool(getattr(s_obj, "latched_credits", False)) for s_obj in objs)
         latched_sid = next(
             (
                 str(getattr(s_obj, "session_id", "") or "").strip()
-                for _c, s_obj in items
+                for s_obj in objs
                 if bool(getattr(s_obj, "latched_credits", False))
                 and str(getattr(s_obj, "session_id", "") or "").strip()
             ),
@@ -2948,23 +3322,66 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
             if (latched_sid and _SAFE_SESSION_ID_RE.fullmatch(latched_sid))
             else "claude --resume"
         )
-        any_pinned = any(bool(getattr(s_obj, "pinned", False)) for _c, s_obj in items)
-        any_shifted = any(bool(getattr(s_obj, "org_shifted", False)) for _c, s_obj in items) and not any_pinned
-        owner_slot = next(
-            (getattr(s_obj, "owner_slot", None) for _c, s_obj in items if getattr(s_obj, "owner_slot", None) is not None),
-            None,
+        any_pinned = any(bool(getattr(s_obj, "pinned", False)) for s_obj in objs)
+        any_asking = any(bool(getattr(s_obj, "awaiting_account_choice", False)) for s_obj in objs)
+        any_thinking = any(bool(getattr(s_obj, "thinking_dropped", False)) for s_obj in objs)
+        any_shifted = any(_is_shifted(s_obj) for s_obj in objs) and not any_pinned
+        owner_slot = next((_owner_of(s_obj) for s_obj in objs if _owner_of(s_obj) is not None), None)
+        pinned_slot = next(
+            (getattr(s_obj, "slot", None) for s_obj in objs if getattr(s_obj, "pinned", False)
+             and getattr(s_obj, "slot", None) is not None),
+            owner_slot,
         )
         pin_target = owner_slot if owner_slot is not None else active_slot_default
-        busy_cnt = sum(1 for _c, s_obj in items if str(getattr(s_obj, "status", "") or "") == "busy")
+        follow_slot = owner_slot if owner_slot is not None else active_slot_default
+        own_sid = next(
+            (
+                str(getattr(s_obj, "session_id", "") or "").strip()
+                for s_obj in objs
+                if _SAFE_SESSION_ID_RE.fullmatch(str(getattr(s_obj, "session_id", "") or "").strip() or "-!")
+            ),
+            "",
+        )
+        owner_resume_cmd = (
+            f"bswap claude {owner_slot} -- --resume {own_sid}" if (owner_slot is not None and own_sid)
+            else (f"bswap claude {owner_slot}" if owner_slot is not None else "")
+        )
+        busy_cnt = sum(1 for s_obj in objs if str(getattr(s_obj, "status", "") or "") == "busy")
+        restore_ok = _restore_allowed(owner_slot, sessions, getattr(snapshot, "fleet_notes", ()))
         sess_block_ref: list[Block] = []
+
+        # One status badge per row (priority order in the docstring).
+        if any_latched:
+            status_badge: tuple[str, str, str] | None = ("\u26a1 LATCHED", "belkins_flame_text", "belkins_flame_pill")
+            dot_role = "belkins_cmm_coral"
+        elif any_asking:
+            status_badge = ("ASKING", "warn_text", "belkins_warn_pill")
+            dot_role = "belkins_warn_fill"
+        elif any_thinking:
+            status_badge = ("THINKING", "crit_text", "belkins_crit_pill")
+            dot_role = "belkins_cmm_coral"
+        elif any_shifted:
+            status_badge = ("\u26a0 ORG SHIFTED", "crit_text", "belkins_crit_pill")
+            dot_role = "belkins_cmm_coral"
+        elif any_pinned:
+            status_badge = (f"PINNED #{pinned_slot}" if pinned_slot is not None else "PINNED",
+                            "belkins_cmm_aqua", "belkins_plan_pill")
+            dot_role = "belkins_cmm_aqua"
+        else:
+            status_badge = (f"FOLLOWS #{follow_slot}", "belkins_plan_text", "belkins_plan_pill") if follow_slot is not None else None
+            dot_role = "belkins_good_fill"
 
         def _row_right_pills(
             is_latch: bool = any_latched,
             is_pin: bool = any_pinned,
+            is_ask: bool = any_asking,
+            is_think: bool = any_thinking,
             is_shift: bool = any_shifted,
             own_s: Any = owner_slot,
             pin_t: Any = pin_target,
             abs_c: bool = has_abs_cwd,
+            can_restore: bool = restore_ok,
+            own_cmd: str = owner_resume_cmd,
         ) -> list[tuple[str, str, str]]:
             from .. import accounts as _acc_mod
 
@@ -2981,82 +3398,50 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
                 and fable_fleet
                 and _acc_mod.row_lacks_fable_quota(own_row)
             )
-            if is_pin and abs_c and callable(unpin_fn):
-                out_p.append(("Unpin", "belkins_cmm_sub", "belkins_badge_off"))
-            elif is_shift and own_s is not None and not own_ineligible:
-                if callable(switch_to_fn):
-                    out_p.append((f"Restore #{own_s}", "belkins_cmm_aqua", "belkins_tab_active_glass"))
-                if abs_c and callable(pin_fn):
-                    out_p.append(("📌", "good_text", "belkins_good_pill"))
-            elif not is_pin and abs_c and pin_t is not None and callable(pin_fn):
+            restore_pill = (f"Restore #{own_s}", "belkins_cmm_aqua", "belkins_tab_active_glass")
+            resume_pill = (f"Resume #{own_s}", "belkins_cmm_aqua", "belkins_plan_pill")
+            if is_pin:
+                if abs_c and callable(unpin_fn):
+                    out_p.append(("Unpin", "belkins_cmm_sub", "belkins_badge_off"))
+            elif (is_ask or is_think or is_shift) and own_s is not None and not own_ineligible:
+                if can_restore and callable(switch_to_fn):
+                    out_p.append(restore_pill)
+                elif is_think and abs_c and callable(pin_fn):
+                    out_p.append((f"Pin #{own_s}", "belkins_cmm_sub", "belkins_badge_off"))
+                elif own_cmd:
+                    out_p.append(resume_pill)
+                if is_shift and abs_c and callable(pin_fn):
+                    out_p.append(("\U0001f4cc", "good_text", "belkins_good_pill"))
+            elif not (is_ask or is_think or is_shift) and abs_c and pin_t is not None and callable(pin_fn):
                 out_p.append((f"Pin #{pin_t}", "belkins_cmm_sub", "belkins_badge_off"))
             return out_p
+
+        right_pills = _row_right_pills()
 
         def draw_sess_row(
             pen: Any,
             y0: float,
             name_s: str = short_dir,
             n_cnt: int = cnt,
-            is_latch: bool = any_latched,
-            is_pin: bool = any_pinned,
-            is_shift: bool = any_shifted,
-            r_pills: list[tuple[str, str, str]] = _row_right_pills(),
+            badge: tuple[str, str, str] | None = status_badge,
+            dot: str = dot_role,
+            r_pills: list[tuple[str, str, str]] = right_pills,
         ) -> float:
             b = y0 + 17.5
-            dot_role = (
-                "belkins_cmm_coral"
-                if is_latch
-                else ("belkins_cmm_aqua" if is_pin else ("belkins_cmm_coral" if is_shift else "belkins_good_fill"))
-            )
-            pen.circle(X0 + 4.0, b - 6.8, 5.6, dot_role)
-            cnt_s = f"{n_cnt}" if n_cnt > 1 else "1"
-            text(pen, cnt_s, "caption_med", "belkins_cmm_sub", X1 - 2.0, b, right=True)
+            pen.circle(X0 + 4.0, b - 6.8, 5.6, dot)
+            text(pen, str(n_cnt), "caption_med", "belkins_cmm_sub", X1 - 2.0, b, right=True)
             cur_r = X1 - 16.0
             for plbl, prole, pbg in reversed(r_pills):
                 pw = _pill_w(pen, plbl)
                 pen.pill(plbl, cur_r - pw, b - 0.5, F["tag"][0], role=prole, bg=pbg, weight="semibold")
                 cur_r -= pw + 4.5
-            status_lbl = (
-                "⚡ LATCHED"
-                if is_latch
-                else ("PINNED" if is_pin else ("⚠ ORG SHIFTED" if is_shift else ""))
-            )
-            status_reserve = (_pill_w(pen, status_lbl) + 8.0) if status_lbl else 0.0
+            status_reserve = (_pill_w(pen, badge[0]) + 8.0) if badge else 0.0
             max_nw = max(48.0, cur_r - (X0 + 16.0) - status_reserve - 6.0)
             nw = text(pen, name_s, "primary_med", "label", X0 + 16.0, b, maxw=max_nw)
-            if is_latch:
-                pen.pill(
-                    "⚡ LATCHED",
-                    X0 + 16.0 + nw + 6.0,
-                    b - 0.5,
-                    F["tag"][0],
-                    role="belkins_flame_text",
-                    bg="belkins_flame_pill",
-                    weight="semibold",
-                )
-            elif is_pin:
-                pen.pill(
-                    "PINNED",
-                    X0 + 16.0 + nw + 6.0,
-                    b - 0.5,
-                    F["tag"][0],
-                    role="belkins_cmm_aqua",
-                    bg="belkins_tab_active_glass",
-                    weight="semibold",
-                )
-            elif is_shift:
-                pen.pill(
-                    "⚠ ORG SHIFTED",
-                    X0 + 16.0 + nw + 6.0,
-                    b - 0.5,
-                    F["tag"][0],
-                    role="crit_text",
-                    bg="belkins_crit_pill",
-                    weight="semibold",
-                )
+            if badge:
+                pen.pill(badge[0], X0 + 16.0 + nw + 6.0, b - 0.5, F["tag"][0], role=badge[1], bg=badge[2], weight="semibold")
             return b + 9.5
 
-        right_pills = _row_right_pills()
         row_action: Callable[[], None] | None = None
         row_click_x: Callable[[float], None] | None = None
         default_keep_open = True
@@ -3064,15 +3449,15 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         if right_pills:
             def _make_sess_handlers(
                 cwd_p: str = full_cwd,
-                name_s: str = short_dir,
                 is_latch: bool = any_latched,
                 resume_s: str = resume_cmd,
-                is_pin: bool = any_pinned,
+                own_cmd: str = owner_resume_cmd,
                 is_shift: bool = any_shifted,
                 own_s: Any = owner_slot,
                 pin_t: Any = pin_target,
                 r_pills: list[tuple[str, str, str]] = right_pills,
                 bref: list[Block] = sess_block_ref,
+                urgent: bool = bool(any_latched or any_shifted or any_asking or any_thinking),
             ) -> tuple[Callable[[], None] | None, Callable[[float], None], bool]:
                 def _exec_pill(lbl: str) -> None:
                     global _LAST_CFG_NOTE
@@ -3081,24 +3466,34 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
                             blk.keep_open = True
                         _copy_text(resume_s, actions)
                         _LAST_CFG_NOTE = (
-                            "Copied `claude --resume …` — paste in terminal to clear credits latch ✓"
+                            "Copied `claude --resume \u2026` \u2014 paste in terminal to clear credits latch \u2713"
                         )
                     elif lbl.startswith("Restore #") and own_s is not None and callable(switch_to_fn):
                         for blk in bref:
                             blk.keep_open = False
                         switch_to_fn(int(own_s))
-                    elif lbl in ("📌",) or lbl.startswith("Pin #"):
-                        slot_val = int(own_s if is_shift and own_s is not None else pin_t)
+                    elif lbl.startswith("Resume #") and own_cmd:
+                        for blk in bref:
+                            blk.keep_open = True
+                        _copy_text(own_cmd, actions)
+                        _LAST_CFG_NOTE = f"Copied `bswap claude {own_s} -- --resume \u2026` \u2713"
+                    elif lbl in ("\U0001f4cc",) or lbl.startswith("Pin #"):
+                        slot_val = int(own_s if (is_shift or lbl.startswith("Pin #")) and own_s is not None else pin_t)
+                        if lbl.startswith("Pin #"):
+                            try:
+                                slot_val = int(lbl.split("#", 1)[1])
+                            except (IndexError, ValueError):
+                                pass
                         for blk in bref:
                             blk.keep_open = True
                         if callable(pin_fn):
                             pin_fn(cwd_p, slot_val)
-                        _LAST_CFG_NOTE = f"Pinned → #{slot_val} ✓"
+                        _LAST_CFG_NOTE = f"Pinned \u2192 #{slot_val} \u2713"
                     elif lbl == "Unpin" and callable(unpin_fn):
                         for blk in bref:
                             blk.keep_open = True
                         unpin_fn(cwd_p)
-                        _LAST_CFG_NOTE = "Unpinned ✓"
+                        _LAST_CFG_NOTE = "Unpinned \u2713"
 
                 def _on_cx(click_x: float) -> None:
                     m = _Measure()
@@ -3109,8 +3504,8 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
                             _exec_pill(plbl)
                             return
                         cur_r -= pw + 4.5
-                    # Clicking anywhere on a latched or shifted row defaults to primary recovery action
-                    if (is_latch or is_shift) and r_pills:
+                    # Clicking anywhere on a row that needs recovery defaults to its primary action
+                    if urgent and r_pills:
                         _exec_pill(r_pills[0][0])
 
                 def _default_act() -> None:
@@ -3122,30 +3517,83 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
 
         if any_latched:
             mode_str = (
-                f"⚡ Usage-credits latch active! Run `/exit && {resume_cmd}` to reload onto the healthy active seat "
+                f"\u26a1 Usage-credits latch active! Run `/exit && {resume_cmd}` to reload onto the healthy active seat "
                 "(click Copy Resume to copy command)."
+            )
+        elif any_asking:
+            mode_str = (
+                f"Claude Code is asking which account to use (this session started as #{owner_slot}). "
+                + (f"Restore #{owner_slot} switches the shared login back." if restore_ok
+                   else f"Other followers started on other seats, so Restore is withheld: Resume #{owner_slot} "
+                        f"copies `bswap claude {owner_slot} -- --resume \u2026` for an isolated relaunch.")
+            )
+        elif any_thinking:
+            mode_str = (
+                "Extended thinking was dropped: the conversation crossed into another organization. "
+                + (f"Restore #{owner_slot} switches back." if restore_ok
+                   else f"Pin #{owner_slot} keeps this folder on its own seat from the next launch.")
             )
         elif any_pinned:
             mode_str = "Org-Pinned profile (immune to global switches; click Unpin to release)"
         elif any_shifted:
             mode_str = (
-                f"⚠ Organization shifted since session started on slot #{owner_slot}! "
-                f"Click Restore #{owner_slot} to switch back or 📌 to org-pin this folder."
+                f"\u26a0 Organization shifted since session started on slot #{owner_slot}! "
+                + (f"Click Restore #{owner_slot} to switch back or \U0001f4cc to org-pin this folder." if restore_ok
+                   else f"Followers started on other seats too, so Restore is withheld; Resume #{owner_slot} or \U0001f4cc.")
             )
         else:
-            mode_str = "Shared ~/.claude profile (protected by Thinking Guard while busy; click Pin to lock org)"
+            mode_str = (
+                f"Follows the shared ~/.claude login (started as #{follow_slot}); protected by Thinking Guard while busy. "
+                "Click Pin to lock its org"
+            )
 
+        badge_ax = f" \u00b7 {status_badge[0]}" if status_badge else ""
         card.add(
             draw_sess_row,
             key=f"belkins-claude-session-dir-{idx}",
-            ax=f"{short_dir}: {cnt} active Claude sessions ({full_cwd})" + (" · ⚡ LATCHED" if any_latched else ""),
-            tooltip=f"{full_cwd}\n{cnt} session(s) ({busy_cnt} busy) · {mode_str}\nTip: Run `bswap claude` in this folder to launch an isolated session.",
+            ax=f"{short_dir}: {cnt} active Claude sessions ({full_cwd}){badge_ax}",
+            tooltip=f"{full_cwd}\n{cnt} session(s) ({busy_cnt} busy) \u00b7 {mode_str}\nTip: Run `bswap claude` in this folder to launch an isolated session.",
             action=row_action,
             on_click_x=row_click_x,
             keep_open=default_keep_open,
             block_ref=sess_block_ref,
             **(ROW_HL if row_action is not None else {}),
         )
+
+    # 24 pt Ownership Guard strip: is the shim routing launches, are the hooks firing, and is
+    # Claude Code's own cross-account dialog on (default) or opted out. Click -> Settings > Engine.
+    guard_bits = _ownership_guard_bits(snapshot)
+
+    def draw_guard_strip(pen: Any, y0: float, bits: list[tuple[str, str]] = guard_bits) -> float:
+        b = y0 + 15.5
+        x = X0 + 1.0
+        for lbl, dot in bits:
+            pen.circle(x + 3.0, b - 6.4, 4.6, dot)
+            x += 10.0 + text(pen, lbl, "caption_med", "belkins_cmm_sub", x + 10.0, b) + 12.0
+        symbol(pen, "gearshape.fill", X1 - 9.0, b - 3.8, 9.5, "belkins_cmm_icon", "semibold")
+        return y0 + 24.0
+
+    guard_tip = (
+        " \u00b7 ".join(lbl for lbl, _d in guard_bits)
+        + "\nShim: the bswap claude/codex shims route new launches to their owner seat"
+        "\nHooks: Belkins Claude Code hooks record ownership crossings as they happen"
+        "\nDialog: Claude Code's cross-account dialog (default ON; CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG opts out,"
+        " it never fixes cross-org thinking)\nClick to open Settings \u25b8 Engine & Updates"
+    )
+
+    def _open_engine() -> None:
+        set_cfg_subtab("engine")
+        set_active_tab("config")
+
+    card.add(
+        draw_guard_strip,
+        key="belkins-claude-sessions-guard",
+        ax=_ax(guard_tip),
+        tooltip=guard_tip,
+        action=_open_engine,
+        keep_open=True,
+        **ROW_HL,
+    )
 
     # SPEC-CAPACITY 13.5: the per-session memory, spend and state live on the Mac tab; this card
     # keeps its folder controls and gains one row that goes there, the menu kept open.
@@ -3154,7 +3602,7 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         symbol(pen, "memorychip", X0, b - 3.6, 9.5, "belkins_cmm_icon", "semibold")
         text(pen, "Memory, spend and state per session", "caption_med", "belkins_cmm_sub", X0 + 16.0, b,
              maxw=X1 - 40.0 - (X0 + 16.0))
-        text(pen, "Mac ▸", "caption_med", "belkins_cmm_aqua", X1 - 2.0, b, right=True)
+        text(pen, "Mac \u25b8", "caption_med", "belkins_cmm_aqua", X1 - 2.0, b, right=True)
         return y0 + 20.0
 
     card.add(
@@ -3174,21 +3622,24 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
 
 
 def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
-    """Weighted 8-tab RPG glass pill strip (`Hub | Mac | Claude | Codex | AGY | Evo | Vault | Settings`) with bottom energy bar."""
+    """Spacious 5-tab primary bar (`Hub | Claude | Codex | Mac | AGY`, 336 pt) with a bottom energy bar.
+
+    ``Evo``/``Vault`` live behind the command header's pills and ``Settings`` behind the dock's
+    gear, so no pill is narrower than 58 pt and no label ever collides with its symbol. While one
+    of those secondary views is open no primary pill is lit, which is what tells the eye it is
+    off the main row.
+    """
     del claude_count, codex_count
     bar_w = W - 2 * CARD_X
     bounds = _tab_bounds()
-    bar_h = 30.0
-    total_h = 35.0
+    bar_h = 32.0
+    total_h = 36.0
     game_icons = {
         "party": "square.grid.2x2.fill",
         "mac": "memorychip",
         "claude": "sparkles",
         "codex": "terminal.fill",
         "antigravity": "atom",
-        "dex": "trophy.fill",
-        "shop": "shield.lefthalf.filled",
-        "config": "gearshape.fill",
     }
 
     def paint(pen: Pen, w: float, h: float) -> None:
@@ -3204,7 +3655,7 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
         except Exception:
             NSBezierPath = None  # type: ignore[assignment]
 
-        active_idx = next((i for i, (tid, _, _, _) in enumerate(bounds) if tid == _ACTIVE_TAB), 0)
+        active_idx = next((i for i, (tid, _, _, _) in enumerate(bounds) if tid == _ACTIVE_TAB), -1)
         if not isinstance(pen, _Measure) and NSBezierPath is not None:
             NSColor.colorWithSRGBRed_green_blue_alpha_(1.0, 1.0, 1.0, 0.07).setFill()
             for div_i in range(1, len(bounds)):
@@ -3244,27 +3695,24 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
             txt_role = "label" if is_act else "belkins_cmm_sub"
             ic_role = (accent_role if tab_id == "antigravity" else "belkins_cmm_aqua") if is_act else "belkins_cmm_icon"
             ic_name = _TAB_ICONS.get(tab_id, game_icons.get(tab_id, "sparkles"))
-            fk_lbl = "tag"
+            fk_lbl = "tab"
             tw_lbl = text_w(pen, label, fk_lbl)
-            ic_sz = 7.2
-            ic_adv = 10.2
+            ic_sz = 8.5
+            ic_adv = 14.0
             tot_w = ic_adv + tw_lbl
-            start_x = tx + max(2.0, (seg_w - tot_w) / 2.0)
-            mid_y = y + 13.8
+            start_x = tx + max(4.0, (seg_w - tot_w) / 2.0)
+            mid_y = y + 15.0
             sw = symbol(pen, ic_name, start_x, mid_y, ic_sz, ic_role, "semibold")
-            txt_x = start_x + max(ic_adv - 0.5, (sw + 1.6) if sw > 0 else ic_adv)
-            # Some symbols draw wider than the 10.2 pt advance the widths were measured with
-            # (terminal.fill 11, trophy.fill and memorychip 10 at this size): the gap after the
-            # icon gives way, never the label.
-            txt_x = min(txt_x, (tx1 - 1.5) - tw_lbl)
-            avail_w = max(10.0, (tx1 - 1.5) - txt_x)
+            txt_x = start_x + max(ic_adv, (sw + 4.0) if sw > 0 else ic_adv)
+            txt_x = min(txt_x, (tx1 - 3.0) - tw_lbl)
+            avail_w = max(10.0, (tx1 - 3.0) - txt_x)
             text(
                 pen,
                 label,
                 fk_lbl,
                 txt_role,
                 txt_x,
-                y + 17.2,
+                y + 18.8,
                 maxw=avail_w,
             )
 
@@ -3278,15 +3726,18 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
 
     def cycle_tab() -> None:
         ids = [t[0] for t in TABS]
-        cur = ids.index(_ACTIVE_TAB) if _ACTIVE_TAB in ids else 0
+        cur = ids.index(_ACTIVE_TAB) if _ACTIVE_TAB in ids else -1
         set_active_tab(ids[(cur + 1) % len(ids)])
 
     return Block(
         total_h,
         paint,
         key="belkins-tab-bar",
-        tooltip="Switch Belkins Command Center tabs (Hub, Mac, Claude, Codex, AGY, Evo, Vault, Settings)",
-        ax="Belkins Tabs: Hub, Mac, Claude, Codex, AGY, Evo, Vault, Settings",
+        tooltip=(
+            "Switch Belkins Command Center tabs (Hub, Claude, Codex, Mac, AGY).\n"
+            "Evo & Vault: click Lv / ✦ in the header · Settings: ⚙ in the dock"
+        ),
+        ax="Belkins Tabs: Hub, Claude, Codex, Mac, AGY",
         action=cycle_tab,
         on_click_x=on_click_x,
         keep_open=True,
@@ -3444,8 +3895,16 @@ def _reset_radar_card(
     *,
     expanded: bool = False,
     key_prefix: str = "belkins-hub-radar",
+    hide_relogin_advisor: bool = False,
+    compact_limit: int = 3,
 ) -> _Card | None:
-    """Unified Minimalist Luxury ``↺ Reset Radar`` card for the Hub tab."""
+    """Unified Minimalist Luxury ``↺ Reset Radar`` card for the Hub tab.
+
+    Every fact appears once: banked Codex credits live in the Codex runway box (not again in
+    the header), the next Fable unlock's alias lives on its timeline row (the runway box says
+    only *when*), and the re-login advisor stays off the Hub when the provider cards above
+    already count the locked seats (``hide_relogin_advisor``).
+    """
     if radar is None:
         return None
     events = tuple(getattr(radar, "events", ()) or ())
@@ -3482,10 +3941,10 @@ def _reset_radar_card(
                     pass
 
     card = _Card("belkins_card", "belkins_card_edge", rule="belkins_codex_rule")
-    can_expand = len(events) > 3
+    can_expand = len(events) > compact_limit
     toggle_lbl = "Compact" if expanded else "Show all"
 
-    # 1. Header: `↺ Reset Radar` + live banked reset credits badge + expandable toggle pill
+    # 1. Header: `↺ Reset Radar` + expandable toggle pill (banked credits live in the Codex box)
     def draw_head(pen: Any, y0: float) -> float:
         base = y0 + HEAD_BASE
         cur_r = X1
@@ -3501,22 +3960,6 @@ def _reset_radar_card(
                 weight="semibold",
             )
             cur_r -= tw_tog + 5.0
-        if live_credits > 0:
-            cr_lbl = f"↺ {live_credits}× banked"
-            cr_role = "good_text" if usable_credits > 0 else "belkins_cmm_aqua"
-            cr_bg = "belkins_good_pill" if usable_credits > 0 else "belkins_plan_pill"
-            tw_cr = _pill_w(pen, cr_lbl)
-            if cur_r - tw_cr >= X0 + 96.0:
-                pen.pill(
-                    cr_lbl,
-                    cur_r - tw_cr,
-                    base - 0.5,
-                    F["tag"][0],
-                    role=cr_role,
-                    bg=cr_bg,
-                    weight="semibold",
-                )
-                cur_r -= tw_cr + 5.0
         text(pen, "↺ Reset Radar", "title", "label", X0, base, maxw=max(80.0, cur_r - X0 - 4.0))
         return base + HEAD_AFTER - 2.0
 
@@ -3548,7 +3991,8 @@ def _reset_radar_card(
     # 2. Compact 2-pill Fleet Runway Strip (Claude Fable + Codex)
     fable_line1 = f"✦ Fable: {fable_free:.1f}/{fable_total} seats" if fable_total > 0 else "✦ Fable: —"
     if claude_next is not None:
-        fable_line2 = f"Next 🔓 {getattr(claude_next, 'alias', '')} {getattr(claude_next, 'countdown_label', '')}".strip()
+        # The alias is on the timeline row right below; the box says only when.
+        fable_line2 = f"🔓 next in {getattr(claude_next, 'countdown_label', '')}".strip()
         fable_line2_role = "good_text"
     elif claude_locked > 0:
         fable_line2 = f"{claude_locked} locked (re-login)"
@@ -3559,7 +4003,7 @@ def _reset_radar_card(
 
     codex_line1 = f"◈ Codex: {codex_free:.1f}/{codex_total} seats" if codex_total > 0 else "◈ Codex: —"
     if live_credits > 0 and codex_next is not None:
-        codex_line2 = f"↺ {live_credits}× · 🔓 {getattr(codex_next, 'countdown_label', '')}".strip()
+        codex_line2 = f"↺ {live_credits}× banked · 🔓 {getattr(codex_next, 'countdown_label', '')}".strip()
         codex_line2_role = "good_text" if usable_credits > 0 else "belkins_cmm_aqua"
     elif live_credits > 0:
         codex_line2 = (
@@ -3608,7 +4052,7 @@ def _reset_radar_card(
     )
 
     # 3. Upcoming Resets Timeline (top 3 in compact, up to 8 in expanded)
-    limit = 8 if expanded else 3
+    limit = 8 if expanded else compact_limit
     shown_events = events[:limit]
     if shown_events:
         card.add(_hair(), key=f"{key_prefix}-rule")
@@ -3625,9 +4069,9 @@ def _reset_radar_card(
             ev_no_fable = bool(getattr(ev, "no_fable", False))
             ev_active = bool(getattr(ev, "is_active", False))
 
-            time_s = " · ".join(p for p in (ev_countdown, ev_reset_lbl) if p)
+            time_s = ev_countdown or ev_reset_lbl
             if ev_kind == "unlock":
-                p_lbl, p_role, p_bg = "🔓 UNLOCK", "good_text", "belkins_good_pill"
+                p_lbl, p_role, p_bg = "🔓", "good_text", "belkins_good_pill"
             elif ev_kind == "perishable":
                 p_lbl, p_role, p_bg = "⏳ USE", "warn_text", "belkins_warn_pill"
             else:
@@ -3642,7 +4086,8 @@ def _reset_radar_card(
             else:
                 glyph = "◈"
                 glyph_role = "belkins_codex_rule"
-            label_s = f"{ev_alias} · {ev_window}" if ev_window else ev_alias
+            short_alias = _short_alias(ev_alias)
+            label_s = short_alias
             lbl_role = "belkins_cmm_sub" if (ev_disabled or ev_no_fable) else "label"
             time_role = "good_text" if (ev_kind == "unlock" and ev_secs <= 3_600.0) else "belkins_cmm_sub"
 
@@ -3667,22 +4112,22 @@ def _reset_radar_card(
                 pb: str = p_bg,
                 ts: str = time_s,
                 tr: str = time_role,
+                win: str = ev_window,
             ) -> float:
                 b = y0 + 16.5
-                tw_time = text(pen, ts, "num_small", tr, X1, b, right=True, maxw=112.0)
+                tw_time = text(pen, ts, "num_small", tr, X1, b, right=True, maxw=78.0)
                 pw_st = _pill_w(pen, pl)
                 pill_x = X1 - tw_time - 6.0 - pw_st
                 pen.pill(pl, pill_x, b - 0.5, F["tag"][0], role=pr, bg=pb, weight="semibold")
                 gw = text(pen, g, "caption_med", gr, X0 + 2.0, b)
-                text(
-                    pen,
-                    lbl,
-                    "caption_med",
-                    lr,
-                    X0 + 2.0 + gw + 4.5,
-                    b,
-                    maxw=max(42.0, pill_x - (X0 + 2.0 + gw + 10.0)),
-                )
+                lx = X0 + 2.0 + gw + 4.5
+                lw = text(pen, lbl, "caption_med", lr, lx, b, maxw=max(42.0, pill_x - lx - 6.0))
+                # The window name is a quiet suffix: drawn whole when it fits, else left to the tooltip.
+                if win:
+                    win_s = f"·  {win}"
+                    wx = lx + lw + 6.0
+                    if wx + text_w(pen, win_s, "caption") <= pill_x - 6.0:
+                        text(pen, win_s, "caption", "belkins_cmm_sub", wx, b)
                 return b + 9.0
 
             v_label = (
@@ -3703,7 +4148,7 @@ def _reset_radar_card(
             card.add(
                 draw_event_row,
                 key=f"{key_prefix}-ev-{idx}",
-                ax=f"{v_label} {ev_alias} {ev_window}: {p_lbl}, {time_s}",
+                ax=f"{v_label} {ev_alias} {ev_window}: {'unlocks' if ev_kind == 'unlock' else p_lbl} in {ev_countdown}, {ev_reset_lbl}",
                 tooltip=ev_tip,
                 action=ev_act,
                 keep_open=False,
@@ -3714,7 +4159,11 @@ def _reset_radar_card(
     rec_kind = str(getattr(rec, "kind", "") or "") if rec is not None else ""
     rec_headline = str(getattr(rec, "headline", "") or "").strip() if rec is not None else ""
     rec_detail = str(getattr(rec, "detail", "") or "").strip() if rec is not None else ""
-    if rec_kind in ("burn_perishable", "use_reset_credit", "unlock_soon", "relogin_capacity") and rec_headline:
+    if (
+        rec_kind in ("burn_perishable", "use_reset_credit", "unlock_soon", "relogin_capacity")
+        and rec_headline
+        and not (hide_relogin_advisor and rec_kind == "relogin_capacity")
+    ):
         adv_style = {
             "use_reset_credit": ("belkins_good_pill", "good_text", "bolt.fill"),
             "burn_perishable": ("belkins_warn_pill", "warn_text", "hourglass"),
@@ -3867,8 +4316,15 @@ def _hub_bento_blocks(
     view_mode: str = "luxury",
     key_prefix: str = "belkins-hub",
     radar: Any = None,
+    density: int = 0,
 ) -> list[Block]:
-    """Build Unified Dual-Party Command Center supporting all 4 Hub View Styles (`luxury`, `detailed`, `bento`, `cleanmymac`)."""
+    """Build Unified Dual-Party Command Center supporting all 4 Hub View Styles (`luxury`, `detailed`, `bento`, `cleanmymac`).
+
+    ``density`` folds the Hub step by step until it fits the 760 pt budget (see :func:`build`):
+    1 tightens card gaps and the spend tiles, 2 shows two Reset Radar rows, 3 one standby seat
+    per provider card, 4 one Reset Radar row. Nothing is ever cut mid-word; what folds is in
+    the provider tabs, the expanded radar and every tooltip.
+    """
     out: list[Block] = []
     upd_banner = _update_ready_banner_block(snapshot, actions, key_prefix=key_prefix)
     if upd_banner is not None:
@@ -4086,7 +4542,9 @@ def _hub_bento_blocks(
             and str(getattr(getattr(snapshot, "antigravity", None), "probe_mode", "") or "").lower() != "disabled"
         )
         dense_luxury = bool(view_mode == "luxury" and upd_banner is not None and agy_would_show and radar is not None)
+        dense_luxury = dense_luxury or density >= 1
         card_gap = 2.0 if dense_luxury else 4.0
+        hub_rows = 1 if density >= 3 else 2
         if urgent_extras and not claude_spec and not codex_spec:
             extra_card = _Card("belkins_card", "belkins_card_edge", rule="belkins_attn_rule")
             for i, line in enumerate(urgent_extras):
@@ -4101,6 +4559,7 @@ def _hub_bento_blocks(
                 key_prefix=key_prefix,
                 expand_attn=expand_all,
                 extra_notes=list(extras),
+                hub_rows=hub_rows,
             ).blocks(card_gap, card_gap)
 
         if codex_spec:
@@ -4110,6 +4569,7 @@ def _hub_bento_blocks(
                 key_prefix=key_prefix,
                 expand_attn=expand_all,
                 extra_notes=list(extras) if not claude_spec else None,
+                hub_rows=hub_rows,
             ).blocks(card_gap, card_gap)
 
     # 3a. Compact Antigravity & Gemini 4 Glass Strip (36pt, across all 4 Hub views)
@@ -4123,7 +4583,9 @@ def _hub_bento_blocks(
         out.append(cap_strip)
 
     dense_hub = bool(view_mode == "luxury" and upd_banner is not None and agy_strip is not None and radar is not None)
+    dense_hub = dense_hub or density >= 1
     radar_gap = 2.0 if dense_hub else 4.0
+    compact_limit = 1 if density >= 4 else (2 if density >= 2 else 3)
 
     # 3b. Unified Fleet Reset Radar Card (compact top-3 + expandable top-8 in-menu!)
     if radar is not None:
@@ -4134,10 +4596,12 @@ def _hub_bento_blocks(
             actions,
             expanded=False,
             key_prefix=f"{key_prefix}-radar",
+            hide_relogin_advisor=bool(items),
+            compact_limit=compact_limit,
         )
         if compact_radar is not None:
             compact_blocks = compact_radar.blocks(radar_gap, radar_gap)
-            if len(radar_events) > 3:
+            if len(radar_events) > compact_limit:
                 for blk in compact_blocks:
                     blk.is_visible = lambda: not _RESET_RADAR_EXPANDED
                 out += compact_blocks
@@ -4147,6 +4611,7 @@ def _hub_bento_blocks(
                     actions,
                     expanded=True,
                     key_prefix=f"{key_prefix}-radar-exp",
+                    hide_relogin_advisor=bool(items),
                 )
                 if exp_radar is not None:
                     exp_blocks = exp_radar.blocks(radar_gap, radar_gap)
@@ -4201,16 +4666,18 @@ def _hub_bento_blocks(
                     b = ty + boff
                     fill, edge, _ = _card_surface_roles("belkins_card", "belkins_card_edge", None)
 
-                    # Left Pill: Today (`⚡ Today` · `$388`)
+                    # Left Pill: Today (`⚡ Today est.` · `$388`) - notional API list-price spend (SPEC 4.3)
                     draw_glass_tile(pen, lx0, ty, tile_w, th, 10.0, fill, edge)
                     symbol(pen, "bolt.fill", lx0 + 13.0, b - 3.8, 10.5, "belkins_flame_rule", "semibold")
-                    text(pen, "Today", "primary_med", "belkins_cmm_sub", lx0 + 28.0, b)
+                    tw_today = text(pen, "Today", "primary_med", "belkins_cmm_sub", lx0 + 28.0, b)
+                    text(pen, "est.", "caption", "belkins_cmm_sub", lx0 + 28.0 + tw_today + 4.0, b)
                     text(pen, _compact_usd_str(usd_today), "hero_name", "label", lx0 + tile_w - 14.0, b, right=True)
 
-                    # Right Pill: 30d (`◈ 30d` · `$58.1K`)
+                    # Right Pill: 30d (`◈ 30d est.` · `$58.1K`)
                     draw_glass_tile(pen, rx0, ty, tile_w, th, 10.0, fill, edge)
                     symbol(pen, "sparkles", rx0 + 13.0, b - 3.8, 10.5, "belkins_cmm_icon", "semibold")
-                    text(pen, "30d", "primary_med", "belkins_cmm_sub", rx0 + 28.0, b)
+                    tw_30 = text(pen, "30d", "primary_med", "belkins_cmm_sub", rx0 + 28.0, b)
+                    text(pen, "est.", "caption", "belkins_cmm_sub", rx0 + 28.0 + tw_30 + 4.0, b)
                     text(pen, _compact_usd_str(usd_30d), "hero_name", "label", rx0 + tile_w - 14.0, b, right=True)
 
                 burn_key = "belkins-party-burn-velocity" if key_prefix == "belkins-hub" else f"{key_prefix}-burn-velocity"
@@ -4219,8 +4686,8 @@ def _hub_bento_blocks(
                         tel_block_h,
                         paint_telemetry,
                         key=burn_key,
-                        ax=f"Today Burn {format_usd(usd_today)} ({xp_str}), 30d Spend {format_usd(usd_30d)}, 7d average {format_usd(avg_7d)} per day.",
-                        tooltip=f"Today: {format_usd(usd_today)} · {format_tokens(tok_today)} tokens ({xp_str})\n30d: {format_usd(usd_30d)} · {format_usd(avg_7d)}/d avg · {sess_cnt} active CLI sessions\nClick to open the full HTML Command Center.",
+                        ax=f"Today Burn {format_usd(usd_today)} ({xp_str}), 30d Spend {format_usd(usd_30d)}, 7d average {format_usd(avg_7d)} per day. Estimated at API list prices.",
+                        tooltip=f"Today: {format_usd(usd_today)} · {format_tokens(tok_today)} tokens ({xp_str})\n30d: {format_usd(usd_30d)} · {format_usd(avg_7d)}/d avg · {sess_cnt} active CLI sessions\nest. = notional spend at API list prices, not what a subscription bills\nClick to open the full HTML Command Center.",
                         action=dash_act,
                         no_hover_bg=True,
                     )
@@ -4502,7 +4969,8 @@ def _hub_antigravity_strip_block(
 
     def paint_strip(pen: Pen, w: float, h: float) -> None:
         _draw_cmm_backdrop(pen, w, h)
-        fill, edge, _ = _card_surface_roles("belkins_tile_agy", "belkins_card_edge", None)
+        # Neutral card surface like every sibling: the sapphire lives in the atom and the pill.
+        fill, edge, _ = _card_surface_roles("belkins_card", "belkins_card_edge", None)
         draw_glass_tile(pen, CARD_X, 2.0, W - 2 * CARD_X, 32.0, 9.0, fill, edge)
         b = 21.8
         symbol(pen, "atom", X0 - 3.0, b - 4.0, 11.0, "belkins_agy_rule", "semibold")
@@ -4540,6 +5008,19 @@ def _hub_antigravity_strip_block(
     )
 
 
+_COMPACT_STATE_PILL: dict[str, str] = {"running hot": "hot"}
+"""Hub strip pill words shortened so the pill never crowds the figure beside it."""
+
+
+def _slots_phrase(token: str) -> str:
+    """``+4`` -> ``4 slots``, ``+1`` -> ``1 slot``; anything else (``mem!``, ``""``) verbatim."""
+    m = re.fullmatch(r"\+(\d+)", str(token or "").strip())
+    if not m:
+        return str(token or "").strip()
+    n = int(m.group(1))
+    return f"{n} slot" if n == 1 else f"{n} slots"
+
+
 def _hub_capacity_strip_block(
     snapshot: Any,
     actions: ThemeActions,
@@ -4548,12 +5029,13 @@ def _hub_capacity_strip_block(
 ) -> Block | None:
     """Compact 36 pt Mac strip (SPEC-CAPACITY 4.13), modelled on the AGY strip.
 
-    ``Mac +4 · orbit-7c 2.1 GB · Browser 3.4 GB`` with the state word in a pill
+    ``Mac · 4 slots · orbit-7c 2.1 GB`` with the state word in a pill
     tinted by the snapshot's severity; every other figure (machine lines,
-    every holder, the panel's own footprint) is in the tooltip. An alarm takes
-    the holders' place on the strip itself (``Mac +4 · node vitest · growing
-    fast``), and on a Mac whose state is calm the pill says ``runaway`` (or
-    ``over cap``) in the warning tone: this is the default layout, and a
+    every holder, the panel's own footprint) is in the tooltip. One holder only,
+    and dropped whole when it would not fit: a figure is never cut mid-number. An
+    alarm takes the holder's place on the strip itself (``Mac · 4 slots · node
+    vitest · growing fast``), and on a Mac whose state is calm the pill says
+    ``runaway`` (or ``over cap``) in the warning tone: this is the default layout, and a
     tooltip is not where a process growing by gigabytes may hide.
     Absent snapshot, absent strip. A failed pass reads "readings unavailable"
     with its notes in the tooltip and draws no figure, and so does a reading the
@@ -4586,11 +5068,15 @@ def _hub_capacity_strip_block(
         from ..capacity import headroom_token
 
         token = headroom_token(snapshot.capacity) if current else ""
-        beside = view.alert_line or (capacity_holders_line(view, 2) if current else "")
-        head_txt = f"Mac {token}".strip()  # no figure when not current: the pill says so
+        alert_beside = view.alert_line or ""
+        # One holder, never two: the strip must never cut a figure mid-number (every holder is
+        # in the tooltip and on the Mac tab).
+        beside = alert_beside or (capacity_holders_line(view, 1) if current else "")
+        head_txt = " · ".join(p for p in ("Mac", _slots_phrase(token)) if p)  # no figure when not current
         label_txt = " · ".join(part for part in (head_txt, beside) if part)
         state = view.detail.split(" · ")[-1] if view.detail else ""
         pill_s = (view.alert_word if view.severity == "ok" else "") or state or "Mac"
+        pill_s = _COMPACT_STATE_PILL.get(pill_s, pill_s)
         pill_role = SEV_TEXT.get(view.tone, "label")
         pill_bg = {"warn": "belkins_warn_pill", "crit": "belkins_crit_pill"}.get(view.tone, "belkins_good_pill")
         dot_role = SEV_FILL.get(view.tone, "belkins_good_fill")
@@ -4618,6 +5104,8 @@ def _hub_capacity_strip_block(
                 stop_says = "a Stop is under way, nothing to click"
     else:
         label_txt = "Mac · readings unavailable"
+        head_txt = label_txt
+        alert_beside = ""
         pill_s, pill_role, pill_bg, dot_role = "no reading", "belkins_plan_text", "belkins_plan_pill", "dead_fill"
 
     tip_lines = [f"Mac: {view.headline}" if current else
@@ -4652,14 +5140,18 @@ def _hub_capacity_strip_block(
         pen.circle(X0 + 11.0, b - 6.6, 5.0, dot_role)
         pw = _pill_w(pen, pill_s)
         pen.pill(pill_s, X1 + 2.0 - pw, b - 0.5, F["tag"][0], role=pill_role, bg=pill_bg, weight="semibold")
+        max_w = max(60.0, (X1 + 2.0 - pw - 5.0) - (X0 + 19.5))
+        shown = label_txt
+        if not alert_beside and text_w(pen, shown, "caption_med") > max_w:
+            shown = head_txt  # drop the holder whole rather than cut its figure
         text(
             pen,
-            label_txt,
+            shown,
             "caption_med",
             "label",
             X0 + 19.5,
             b,
-            maxw=max(60.0, (X1 + 2.0 - pw - 5.0) - (X0 + 19.5)),
+            maxw=max_w,
         )
 
     # The menu stays open for the tab switch and closes for a Stop, whose sheet waits for it to
@@ -4763,36 +5255,6 @@ class MacFold:
     """The holders line drawn (False: its text moves into the machine line's tooltip)."""
 
 
-def _mac_fold_steps(room: Any) -> Any:
-    """Every fold, least first. Never folded: Card A's head and sentence, the alarms and notes,
-    and rows that wait, sit at a limit or are out of credits."""
-    fold = MacFold()
-    yield fold
-    fold = replace(fold, caption=False)
-    yield fold
-    sessions = tuple(getattr(room, "sessions", ()) or ())
-    order = {id(line): i for i, line in enumerate(sessions)}
-
-    def smallest(lines: list[Any]) -> list[Any]:
-        # An unread footprint is not known to be large: it folds first, then the smallest; among
-        # equals the row the model put lower goes first.
-        return sorted(lines, key=lambda ln: (-1 if ln.footprint is None else int(ln.footprint), -order[id(ln)]))
-
-    quiet = smallest([ln for ln in sessions if ln.state in _MAC_QUIET])
-    for i in range(1, len(quiet) + 1):
-        fold = replace(fold, hidden=tuple(quiet[:i]))
-        yield fold
-    busy = smallest([ln for ln in sessions if ln.state not in _MAC_NEEDS_YOU + _MAC_QUIET])
-    for j in range(1, len(busy) + 1):
-        fold = replace(fold, hidden=tuple(quiet) + tuple(busy[:j]))
-        yield fold
-    fold = replace(fold, listed=False)
-    yield fold
-    fold = replace(fold, attention_all=False)
-    yield fold
-    yield replace(fold, holders=False)
-
-
 def _mac_wrap(text_s: str, fk: str, width: float) -> list[str]:
     """*text_s* in lines no wider than *width*, broken at spaces, measured. Nothing is cut."""
     m = _Measure()
@@ -4808,26 +5270,6 @@ def _mac_wrap(text_s: str, fk: str, width: float) -> list[str]:
     if cur:
         lines.append(cur)
     return lines
-
-
-def _mac_sentence(room: Any) -> tuple[list[str], str, str]:
-    """The start-another sentence as drawn lines, its font and its role. Two lines of
-    ``secondary_med`` carry most sentences the model writes; a longer one steps down to
-    ``caption_med``, then to ``caption`` (the longest, both halves tight with the quota's switch
-    phrase, is 565 pt there: two lines of 308), and one longer still keeps every line: the
-    sentence is never cut. Its role is the model's tone (``control.sentence_tone``), the one
-    every surface uses; no tone is the plain label."""
-    from .. import control as CTL
-
-    if room is None:
-        sentence = "Start another: not known · sessions could not be read"
-    else:
-        sentence = str(room.start.sentence or "") or "Start another: not known"
-    for fk in ("secondary_med", "caption_med", "caption"):
-        lines = _mac_wrap(sentence, fk, W_INNER)
-        if len(lines) <= 2:
-            break
-    return lines, fk, SEV_TEXT.get(CTL.sentence_tone(None if room is None else room.start), "label")
 
 
 def _mac_line(text_s: str, role: str = "belkins_cmm_sub", *, fk: str = "caption_med", chevron: bool = False,
@@ -4846,223 +5288,6 @@ def _mac_line(text_s: str, role: str = "belkins_cmm_sub", *, fk: str = "caption_
         return y0 + MAC_LINE_PT
 
     return draw
-
-
-def _mac_card_a(snapshot: Any, actions: ThemeActions, room: Any, view: Any, fold: MacFold, off: bool) -> _Card:
-    """Card A: the figure and the state, the sentence, the alarms and notes, one machine line
-    that opens Activity Monitor, one holders line."""
-    from .. import capacity as C
-    from .. import control as CTL
-    from . import capacity_holders_line
-
-    cap = getattr(snapshot, "capacity", None)
-    current = CTL.machine_current(room) if room is not None else not bool(getattr(cap, "stale", False))
-    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
-
-    figure = ""
-    if view is None:
-        pill_s, (pill_role, pill_bg) = ("off" if off else "not read"), _MAC_PLAIN_PILL
-        head_tip = ("Mac readings are off. The session rows keep everything but memory." if off
-                    else "The Mac has not been read yet.")
-    elif not view.ok:
-        pill_s, (pill_role, pill_bg) = "no reading", _MAC_PLAIN_PILL
-        head_tip = view.tooltip
-    elif not current:
-        pill_s, (pill_role, pill_bg) = "not current", _MAC_PLAIN_PILL
-        head_tip = f"The last reading is not current (it was: {view.headline})."
-    else:
-        figure = C.headroom_token(cap)
-        word = view.head[len(figure):].lstrip(" ·") if figure and view.head.startswith(figure) else view.head
-        pill_s = word or "Mac"
-        pill_role = SEV_TEXT.get(view.tone, "label")
-        pill_bg = {"warn": "belkins_warn_pill", "crit": "belkins_crit_pill"}.get(view.tone, "belkins_good_pill")
-        head_tip = view.tooltip
-
-    def draw_head(pen: Any, y0: float) -> float:
-        base = y0 + HEAD_BASE
-        symbol(pen, "memorychip", X0, base - 4.2, 11.5, "belkins_cmm_aqua", "semibold")
-        tw = text(pen, "Mac", "title", "label", X0 + 18.0, base)
-        if figure:
-            text(pen, figure, "num", "label", X0 + 18.0 + tw + 7.0, base)
-        pw = _pill_w(pen, pill_s)
-        pen.pill(pill_s, X1 - pw, base - 0.5, F["tag"][0], role=pill_role, bg=pill_bg, weight="semibold")
-        return base + HEAD_AFTER
-
-    card.add(draw_head, key="belkins-mac-head", tooltip=head_tip,
-             ax=f"Mac{(' ' + figure) if figure else ''}: {pill_s}")
-
-    lines, fk, role = _mac_sentence(room)
-
-    def draw_sentence(pen: Any, y0: float) -> float:
-        for i, line in enumerate(lines):
-            text(pen, line, fk, role, X0, y0 + 11.5 + i * MAC_SENTENCE_LINE_PT)
-        return y0 + 4.0 + MAC_SENTENCE_LINE_PT * len(lines)
-
-    sentence = " ".join(lines)
-    card.add(draw_sentence, key="belkins-mac-sentence", tooltip=sentence, ax=sentence)
-
-    if view is not None and view.ok:
-        if cap.state == C.STATE_CRITICAL:
-            crit = next((t for t in view.tooltip.split("\n") if t.startswith("Memory pressure is critical")), "")
-            if crit:
-                # The words before the colon fit the line; the whole sentence is its tooltip.
-                card.add(_mac_line(crit.split(":")[0], "crit_text"), key="belkins-mac-critical", tooltip=crit,
-                         ax=crit)
-        attention_ids = {(int(lf.pid), int(lf.start_us)) for lf in tuple(cap.leftovers or ())
-                         if str(lf.klass) in C.LEFTOVER_ATTENTION}
-        for i, (row, run) in enumerate(zip(view.group("runaways"), tuple(cap.runaways or ()))):
-            if (int(run.pid), int(run.start_us)) in attention_ids:
-                continue  # it is drawn once, as the leftover row that can stop it
-            line_s = f"Runaway: {row.left} · {row.right}"
-            card.add(_mac_line(line_s, "warn_text"), key=f"belkins-mac-runaway-{i}", tooltip=row.tip, ax=line_s)
-        for row in view.group("self"):
-            if row.tone:
-                line_s = f"{row.left} · {row.right}"
-                card.add(_mac_line(line_s, "warn_text"), key="belkins-mac-self", ax=line_s,
-                         tooltip="The panel's own footprint is over its memory cap.")
-    if view is not None:
-        for i, row in enumerate(view.group("note")):
-            card.add(_mac_line(row.left, "warn_text", icon="exclamationmark.triangle.fill"),
-                     key=f"belkins-mac-note-{i}", tooltip=row.left, ax=row.left)
-    elif off:
-        off_s = "Mac readings are off: no memory figures"
-        card.add(_mac_line(off_s), key="belkins-mac-off", tooltip=off_s, ax=off_s)
-
-    holders = tuple(view.holders) if view is not None and view.ok else ()
-    holders_tip = "\n".join(f"{name}: {C.fmt_size(size)}" for name, size in holders)
-    machine_tip: list[str] = []
-    machine_role = "label"
-    if view is not None and view.ok and cap.machine is not None:
-        rows = {r.left: r for r in view.group("machine")}
-        m = cap.machine
-        parts = [f"Memory {rows['Memory'].right}" if "Memory" in rows else "Memory not read",
-                 f"swap {C.fmt_size(m.swap_used)}"]
-        if m.cpu_busy_pct is not None:
-            parts.append(f"CPU {m.cpu_busy_pct:.0f}%")
-        # An old reading keeps only its memory figure on the line, marked as the last one; the rest
-        # (holders too) stays in the tooltip, so nothing old is drawn as if it held now.
-        if current:
-            # Never an ellipsis in the middle of a figure (a real evening drew "… · CPU…"): the line
-            # keeps whole parts and drops what does not fit, the word "wanted" first, then CPU, then
-            # swap. Every part stays in the tooltip.
-            short = parts[0].replace(" wanted", "")
-            avail = (X1 - 12.0) - X0
-            fits = (" · ".join(c) for c in (parts, [short, *parts[1:]], parts[:2], [short, *parts[1:2]], [short]))
-            machine_s = next((s for s in fits if text_w(_Measure(), s, "caption_med") <= avail), short)
-        else:
-            machine_s = "Last reading: " + parts[0]
-        # Pressure is in the sentence and the tooltip; the line takes its tone (the line is full).
-        pressure = rows.get("Pressure")
-        if pressure is not None and pressure.tone:
-            machine_role = SEV_TEXT.get(pressure.tone, "label")
-        machine_tip = [f"{r.left}: {r.right}" for r in view.group("machine")]
-    else:
-        machine_s = "Open Activity Monitor"
-    if holders and not (fold.holders and current):
-        machine_tip += ["Holding most:" if current else "Holding most at the last reading:", holders_tip]
-    machine_tip.append("Click to open Activity Monitor")
-    opener = getattr(actions, "open_activity_monitor", None)
-    card.add(_mac_line(machine_s, machine_role, chevron=True), key="belkins-mac-machine",
-             tooltip="\n".join(machine_tip), ax=f"{machine_s}. Opens Activity Monitor.",
-             action=opener if callable(opener) else None, keep_open=False, **ROW_HL)
-
-    if holders and fold.holders and current:
-        holders_s = "Holding most: " + capacity_holders_line(view, 2) + (
-            f" · +{len(holders) - 2}" if len(holders) > 2 else "")
-        card.add(_mac_line(holders_s), key="belkins-mac-holders", tooltip=holders_tip, ax=holders_s)
-    card.add(_gap(6.0), key="belkins-mac-a-foot")
-    return card
-
-
-def _mac_card_s(room: Any, fold: MacFold, off: bool) -> _Card:
-    """Card S: one 24 pt row per session (name, account, spend today, memory, state), the
-    rest in its tooltip; the helpers in one line; what folded in one line. No row offers a
-    stop, an end or any signal."""
-    from .. import control as CTL
-
-    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
-    sessions = tuple(getattr(room, "sessions", ()) or ())
-    at = float(room.built_at) if room is not None else 0.0
-    heading = CTL.sessions_heading(room)
-    waiting = sum(1 for ln in sessions if ln.state in _MAC_NEEDS_YOU)
-    need_s = ""
-    if waiting:
-        need_s = (f"{waiting} waiting" if all(ln.state == "waiting" for ln in sessions if ln.state in _MAC_NEEDS_YOU)
-                  else f"{waiting} need you")
-
-    def draw_head(pen: Any, y0: float) -> float:
-        base = y0 + HEAD_BASE
-        symbol(pen, "terminal.fill", X0, base - 4.0, 11.5, "belkins_cmm_aqua", "semibold")
-        text(pen, heading, "title", "label", X0 + 18.0, base)
-        if need_s:
-            pw = _pill_w(pen, need_s)
-            pen.pill(need_s, X1 - pw, base - 0.5, F["tag"][0], role="warn_text", bg="belkins_warn_pill",
-                     weight="semibold")
-        return base + HEAD_AFTER
-
-    card.add(draw_head, key="belkins-mac-sessions-head", ax=heading + (f", {need_s}" if need_s else ""),
-             tooltip="Claude Code sessions on this Mac: account, spend today, memory and state.\n"
-                     "Helper sessions of other tools are counted in one line, not as rows.")
-
-    state_x0 = X1 - _MAC_COL_STATE
-    mem_r = state_x0 - _MAC_COL_GAP
-    spend_r = mem_r - (0.0 if off else _MAC_COL_MEM + _MAC_COL_GAP)
-    acct_r = spend_r - _MAC_COL_SPEND - _MAC_COL_GAP
-    name_w = (acct_r - _MAC_COL_ACCT - _MAC_COL_GAP) - _MAC_NAME_X
-
-    if sessions and fold.caption:
-        def draw_caption(pen: Any, y0: float) -> float:
-            b = y0 + 10.5
-            text(pen, "acct", "tag", "belkins_cmm_sub", acct_r, b, right=True)
-            text(pen, "today", "tag", "belkins_cmm_sub", spend_r, b, right=True)
-            if not off:
-                text(pen, "memory", "tag", "belkins_cmm_sub", mem_r, b, right=True)
-            text(pen, "state", "tag", "belkins_cmm_sub", state_x0, b)
-            return y0 + MAC_CAPTION_PT
-
-        card.add(draw_caption, key="belkins-mac-sessions-caption")
-    card.add(_hair(), key="belkins-mac-sessions-rule")
-
-    hidden = {id(ln) for ln in fold.hidden}
-    for i, line in enumerate(sessions):
-        if id(line) in hidden:
-            continue
-        cells = CTL.row_cells(line, at=at)
-
-        def draw_row(pen: Any, y0: float, cells: tuple[str, ...] = cells, state: str = line.state) -> float:
-            b = y0 + 16.5
-            pen.circle(X0 + 1.0, b - 7.6, 6.0, _MAC_STATE_DOT.get(state, "belkins_cmm_icon"))
-            name, acct, spend, mem, word = cells
-            text(pen, name, "secondary_med", "label", _MAC_NAME_X, b, maxw=name_w)
-            text(pen, acct, "num_small", "belkins_cmm_sub", acct_r, b, right=True, maxw=_MAC_COL_ACCT)
-            text(pen, spend, "num_small", "label", spend_r, b, right=True, maxw=_MAC_COL_SPEND)
-            if not off:
-                text(pen, mem, "num_small", "label", mem_r, b, right=True, maxw=_MAC_COL_MEM)
-            text(pen, word, "caption", _MAC_STATE_TEXT.get(state, "secondary"), state_x0, b, maxw=_MAC_COL_STATE)
-            return y0 + MAC_ROW_PT
-
-        name, acct, spend, mem, word = cells
-        card.add(draw_row, key=f"belkins-mac-session-{i}", tooltip=CTL.row_tip(line, at=at),
-                 ax=f"{name}: account {acct}, today {spend}" + ("" if off else f", memory {mem}") + f", {word}")
-
-    if room is None:
-        none_s = "Sessions could not be read: this is not a count of zero"
-        card.add(_mac_line(none_s, "warn_text"), key="belkins-mac-sessions-unread", tooltip=none_s, ax=none_s)
-    elif not sessions:
-        none_s = "No Claude Code session is running"
-        card.add(_mac_line(none_s), key="belkins-mac-sessions-none", ax=none_s)
-    more = CTL.more_line(tuple(ln for ln in sessions if id(ln) in hidden))
-    if more:
-        tip = "\n".join(CTL.row_cells(ln, at=at)[0] + " · " + CTL.row_cells(ln, at=at)[4]
-                        for ln in sessions if id(ln) in hidden)
-        card.add(_mac_line(more), key="belkins-mac-sessions-more", tooltip=tip, ax=more)
-    helpers = CTL.helpers_line(room)
-    if helpers:
-        card.add(_mac_line(helpers), key="belkins-mac-helpers", ax=helpers,
-                 tooltip="Sessions another tool started through Claude Code (sdk-cli). They write no "
-                         "transcript the panel reads, so their spend is not recorded.")
-    card.add(_gap(6.0), key="belkins-mac-s-foot")
-    return card
 
 
 def _mac_card_l(actions: ThemeActions, view: Any, fold: MacFold) -> _Card | None:
@@ -5173,129 +5398,1633 @@ def _mac_card_l(actions: ThemeActions, view: Any, fold: MacFold) -> _Card | None
     return card
 
 
-def _mac_cards(snapshot: Any, actions: ThemeActions, room: Any, view: Any, fold: MacFold) -> list[Block]:
-    """The tab's blocks for one fold, every card built for it."""
-    off = _mac_off(snapshot)
-    return _mac_arrange(_mac_card_a(snapshot, actions, room, view, fold, off), _mac_card_s(room, fold, off),
-                        _mac_card_l(actions, view, fold), view)
-
-
 def _mac_off(snapshot: Any) -> bool:
     settings = getattr(snapshot, "settings", None) or {}
     return not bool(settings.get("capacity_enabled", True))
-
-
-def _mac_order(a: _Card, s: _Card, left: _Card | None, view: Any) -> list[_Card]:
-    """Card L goes above Card S while a leftover is the view's alarm: a dozen sessions must
-    not push the Stop rows down."""
-    from .. import capacity as C
-
-    if left is None:
-        return [a, s]
-    if view is not None and view.alert_word in set(C.LEFTOVER_WORDS.values()):
-        return [a, left, s]
-    return [a, s, left]
-
-
-def _mac_arrange(a: _Card, s: _Card, left: _Card | None, view: Any) -> list[Block]:
-    out: list[Block] = []
-    cards = _mac_order(a, s, left, view)
-    for i, card in enumerate(cards):
-        out += card.blocks(4.0, TAIL_GAP if i == len(cards) - 1 else 0.0)
-    return out
 
 
 def _card_h(card: _Card | None) -> float:
     return 0.0 if card is None else sum(h for h, _, _ in card.parts)
 
 
-class _MacFolder:
-    """The fold of one rebuild, decided from heights without building every card at every step.
+# ------------------------------------------------ Mac tab: the widget (SPEC-CAPACITY 15.8) ---
+#
+# The tab opens on an overview (the answer, the memory a person can get back, the disk a person
+# can get back, the pages row) and every page starts with a back row and the compact answer.
+# Every page is built at each rebuild and shown by the page state (``set_mac_page``), the way
+# the AGY tab's sides are: a click that changes the page keeps the menu open and draws no
+# stale figure, since every figure comes from the snapshot the blocks were built from.
+# Buttons call actions by name with ``getattr`` and a no-op default; a destructive label ends
+# with an ellipsis and opens a sheet the app builds from the very rows that drew the button.
 
-    Card A depends on the fold only through ``holders`` and Card L only through ``listed`` and
-    ``attention_all``: each is built once per combination of its own flags and kept. Card S is
-    built once whole; a fold's height for it is arithmetic, since a session row is a fixed
-    ``MAC_ROW_PT``, the caption ``MAC_CAPTION_PT`` and the ``+N more`` line ``MAC_LINE_PT``.
-    Card S is built again only for the fold that is drawn. Each card's blocks add 4 pt before
-    it, and the last card ``TAIL_GAP`` after it, whatever their order."""
+MAC_PAGES: tuple[str, ...] = ("overview", "sessions", "worktrees", "wt:safe", "wt:yours", "wt:local",
+                              "wt:work", "wt:stay", "memory")
+MAC_TAB_PT = MAC_BUDGET_PT - MAC_ALWAYS_PT
+"""What the tab's own blocks may take on any page: 760 less the 143 every tab shows."""
+MAC_GROUP_ROWS = 12
+"""Rows an open worktree group draws at most before ``Show N more``; fewer when they do not fit."""
+MAC_HOLDERS_SHOWN = 4
+_BTN_H = 24.0
+_PILL_H = 20.0
+_MAC_MOVES = {"safe": "Move {n} to the Trash…", "yours": "Move {n} made by you or Codex…",
+              "local": "Move {n} with their local files…"}
+"""The group moves' labels: the effect in the label, an ellipsis because a sheet comes first."""
 
-    def __init__(self, snapshot: Any, actions: ThemeActions, room: Any, view: Any) -> None:
-        self.snapshot, self.actions, self.room, self.view = snapshot, actions, room, view
-        self.off = _mac_off(snapshot)
-        self.sessions = tuple(getattr(room, "sessions", ()) or ())
-        self._a: dict[bool, _Card] = {}
-        self._left: dict[tuple[bool, bool], _Card | None] = {}
-        self._s_whole: _Card | None = None
+register_role("mac_on_aqua", (255, 255, 255), (15, 18, 27), hover=(255, 255, 255))
+register_role("mac_btn", (8, 114, 90, 0.09), (74, 242, 198, 0.13), hover=(255, 255, 255, 0.22))
+register_role("mac_btn_edge", (8, 114, 90, 0.38), (74, 242, 198, 0.42))
+register_role("mac_seg_apps", (100, 110, 132, 0.80), (168, 178, 206, 0.82))
+register_role("mac_seg_rest", (100, 110, 132, 0.40), (176, 186, 210, 0.56))
 
-    def _card_a(self, fold: MacFold) -> _Card:
-        if fold.holders not in self._a:
-            self._a[fold.holders] = _mac_card_a(self.snapshot, self.actions, self.room, self.view, fold, self.off)
-        return self._a[fold.holders]
-
-    def _card_l(self, fold: MacFold) -> _Card | None:
-        key = (fold.listed, fold.attention_all)
-        if key not in self._left:
-            self._left[key] = _mac_card_l(self.actions, self.view, fold)
-        return self._left[key]
-
-    def _whole_s(self) -> _Card:
-        if self._s_whole is None:
-            self._s_whole = _mac_card_s(self.room, MacFold(), self.off)
-        return self._s_whole
-
-    def height(self, fold: MacFold) -> float:
-        s_h = _card_h(self._whole_s())
-        if self.sessions and not fold.caption:
-            s_h -= MAC_CAPTION_PT
-        if fold.hidden:
-            s_h -= MAC_ROW_PT * len(fold.hidden)
-            s_h += MAC_LINE_PT
-        left = self._card_l(fold)
-        cards = 3 if left is not None else 2
-        return _card_h(self._card_a(fold)) + s_h + _card_h(left) + 4.0 * cards + TAIL_GAP
-
-    def blocks(self, fold: MacFold) -> list[Block]:
-        whole = fold.caption and not fold.hidden
-        s = self._whole_s() if whole else _mac_card_s(self.room, fold, self.off)
-        return _mac_arrange(self._card_a(fold), s, self._card_l(fold), self.view)
+def _mac_batch(snap: Any) -> tuple[tuple[int, int] | None, str]:
+    """The batch moving now and the group it belongs to, read from the snapshot the blocks are
+    built from and never from a click: a click opens a sheet the person may decline, and a batch
+    the native menu started was never clicked here. The worker publishes the tier it was asked
+    for (``moving_tier``); a batch that names none is the safe group's, the only move a bare
+    ask can make (SPEC-CAPACITY 15.4)."""
+    moving = getattr(snap, "moving", None)
+    if moving is None:
+        return None, ""
+    return moving, str(getattr(snap, "moving_tier", "") or "") or "safe"
 
 
-def _mac_tab_blocks(snapshot: Any, actions: ThemeActions) -> list[Block]:
-    """The Mac tab, folded in SPEC-CAPACITY 13.5's order until it fits the 760 pt menu with
-    the 143 pt that every tab shows.
+def get_mac_page() -> str:
+    return _MAC_PAGE
 
-    While the worker publishes a worktrees snapshot (SPEC-CAPACITY 14.8), a two-way bar sits
-    under Card A: ``Sessions`` draws what the tab drew before, folded with the bar's height
-    counted; ``Worktrees`` draws the worktrees view under the same Card A. Without a snapshot
-    there is no bar and the tab is byte for byte what it was."""
+
+def set_mac_page(page: str) -> None:
+    """Show *page* of the Mac tab; an unknown page is ignored."""
+    global _MAC_PAGE
+    if page in MAC_PAGES:
+        _MAC_PAGE = page
+
+
+def _mac_page_shown(built: frozenset[str]) -> str:
+    """The page drawn now: the chosen one when it was built, else its parent (a group that has
+    no row any more opens Worktrees; anything else the overview)."""
+    page = _MAC_PAGE
+    if page in built:
+        return page
+    if page.startswith("wt:") and "worktrees" in built:
+        return "worktrees"
+    return "overview"
+
+
+def _go(page: str) -> Callable[[], None]:
+    return lambda: set_mac_page(page)
+
+
+def _act(actions: Any, name: str) -> Callable[..., Any]:
+    """The action *name*, or a no-op when this build of the app does not have it yet."""
+    fn = getattr(actions, name, None)
+    return fn if callable(fn) else (lambda *_a, **_k: None)
+
+
+# ---- the pen: buttons, pills, names ---------------------------------------------------------
+
+class _SubmenuRef(list):
+    """A ``block_ref`` that hands its block a native submenu (``submenu_rows``) as the card
+    builds it: the app attaches those rows to the block's menu item."""
+
+    def __init__(self, rows: Any) -> None:
+        super().__init__()
+        self.rows = rows
+
+    def append(self, blk: Any) -> None:
+        blk.submenu_rows = self.rows
+        super().append(blk)
+
+
+_BTN_ROLES = {
+    "filled": ("belkins_cmm_aqua", None, "mac_on_aqua"),
+    "quiet": ("mac_btn", "mac_btn_edge", "belkins_cmm_aqua"),
+    "plain": ("belkins_plan_pill", "belkins_inner_edge", "belkins_plan_text"),
+    "dim": ("belkins_track", None, "belkins_cmm_sub"),
+}
+"""A button's fill, edge and text: ``filled`` is the one accent action of a screen, ``quiet`` an
+outlined action, ``plain`` a neutral one, ``dim`` one that does nothing while a batch runs."""
+
+
+def _mac_button(pen: Any, label: str, x: float, top: float, kind: str, *, icon: str = "",
+                w: float | None = None, h: float = _BTN_H, fk: str = "secondary_med") -> float:
+    """A fully round button; returns its width."""
+    fill, edge, role = _BTN_ROLES[kind]
+    bw = w if w is not None else text_w(pen, label, fk) + 24.0 + (14.0 if icon else 0.0)
+    if edge:
+        pen.rrect(x, top, bw, h, h / 2.0, fill, stroke=edge, stroke_width=0.8)
+    else:
+        pen.rrect(x, top, bw, h, h / 2.0, fill)
+    tw = text_w(pen, label, fk) + (14.0 if icon else 0.0)
+    tx = x + max(10.0, (bw - tw) / 2.0)
+    if icon:
+        symbol(pen, icon, tx, top + h / 2.0, 10.0, role, "semibold")
+        tx += 14.0
+    text(pen, label, fk, role, tx, top + h / 2.0 + 4.0, maxw=bw - 20.0 - (14.0 if icon else 0.0))
+    return bw
+
+
+def _pill_btn_w(label: str) -> float:
+    return text_w(_Measure(), label, "caption_med") + 20.0
+
+
+def _row_pill(pen: Any, label: str, mid: float, kind: str = "quiet", x1: float = X1) -> float:
+    """A small round button at the right of a row, its middle at *mid*; returns its width."""
+    return _mac_button(pen, label, x1 - _pill_btn_w(label), mid - _PILL_H / 2.0, kind, h=_PILL_H, fk="caption_med",
+                       w=_pill_btn_w(label))
+
+
+def _pill_click(label: str, hit: Callable[[], Any], miss: Callable[[], Any] | None = None,
+                x1: float = X1) -> Callable[[float], None]:
+    """A click on the pill that ends at *x1* runs *hit*; anywhere else *miss* (or nothing)."""
+    x0 = x1 - _pill_btn_w(label)
+
+    def on_x(click_x: float) -> None:
+        if x0 - 4.0 <= float(click_x) <= x1 + 6.0:
+            hit()
+        elif miss is not None:
+            miss()
+
+    return on_x
+
+
+def _fit_names(names: list[str], fk: str, width: float | list[float]) -> list[str]:
+    """Each name cut to *width* (one for all, or one per name); when two cut names would read the
+    same, both keep their ends (``atlas-work-…b6``), so no two rows are ever drawn with the same
+    name."""
+    m = _Measure()
+    widths = list(width) if isinstance(width, list) else [float(width)] * len(names)
+
+    def cut(s: str, tail: int, width: float) -> str:
+        if text_w(m, s, fk) <= width:
+            return s
+        end = s[-tail:] if tail else ""
+
+        def fits(head: int) -> bool:
+            return text_w(m, s[:head].rstrip() + "…" + end, fk) <= width
+
+        # The longest head that fits, at least one character. A longer head is never narrower,
+        # so a binary search measures about log2(len) prefixes where a step down measured every
+        # one (and filled the shared width cache with them).
+        lo, hi = 1, max(1, len(s) - tail)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return s[:lo].rstrip() + "…" + end
+
+    out = [cut(n, 0, w) for n, w in zip(names, widths)]
+    for tail in (2, 3, 4, 6):
+        seen: dict[str, list[int]] = {}
+        for i, s in enumerate(out):
+            seen.setdefault(s, []).append(i)
+        dupes = [i for idx in seen.values() if len(idx) > 1 for i in idx if names[i] != out[i]]
+        if not dupes:
+            break
+        for i in dupes:
+            out[i] = cut(names[i], tail, widths[i])
+    return out
+
+
+def _big(pen: Any, s: str, x: float, base: float, size: float, role: str) -> float:
+    return pen.text(s, x, base, size, "bold", role, mono=True, rounded=True)
+
+
+def _mac_head(title: str, icon: str, pill: str = "", pill_tone: str = "", right: str = "") -> Callable[[Any, float], float]:
+    def draw(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        symbol(pen, icon, X0, base - 4.2, 11.5, "belkins_cmm_aqua", "semibold")
+        rw = 0.0
+        if pill:
+            rw = _pill_w(pen, pill)
+            role, bg = ({"warn": ("warn_text", "belkins_warn_pill"), "crit": ("crit_text", "belkins_crit_pill"),
+                         "good": ("good_text", "belkins_good_pill")}.get(pill_tone, _MAC_PLAIN_PILL))
+            pen.pill(pill, X1 - rw, base - 0.5, F["tag"][0] + 1.0, role=role, bg=bg, weight="semibold")
+        elif right:
+            rw = text(pen, right, "caption_med", "belkins_cmm_sub", X1, base, right=True)
+        text(pen, title, "title", "label", X0 + 18.0, base, maxw=X1 - rw - 8.0 - X0 - 18.0)
+        return base + HEAD_AFTER
+
+    return draw
+
+
+def _mac_text_lines(text_s: str, role: str, fk: str = "caption", *, top: float = 13.0, icon: str = "",
+                    chevron: bool = False, step: float = MAC_SENTENCE_LINE_PT) -> Callable[[Any, float], float]:
+    """*text_s* wrapped at spaces on as many lines as it needs: nothing is cut."""
+    x = X0 + (16.0 if icon else 0.0)
+    width = X1 - x - (14.0 if chevron else 0.0)
+    lines = _glued_wrap(text_s, fk, width) or [text_s]
+
+    def draw(pen: Any, y0: float) -> float:
+        if icon:
+            symbol(pen, icon, X0, y0 + top - 3.8, 10.0, role, "semibold")
+        for i, line in enumerate(lines):
+            text(pen, line, fk, role, x, y0 + top + i * step, maxw=width)
+        if chevron:
+            symbol(pen, "chevron.right", X1 - 7.0, y0 + top - 3.6, 8.5, "belkins_cmm_sub", "semibold")
+        return y0 + top + 7.0 + step * (len(lines) - 1)
+
+    return draw
+
+
+_UNIT_WORDS = frozenset({"GB", "MB", "KB", "TB", "B"})
+
+
+def _glued_wrap(text_s: str, fk: str, width: float) -> list[str]:
+    """:func:`_wt_wrap`, except that a size's unit stays on its figure's line: a break in
+    "48.0 / GB" read as two facts. Nothing is cut."""
+    chunks: list[str] = []
+    for word in text_s.split():
+        bare = word.rstrip(".,;:")
+        if chunks and bare in _UNIT_WORDS and chunks[-1][-1:].isdigit():
+            chunks[-1] += " " + word
+        else:
+            chunks.append(word)
+    m = _Measure()
+    lines: list[str] = []
+    cur = ""
+    for chunk in chunks:
+        trial = f"{cur} {chunk}" if cur else chunk
+        if cur and text_w(m, trial, fk) > width:
+            lines.append(cur)
+            cur = chunk
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _mac_section(label: str, right: str = "") -> Callable[[Any, float], float]:
+    def draw(pen: Any, y0: float) -> float:
+        b = y0 + 17.0
+        text(pen, label, "caption_med", "belkins_cmm_sub", X0, b, maxw=W_INNER - 80.0)
+        if right:
+            text(pen, right, "caption_med", "belkins_cmm_sub", X1, b, right=True, maxw=110.0)
+        return y0 + 24.0
+
+    return draw
+
+
+def _mac_back(title: str, back_to: str) -> Callable[[Any, float], float]:
+    """A page's back row: a round ``‹ Mac`` (or ``‹ Worktrees``) pill and the page's title."""
+    def draw(pen: Any, y0: float) -> float:
+        bw = _mac_button(pen, back_to, X0 - 2.0, y0 + 9.0, "quiet", icon="chevron.left")
+        tw = text_w(pen, title, "title")
+        left = max(X0 + bw + 10.0, (W - tw) / 2.0)
+        text(pen, title, "title", "label", left, y0 + 26.0, maxw=X1 - left)
+        return y0 + 42.0
+
+    return draw
+
+
+def _mac_answer_line(ans: Any) -> Callable[[Any, float], float]:
+    """The compact answer under every page's back row, in the state's colour."""
+    role = SEV_TEXT.get(ans.tone, "label")
+
+    def draw(pen: Any, y0: float) -> float:
+        text(pen, ans.line, "caption_med", role, X0, y0 + 14.0, maxw=W_INNER)
+        return y0 + 20.0
+
+    return draw
+
+
+def _page_card(title: str, back_to: str, back_page: str, ans: Any, page: str) -> _Card:
+    """A page's head: its back row, the one-line answer and a rule. Every page is built on every
+    rebuild, so the keys carry the page (``mac-back@sessions``): a block key is unique across the
+    whole panel."""
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    card.add(_mac_back(title, back_to), key=f"mac-back@{page}", action=_go(back_page), keep_open=True,
+             ax=f"Back to {back_to}. {title}", tooltip=f"Back to {back_to}", **ROW_HL)
+    card.add(_mac_answer_line(ans), key=f"mac-answer-line@{page}", tooltip=ans.tip, ax=ans.tip)
+    card.add(_hair(), key=f"mac-back-rule@{page}")
+    return card
+
+
+# ---- the memory bar and its key ---------------------------------------------------------------
+
+def _mac_bar(parts: Any) -> Callable[[Any, float], float]:
+    """Sessions, other apps, everything else, then the free part as the empty track, scaled to the
+    larger of claimed plus free and the RAM; a tick marks the RAM and says so. When more is
+    claimed than the RAM holds the parts run past the tick (the swap figure says the rest)."""
+    from . import MEMORY_KEY
+
+    roles = {"sessions": "belkins_cmm_aqua", "other_apps": "mac_seg_apps", "rest": "mac_seg_rest"}
+
+    def draw(pen: Any, y0: float) -> float:
+        y = y0 + 6.0
+        bh = 12.0
+        pen.rrect(X0, y, W_INNER, bh, bh / 2.0, "belkins_track", stroke="belkins_track_edge", stroke_width=0.5)
+        if parts.claimed is None or parts.ram is None:
+            return y + bh + 8.0
+        scale = float(max(parts.claimed + (parts.free or 0), parts.ram))
+        if not isinstance(pen, _Measure):
+            from AppKit import NSBezierPath, NSGraphicsContext
+            from Foundation import NSMakeRect
+
+            NSGraphicsContext.saveGraphicsState()
+            try:
+                NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    NSMakeRect(X0, y, W_INNER, bh), bh / 2.0, bh / 2.0).addClip()
+                x = X0
+                for key, _label in MEMORY_KEY:
+                    n = getattr(parts, key)
+                    if key not in roles or not n:
+                        continue
+                    w = W_INNER * n / scale
+                    pen.rrect(x, y, max(w, 1.5), bh, 0.0, roles[key])
+                    x += w
+            finally:
+                NSGraphicsContext.restoreGraphicsState()
+        tx = X0 + W_INNER * parts.ram / scale
+        pen.rrect(tx - 0.75, y - 3.0, 1.5, bh + 6.0, 0.75, "label")
+        text(pen, "RAM", "caption_med", "belkins_cmm_sub", min(X1, tx + 12.0), y + bh + 13.0, right=True)
+        return y + bh + 18.0
+
+    return draw
+
+
+def _mac_key(parts: Any, *, folded: bool = False) -> Callable[[Any, float], float]:
+    """The bar's key in two columns, each part's size; a part not read says ``unknown``. Folded
+    (overview only), the second column goes into the bar's tooltip and the first sits on one row."""
+    from .. import capacity as C
+    from . import MEMORY_KEY
+
+    roles = {"sessions": "belkins_cmm_aqua", "other_apps": "mac_seg_apps", "rest": "mac_seg_rest",
+             "free": "belkins_track"}
+    keys = [MEMORY_KEY[0], MEMORY_KEY[2]] if folded else list(MEMORY_KEY)
+
+    def draw(pen: Any, y0: float) -> float:
+        col_w = (W_INNER - 16.0) / 2.0
+        for i, (k, name) in enumerate(keys):
+            col, row = i % 2, i // 2
+            x = X0 + col * (col_w + 16.0)
+            b = y0 + 15.0 + row * 20.0
+            pen.rrect(x, b - 8.5, 9.0, 9.0, 2.5, roles[k], stroke="belkins_track_edge", stroke_width=0.5)
+            v = getattr(parts, k)
+            vw = text(pen, C.fmt_size(v) if v is not None else "unknown", "num_small",
+                      "label" if v is not None else "belkins_cmm_sub", x + col_w, b, right=True)
+            text(pen, name, "caption_med", "label", x + 15.0, b, maxw=col_w - 15.0 - vw - 6.0)
+        return y0 + 8.0 + 20.0 * ((len(keys) + 1) // 2)
+
+    return draw
+
+
+def _mac_key_tip(parts: Any) -> str:
+    from .. import capacity as C
+    from . import MEMORY_KEY
+
+    lines = [f"{name}: {C.fmt_size(getattr(parts, k)) if getattr(parts, k) is not None else 'unknown'}"
+             for k, name in MEMORY_KEY]
+    if parts.ram is not None:
+        lines.append(f"RAM: {C.fmt_size(parts.ram)}")
+    if parts.swap is not None:
+        lines.append(f"Swap: {C.fmt_size(parts.swap)}")
+    return "\n".join(lines)
+
+
+def _wall_tone(share: float | None) -> str:
+    from .. import capacity as C
+
+    if share is None:
+        return ""
+    return "crit" if share >= C.WALL_AT else ("warn" if share >= C.WALL_NEAR else "")
+
+
+# ---- the overview ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MacOverviewFold:
+    """The overview's folds, in the order SPEC-CAPACITY 15.8 gives."""
+
+    key_full: bool = True
+    idle_two: bool = True
+    disk_full: bool = True
+
+
+def _mac_overview_folds() -> Any:
+    fold = MacOverviewFold()
+    yield fold
+    fold = replace(fold, key_full=False)
+    yield fold
+    fold = replace(fold, idle_two=False)
+    yield fold
+    yield replace(fold, disk_full=False)
+
+
+def _mac_state_pill(snapshot: Any, room: Any, view: Any) -> tuple[str, str]:
+    """The machine's state word for the answer card's head, and its tone."""
+    from .. import capacity as C
     from .. import control as CTL
-    from . import capacity_view, worktrees_view
+
+    cap = getattr(snapshot, "capacity", None)
+    if view is None:
+        return ("off" if _mac_off(snapshot) else "not read"), ""
+    if not view.ok:
+        return "no reading", ""
+    if room is not None and not CTL.machine_current(room) or bool(getattr(cap, "stale", False)):
+        return "not current", ""
+    return C.STATE_WORDS.get(cap.state, str(cap.state)), {"ok": "good"}.get(view.tone, view.tone)
+
+
+def _mac_answer_card(snapshot: Any, room: Any, view: Any, parts: Any, ans: Any, fold: MacOverviewFold) -> _Card:
+    pill, pill_tone = _mac_state_pill(snapshot, room, view)
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    card.add(_mac_head("Start another agent", "memorychip", pill, pill_tone), key="mac-answer-head",
+             tooltip=ans.tip, ax=f"Start another agent: {pill}")
+    role = SEV_TEXT.get(ans.tone, "label")
+
+    def draw_answer(pen: Any, y0: float) -> float:
+        fw = _big(pen, ans.figure, X0, y0 + 38.0, 34.0, role)
+        x = X0 + fw + 14.0
+        text(pen, ans.words, "primary_med", role, x, y0 + 15.0, maxw=X1 - x)
+        for i, reason in enumerate(ans.reasons):
+            text(pen, reason[:1].upper() + reason[1:], "secondary", "belkins_cmm_sub", x, y0 + 31.0 + i * 15.0,
+                 maxw=X1 - x)
+        return y0 + 54.0
+
+    card.add(draw_answer, key="mac-answer", tooltip=ans.tip,
+             ax=f"{ans.figure} {ans.words}. " + ". ".join(ans.reasons))
+    tip = _mac_key_tip(parts)
+    card.add(_mac_bar(parts), key="mac-bar", tooltip=tip, ax=tip.replace("\n", ", "))
+    card.add(_mac_key(parts, folded=not fold.key_full), key="mac-key", tooltip=tip)
+    tone = _wall_tone(parts.wall)
+    if tone:
+        from .. import capacity as C
+
+        wall_s = f"{C.wall_pct(parts.wall)}% of the way to where macOS ends processes"
+        card.add(_mac_text_lines(wall_s, SEV_TEXT[tone], "caption_med", icon="exclamationmark.triangle.fill"),
+                 key="mac-wall", ax=wall_s,
+                 tooltip=f"Compressed memory is at {C.wall_pct(parts.wall)}% of what macOS allows; at the limit "
+                         "macOS starts ending processes.")
+    if view is not None and view.ok:
+        # A runaway is an alarm the person must see on the first screen; one that is also a
+        # leftover is drawn once, as the leftover line that can stop it.
+        cap = getattr(snapshot, "capacity", None)
+        lefts = {(int(lf.pid), int(lf.start_us)) for lf in tuple(getattr(cap, "leftovers", ()) or ())}
+        for i, (row, run) in enumerate(zip(view.group("runaways"), tuple(getattr(cap, "runaways", ()) or ()))):
+            if (int(run.pid), int(run.start_us)) in lefts:
+                continue
+            run_s = f"Runaway: {row.left} · {row.right}"
+            card.add(_mac_text_lines(run_s, "warn_text", "caption_med", icon="exclamationmark.triangle.fill"),
+                     key=f"mac-runaway-{i}", tooltip=row.tip, ax=run_s)
+    if view is not None:
+        for i, row in enumerate(view.group("note")):
+            card.add(_mac_text_lines(row.left, "warn_text", "caption_med", icon="exclamationmark.triangle.fill"),
+                     key=f"mac-note-{i}", tooltip=row.left, ax=row.left)
+    card.add(_gap(6.0), key="mac-answer-foot")
+    return card
+
+
+def _mac_gain(savers: dict[str, Any]) -> tuple[str, str]:
+    """The figure the person gets back and what it comes from, from the savers alone."""
+    from .. import capacity as C
+
+    shown = [s for k, s in savers.items() if k in ("idle_sessions", "leftovers")]
+    known = [int(s.bytes) for s in shown if s.bytes is not None]
+    floor = len(known) < len(shown) or any(str(s.figure).startswith("at least") for s in shown)
+    figure = (("at least " if floor else "") + C.fmt_size(sum(known))) if known else "size unknown"
+    what = []
+    if "idle_sessions" in savers:
+        what.append(savers["idle_sessions"].title)
+    if "leftovers" in savers:
+        n = savers["leftovers"].title.split(" ", 1)[0]
+        what.append(f"{n} left behind")
+    return figure, " and ".join(what)
+
+
+def _mac_gain_card(snapshot: Any, actions: Any, room: Any, view: Any, parts: Any, fold: MacOverviewFold,
+                   current: bool) -> _Card:
+    """Memory you can get back: idle sessions that can be ended, what was left behind, the gain;
+    one line naming the biggest holder when there is nothing."""
+    from .. import capacity as C
+    from .. import control as CTL
+    from . import leftover_action, mac_ends, mac_savers, memory_holders
+
+    cap = getattr(snapshot, "capacity", None)
+    savers = {str(s.key): s for s in mac_savers(room)}
+    holders = memory_holders(cap, 1) if current else ()
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    if not savers:
+        if view is None or not view.ok or not current:
+            line_s, tip = "Memory not read yet", "The Mac's memory has not been read, or the reading is old."
+        elif holders:
+            h = holders[0]
+            line_s, tip = f"Nothing to end now · holding most: {h.title} {C.fmt_size(h.bytes)}", h.tip
+        else:
+            line_s, tip = "Nothing to end now", "No idle session can be ended and nothing was left behind."
+        card.add(_mac_text_lines(line_s, "belkins_cmm_sub", "caption_med", top=17.0, icon="memorychip"),
+                 key="mac-gain-none", tooltip=tip, ax=line_s)
+        card.add(_gap(4.0), key="mac-gain-foot")
+        return card
+    card.add(_mac_head("Memory you can get back", "memorychip"), key="mac-gain-head")
+    figure, what = _mac_gain(savers)
+
+    def draw_gain(pen: Any, y0: float) -> float:
+        w = text(pen, figure, "hero_big", "belkins_cmm_aqua", X0, y0 + 22.0)
+        text(pen, "from " + what, "secondary", "belkins_cmm_sub", X0 + w + 8.0, y0 + 21.0, maxw=W_INNER - w - 8.0)
+        return y0 + 30.0
+
+    card.add(draw_gain, key="mac-gain", ax=f"{figure} from {what}", tooltip=f"{figure} from {what}")
+    end = _act(actions, "session_end")
+    ends = mac_ends(room) if "idle_sessions" in savers else ()
+    shown = ends[: (2 if fold.idle_two and len(ends) <= 2 else 1)] if ends else ()
+    at = float(room.built_at) if room is not None else 0.0
+    names = _fit_names([CTL.row_cells(ln, at=at)[0] for ln in shown], "secondary_med", W_INNER - 150.0)
+    for i, (line, name) in enumerate(zip(shown, names)):
+        word = CTL.row_cells(line, at=at)[4]
+        mem = CTL.row_cells(line, at=at)[3]
+
+        def draw_idle(pen: Any, y0: float, name: str = name, word: str = word, mem: str = mem) -> float:
+            mid = y0 + 14.0
+            pw = _row_pill(pen, "End…", mid, "quiet")
+            r = X1 - pw - 8.0
+            ww = text(pen, word, "caption", "belkins_cmm_sub", r, mid + 4.0, right=True, maxw=80.0)
+            mw = text(pen, mem, "num_small", "label", r - ww - 8.0, mid + 4.0, right=True, maxw=56.0)
+            text(pen, name, "secondary_med", "label", X0, mid + 4.0, maxw=r - ww - mw - 16.0 - X0)
+            return y0 + 28.0
+
+        hit = (lambda ln=line: end(ln))
+        card.add(draw_idle, key=f"mac-gain-idle-{i}", action=hit, on_click_x=_pill_click("End…", hit),
+                 keep_open=False, ax=f"{name}, {word}, {mem}. End button: you are asked first.",
+                 tooltip=f"{CTL.row_tip(line, at=at)}\nEnd: you are asked first. Its conversation is saved.")
+    more = len(ends) - len(shown)
+    if more > 0:
+        more_s = f"+{more} more idle can be ended"
+        card.add(_mac_text_lines(more_s, "belkins_cmm_aqua", "caption_med", chevron=True), key="mac-gain-more",
+                 action=_go("sessions"), keep_open=True, ax=more_s + ". Opens Sessions.",
+                 tooltip=more_s + ": open Sessions to choose", **ROW_HL)
+    left = savers.get("leftovers")
+    if left is not None:
+        lefts = tuple(getattr(cap, "leftovers", ()) or ())
+        stoppable = tuple(lf for lf in lefts if leftover_action(lf) == "stop")
+        left_s = f"{len(lefts)} left behind" + (f" · {left.figure}" if left.figure else "")
+        stop = _act(actions, "capacity_stop")
+
+        def draw_left(pen: Any, y0: float, left_s: str = left_s, can: bool = bool(stoppable)) -> float:
+            mid = y0 + 14.0
+            r = X1
+            if can:
+                r -= _row_pill(pen, "Stop…", mid, "quiet") + 8.0
+            text(pen, left_s, "secondary_med", "label", X0, mid + 4.0, maxw=r - X0)
+            return y0 + 28.0
+
+        kw: dict[str, Any] = {}
+        if stoppable:
+            hit_l = (lambda t=stoppable: stop(t))
+            kw = {"action": hit_l, "on_click_x": _pill_click("Stop…", hit_l), "keep_open": False}
+        card.add(draw_left, key="mac-gain-left", ax=left_s + (". Stop button: you are asked first." if stoppable else ""),
+                 tooltip="Processes left behind by sessions that ended.\n" + "\n".join(
+                     f"{lf.label}: {C.fmt_size(lf.footprint)}" for lf in lefts), **kw)
+    if parts.over is not None:
+        far = f"about {C.fmt_size(parts.over)} more is claimed than the Mac holds; this gives back {figure}"
+        card.add(_mac_text_lines(far[:1].upper() + far[1:], "belkins_cmm_sub", "caption"), key="mac-gain-far", ax=far,
+                 tooltip=far)
+    if holders:
+        h = holders[0]
+        hold_s = f"Holding most: {h.title} {C.fmt_size(h.bytes)}"
+        card.add(_mac_text_lines(hold_s, "belkins_cmm_sub", "caption_med"), key="mac-gain-holder", tooltip=h.tip,
+                 ax=hold_s)
+    card.add(_gap(6.0), key="mac-gain-foot")
+    return card
+
+
+def _mac_moving_parts(card: _Card, actions: Any, moving: tuple[int, int], key: str) -> None:
+    """``Moving 4 of 32``, a bar and a Stop pill; Stop ends the batch after the folder in hand."""
+    done, total = int(moving[0]), max(1, int(moving[1]))
+    stop = _act(actions, "worktree_trash_stop")
+    run_s = f"Moving {done} of {total}"
+
+    def draw_run(pen: Any, y0: float) -> float:
+        mid = y0 + 15.0
+        _row_pill(pen, "Stop", mid, "plain")
+        text(pen, run_s, "primary_med", "label", X0, mid + 4.5, maxw=W_INNER - 70.0)
+        pen.bar(X0, y0 + 32.0, W_INNER, 6.0, 100.0 * min(done, total) / total, "belkins_cmm_aqua", "belkins_track")
+        text(pen, "Stop ends it after the folder in hand", "caption", "belkins_cmm_sub", X0, y0 + 54.0, maxw=W_INNER)
+        return y0 + 62.0
+
+    hit = (lambda: stop())
+    card.add(draw_run, key=key, action=hit, on_click_x=_pill_click("Stop", hit), keep_open=True,
+             ax=f"{run_s}. Stop button: ends it after the folder in hand.",
+             tooltip=f"{run_s}\nStop ends it after the folder in hand; each folder is checked again before it moves.")
+
+
+def _mac_move_button(card: _Card, actions: Any, tier: str, rows: tuple[Any, ...], kind: str, key: str,
+                     moving: Any) -> None:
+    """One group's move: a full-width button that asks first, with exactly the rows that drew it.
+    While a batch runs it is dimmed and does nothing."""
+    label = _MAC_MOVES[tier].format(n=len(rows))
+    if moving is not None:
+        kind = "dim"
+    trash = _act(actions, "worktree_trash_tier")
+
+    def draw(pen: Any, y0: float) -> float:
+        _mac_button(pen, label, X0, y0 + 6.0, kind, icon="trash", w=W_INNER if kind == "filled" else None)
+        return y0 + 6.0 + _BTN_H + 6.0
+
+    kw: dict[str, Any] = {}
+    if moving is None:
+        # Nothing is remembered here: the app asks first, and which group moves is published by
+        # the worker with the batch (``_mac_batch``), so a declined sheet changes nothing drawn.
+        def hit(t: str = tier, r: tuple[Any, ...] = rows) -> None:
+            trash(t, r)
+
+        kw = {"action": hit, "keep_open": False, **ROW_HL}
+    card.add(draw, key=key, ax=label + (" (waits while a batch runs)" if moving is not None else
+                                        ". You are asked first."),
+             tooltip=(label + "\nYou are asked first; each folder is checked again before it moves.") if moving is None
+             else "A batch is moving now: this waits until it ends.", **kw)
+
+
+def _mac_disk_card(snapshot: Any, actions: Any, room: Any, fold: MacOverviewFold, ans: Any) -> _Card | None:
+    """Disk you can get back: the safe group's size and its one filled button, the rest behind a
+    chevron. While the machine half is ``no`` it folds to one line, so a disk clean-up is never
+    the loudest control while memory is the problem."""
+    from .. import capacity as C
+    from . import worktree_tiers, wt_size_of, wt_size_text
+
+    snap = getattr(snapshot, "worktrees", None)
+    if snap is None:
+        return None
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    tiers = worktree_tiers(snap)
+    if tiers is None:
+        line_s = "Worktrees not read yet"
+        card.add(_mac_text_lines(line_s, "belkins_cmm_sub", "caption_med", top=17.0, icon="internaldrive",
+                                 chevron=True), key="mac-disk-line", action=_go("worktrees"), keep_open=True,
+                 ax=line_s, tooltip=line_s, **ROW_HL)
+        card.add(_gap(4.0), key="mac-disk-foot")
+        return card
+    by = {g.tier: g for g in tiers}
+    safe = by.get("safe")
+    moving, moving_tier = _mac_batch(snap)
+    if not tiers:
+        card.add(_mac_text_lines("Disk: no worktree found", "belkins_cmm_sub", "caption_med", top=17.0,
+                                 icon="internaldrive"), key="mac-disk-line", ax="Disk: no worktree found")
+        card.add(_gap(4.0), key="mac-disk-foot")
+        return card
+    machine_no = room is not None and str(room.start.machine) == "no"
+    if moving is None and (machine_no or not fold.disk_full):
+        line_s = (f"Disk: {safe.count} worktree{'' if safe.count == 1 else 's'} can go, {safe.size_text}" if safe
+                  else "Disk: no worktree can go without a look")
+        card.add(_mac_text_lines(line_s, "label", "caption_med", top=17.0, icon="internaldrive", chevron=True),
+                 key="mac-disk-line", action=_go("worktrees"), keep_open=True, ax=line_s + ". Opens Worktrees.",
+                 tooltip=line_s + "\nOpens Worktrees.", **ROW_HL)
+        card.add(_gap(4.0), key="mac-disk-foot")
+        return card
+    m = getattr(getattr(snapshot, "capacity", None), "machine", None)
+    free_s = f"{C.fmt_size(m.disk_free)} free" if m is not None and m.disk_total else ""
+    card.add(_mac_head("Disk you can get back", "internaldrive", right=free_s), key="mac-disk-head")
+    if safe is not None:
+        size_s = safe.size_text
+        fig = size_s[len("at least "):] if size_s.startswith("at least ") else size_s
+        n_s = f"in {safe.count} worktree{'' if safe.count == 1 else 's'}"
+
+        def draw_fig(pen: Any, y0: float) -> float:
+            x = X0
+            if size_s.startswith("at least "):
+                x += text(pen, "at least", "secondary", "belkins_cmm_sub", x, y0 + 21.0) + 5.0
+            x += text(pen, fig, "hero_big", "belkins_cmm_aqua", x, y0 + 22.0) + 6.0
+            text(pen, n_s, "secondary", "belkins_cmm_sub", x, y0 + 21.0, maxw=X1 - x)
+            return y0 + 30.0
+
+        card.add(draw_fig, key="mac-disk-figure", ax=f"{size_s} {n_s}", tooltip=f"{size_s} {n_s}")
+        card.add(_mac_text_lines(safe.line, "belkins_cmm_sub", "caption"), key="mac-disk-why", tooltip=safe.line,
+                 ax=safe.line)
+        if moving is not None and moving_tier == "safe":
+            _mac_moving_parts(card, actions, moving, "mac-disk-moving")
+        else:
+            _mac_move_button(card, actions, "safe", safe.rows, "filled", "mac-disk-move", moving)
+    elif moving is not None and moving_tier == "safe":
+        _mac_moving_parts(card, actions, moving, "mac-disk-moving")
+    else:
+        card.add(_mac_text_lines("No worktree can go without a look", "label", "secondary_med", top=16.0),
+                 key="mac-disk-none", ax="No worktree can go without a look")
+    after = [by[t] for t in ("yours", "local") if t in by]
+    if after:
+        rows = tuple(r for g in after for r in g.rows)
+        size, floor = wt_size_of(rows)
+        more_s = f"{len(rows)} more after a look · {wt_size_text(size, floor)}"
+        card.add(_mac_text_lines(more_s, "belkins_cmm_sub", "caption_med", chevron=True), key="mac-disk-more",
+                 action=_go("worktrees"), keep_open=True, ax=more_s + ". Opens Worktrees.",
+                 tooltip=more_s + "\nMade by you or Codex, or holding local files: each group asks on its own page.",
+                 **ROW_HL)
+    if moving is not None and moving_tier != "safe":
+        # Another group's batch: the safe button above is dimmed, and its progress and Stop sit
+        # under the line that leads to that group, never in the safe group's place.
+        _mac_moving_parts(card, actions, moving, "mac-disk-moving")
+    card.add(_gap(6.0), key="mac-disk-foot")
+    return card
+
+
+def _mac_pages_card(room: Any, snapshot: Any) -> _Card:
+    """Three equal pills that open the pages; it stays at the bottom of the overview."""
+    snap = getattr(snapshot, "worktrees", None)
+    n_s = "" if room is None else f" {len(tuple(room.sessions or ()))}"
+    items = getattr(snap, "items", None) if snap is not None and bool(getattr(snap, "ok", False)) else None
+    w_s = "" if items is None else f" {len(tuple(items))}"
+    labels = (f"Sessions{n_s}", f"Worktrees{w_s}", "Memory")
+    pages = ("sessions", "worktrees", "memory")
+    gap = 6.0
+    pw = (W_INNER - 2 * gap) / 3.0
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+
+    def draw(pen: Any, y0: float) -> float:
+        for i, label in enumerate(labels):
+            x = X0 + i * (pw + gap)
+            pen.rrect(x, y0 + 8.0, pw, 26.0, 13.0, "belkins_plan_pill", stroke="belkins_inner_edge", stroke_width=0.6)
+            # The largest face that fits with its chevron; a count too wide for that keeps every
+            # digit and gives up the chevron (the pill's shape still reads as a button): a cut
+            # count would mislead.
+            fk = next((f for f in ("secondary_med", "caption_med") if text_w(pen, label, f) <= pw - 24.0), "")
+            chevron = bool(fk)
+            fk = fk or "caption_med"
+            tw = text_w(pen, label, fk)
+            tx = x + max(6.0, (pw - tw - (11.0 if chevron else 0.0)) / 2.0)
+            text(pen, label, fk, "label", tx, y0 + 25.0, maxw=pw - 12.0)
+            if chevron:
+                symbol(pen, "chevron.right", tx + tw + 3.0, y0 + 21.0, 7.5, "belkins_cmm_sub", "semibold")
+        return y0 + 42.0
+
+    def on_x(click_x: float) -> None:
+        i = int(max(0.0, min(2.999, (float(click_x) - X0 + gap / 2.0) / (pw + gap))))
+        set_mac_page(pages[i])
+
+    card.add(draw, key="mac-pages", action=_go("sessions"), on_click_x=on_x, keep_open=True,
+             ax="Open " + ", ".join(labels), tooltip="Sessions, Worktrees and Memory, each on its own page")
+    return card
+
+
+def _stack(cards: list[_Card | None]) -> list[Block]:
+    cards = [c for c in cards if c is not None]
+    out: list[Block] = []
+    for i, card in enumerate(cards):
+        out += card.blocks(4.0, TAIL_GAP if i == len(cards) - 1 else 0.0)
+    return out
+
+
+def _stack_h(cards: list[_Card | None]) -> float:
+    cards = [c for c in cards if c is not None]
+    return sum(_card_h(c) for c in cards) + 4.0 * len(cards) + (TAIL_GAP if cards else 0.0)
+
+
+def _mac_overview(snapshot: Any, actions: Any, room: Any, view: Any, parts: Any, ans: Any,
+                  current: bool) -> list[_Card | None]:
+    chosen: list[_Card | None] = []
+    for fold in _mac_overview_folds():
+        chosen = [_mac_answer_card(snapshot, room, view, parts, ans, fold),
+                  _mac_gain_card(snapshot, actions, room, view, parts, fold, current),
+                  _mac_disk_card(snapshot, actions, room, fold, ans),
+                  _mac_pages_card(room, snapshot)]
+        if _stack_h(chosen) <= MAC_TAB_PT:
+            break
+    return chosen
+
+
+# ---- Sessions -----------------------------------------------------------------------------------
+
+_SES_GROUPS: tuple[tuple[str, str], ...] = (
+    ("end", "Idle 15 min or more, can be ended"),
+    ("wait", "Waiting for you"),
+    ("work", "Working"),
+    ("back", "In the background"),
+    ("quiet", "Idle or in a shell"),
+)
+_SES_COL_RIGHT = 54.0
+
+
+def _ses_right_cell(state: str, word: str) -> str:
+    """The right cell of a session row. The group's title names the state, so most rows keep only
+    the time (``waiting 15m+`` -> ``15m+``); a stop at a limit or on credits sits in the
+    "Waiting for you" group, whose title does not say why, so it keeps a one-word reason
+    (``at a limit 5m+`` -> ``limit 5m+``; out of credits -> ``no credits``, whose time would not fit
+    and stays in the tooltip). Splitting on the first space gave ``a limit 5m+``, which the 54 pt
+    cell cut to ``a limit 5…`` (live, 5 Dec 2026)."""
+    if state == "credits":
+        return "no credits"
+    if state == "limit":
+        parts = str(word or "").split()
+        when = parts[-1] if parts and any(ch.isdigit() for ch in parts[-1]) else ""
+        return " ".join(x for x in ("limit", when) if x)
+    return word.split(" ", 1)[1] if " " in word else word
+_SES_COL_MEM = 50.0
+_SES_COL_SPEND = 48.0
+_SES_COL_ACCT = 22.0
+_SES_COL_GAP = 6.0
+
+
+def _ses_group(line: Any) -> str:
+    if bool(getattr(line, "can_end", False)):
+        return "end"
+    if line.state in _MAC_NEEDS_YOU:
+        return "wait"
+    if line.state == "working":
+        return "work"
+    if line.state == "background":
+        return "back"
+    return "quiet"
+
+
+def _ses_folds(sessions: tuple[Any, ...]) -> Any:
+    """Rows folded into ``+N more``: the quiet group first, then the background, then working,
+    the smallest first in each. A row that can be ended or waits for the person never folds."""
+    yield frozenset()
+    order = {id(ln): i for i, ln in enumerate(sessions)}
+    hidden: list[Any] = []
+    for g in ("quiet", "back", "work"):
+        rows = sorted((ln for ln in sessions if _ses_group(ln) == g),
+                      key=lambda ln: (-1 if ln.footprint is None else int(ln.footprint), -order[id(ln)]))
+        for ln in rows:
+            hidden.append(ln)
+            yield frozenset(id(x) for x in hidden)
+
+
+@dataclass(frozen=True)
+class _SesRows:
+    """What every session row needs that does not depend on the fold: its cells, its name cut
+    to the column (two cut names kept apart), its index and the columns' edges. Worked out once
+    per build, so trying a fold costs arithmetic, not a measure of every name again."""
+
+    sessions: tuple[Any, ...]
+    cells: dict[int, tuple[str, str, str, str, str]]
+    names: dict[int, str]
+    index: dict[int, int]
+    off: bool
+    one_acct: bool
+    accts: frozenset[str]
+    mem_r: float
+    spend_r: float
+    acct_r: float
+    name_r: float
+
+
+def _ses_rows(snapshot: Any, room: Any) -> _SesRows:
+    from .. import control as CTL
+
+    off = _mac_off(snapshot)
+    sessions = tuple(room.sessions or ())
+    at = float(room.built_at)
+    cells = {id(ln): CTL.row_cells(ln, at=at) for ln in sessions}
+    accts = frozenset(cells[id(ln)][1] for ln in sessions)
+    one_acct = len(accts) == 1 and bool(next(iter(accts)))
+    mem_r = X1 - _SES_COL_RIGHT - _SES_COL_GAP
+    spend_r = mem_r - (0.0 if off else _SES_COL_MEM + _SES_COL_GAP)
+    acct_r = spend_r - _SES_COL_SPEND - _SES_COL_GAP
+    name_r = acct_r if one_acct else acct_r - _SES_COL_ACCT - _SES_COL_GAP
+    names = dict(zip((id(ln) for ln in sessions),
+                     _fit_names([cells[id(ln)][0] for ln in sessions], "secondary_med", name_r - (X0 + 13.0) - 4.0)))
+    return _SesRows(sessions, cells, names, {id(ln): i for i, ln in enumerate(sessions)}, off, one_acct, accts,
+                    mem_r, spend_r, acct_r, name_r)
+
+
+def _mac_sessions_card(snapshot: Any, actions: Any, room: Any, ans: Any, hidden: frozenset[int],
+                       prep: _SesRows | None = None) -> _Card:
+    from .. import capacity as C
+    from .. import control as CTL
+
+    card = _page_card(CTL.sessions_heading(room) if room is not None else "Sessions", "Mac", "overview", ans, "sessions")
+    if room is None:
+        none_s = "Sessions could not be read: this is not a count of zero"
+        card.add(_mac_text_lines(none_s, "warn_text", "caption_med"), key="mac-ses-unread", tooltip=none_s, ax=none_s)
+        card.add(_gap(6.0), key="mac-ses-foot")
+        return card
+    p = prep if prep is not None else _ses_rows(snapshot, room)
+    off, sessions, cells, names, one_acct, accts = p.off, p.sessions, p.cells, p.names, p.one_acct, p.accts
+    mem_r, spend_r, acct_r, name_r = p.mem_r, p.spend_r, p.acct_r, p.name_r
+    at = float(room.built_at)
+    name_x = X0 + 13.0
+    if sessions:
+        def draw_caption(pen: Any, y0: float) -> float:
+            b = y0 + 13.0
+            if one_acct:
+                text(pen, f"all on account {next(iter(accts))}", "caption", "belkins_cmm_sub", X0, b, maxw=120.0)
+            else:
+                text(pen, "acct", "tag", "belkins_cmm_sub", acct_r, b, right=True)
+            text(pen, "today", "tag", "belkins_cmm_sub", spend_r, b, right=True)
+            if not off:
+                text(pen, "memory", "tag", "belkins_cmm_sub", mem_r, b, right=True)
+            text(pen, "for", "tag", "belkins_cmm_sub", X1, b, right=True)
+            return y0 + 18.0
+
+        card.add(draw_caption, key="mac-ses-caption")
+    else:
+        none_s = "No Claude Code session is running"
+        card.add(_mac_text_lines(none_s, "belkins_cmm_sub", "caption_med"), key="mac-ses-none", ax=none_s)
+    end = _act(actions, "session_end")
+    for gkey, gtitle in _SES_GROUPS:
+        rows = [ln for ln in sessions if _ses_group(ln) == gkey]
+        shown = [ln for ln in rows if id(ln) not in hidden]
+        if not shown:
+            continue
+        known = [int(ln.footprint) for ln in rows if ln.footprint is not None]
+        mem_s = "" if off or not known else (("at least " if len(known) < len(rows) else "") + C.fmt_size(sum(known)))
+        card.add(_mac_section(f"{gtitle} · {len(rows)}", mem_s), key=f"mac-ses-group-{gkey}",
+                 ax=f"{gtitle}: {len(rows)}" + (f", {mem_s}" if mem_s else ""))
+        for line in shown:
+            name, acct, spend, mem, word = cells[id(line)]
+            i = p.index[id(line)]
+            can = bool(getattr(line, "can_end", False))
+            dur = _ses_right_cell(line.state, word)
+
+            def draw_row(pen: Any, y0: float, name: str = names[id(line)], acct: str = acct, spend: str = spend,
+                         mem: str = mem, dur: str = dur, state: str = line.state, can: bool = can) -> float:
+                b = y0 + 16.5
+                pen.circle(X0 + 1.0, b - 7.6, 6.0, _MAC_STATE_DOT.get(state, "belkins_cmm_icon"))
+                text(pen, name, "secondary_med", "label", name_x, b, maxw=name_r - name_x - 4.0)
+                if not one_acct:
+                    text(pen, acct, "num_small", "belkins_cmm_sub", acct_r, b, right=True, maxw=_SES_COL_ACCT)
+                text(pen, spend, "num_small", "label", spend_r, b, right=True, maxw=_SES_COL_SPEND)
+                if not off:
+                    text(pen, mem, "num_small", "label", mem_r, b, right=True, maxw=_SES_COL_MEM)
+                if can:
+                    _row_pill(pen, "End…", y0 + 12.0, "quiet")
+                else:
+                    text(pen, dur, "caption", _MAC_STATE_TEXT.get(state, "belkins_cmm_sub"), X1, b, right=True,
+                         maxw=_SES_COL_RIGHT)
+                return y0 + MAC_ROW_PT
+
+            tip = CTL.row_tip(line, at=at)
+            kw: dict[str, Any] = {}
+            if can:
+                hit = (lambda ln=line: end(ln))
+                kw = {"action": hit, "on_click_x": _pill_click("End…", hit), "keep_open": False}
+                tip += "\nEnd: you are asked first. Its conversation is saved."
+            elif str(getattr(line, "end_note", "") or ""):
+                tip += f"\nNot offered to end: {line.end_note}"
+            card.add(draw_row, key=f"belkins-mac-session-{i}", tooltip=tip,
+                     ax=f"{name}: account {acct}, today {spend}" + ("" if off else f", memory {mem}") + f", {word}"
+                        + (". End button: you are asked first." if can else ""), **kw)
+    folded = tuple(ln for ln in sessions if id(ln) in hidden)
+    more = CTL.more_line(folded)
+    if more:
+        tip = "\n".join(cells[id(ln)][0] + " · " + cells[id(ln)][4] for ln in folded)
+        card.add(_mac_text_lines(more, "belkins_cmm_sub", "caption_med"), key="belkins-mac-sessions-more",
+                 tooltip=tip, ax=more)
+    helpers = CTL.helpers_line(room)
+    if helpers:
+        card.add(_mac_text_lines(helpers, "belkins_cmm_sub", "caption"), key="belkins-mac-helpers", ax=helpers,
+                 tooltip="Sessions another tool started through Claude Code (sdk-cli). They write no "
+                         "transcript the panel reads, so their spend is not recorded.")
+    card.add(_gap(6.0), key="mac-ses-foot")
+    return card
+
+
+def _ses_fold_h(whole: _Card, prep: _SesRows, hidden: frozenset[int]) -> float:
+    """The sessions card's height with *hidden* folded, from the whole card's own part heights:
+    each folded row's height and the head of a group left with no row come off, the ``+N more``
+    line goes on. Rows are fixed height, so this is the height the card has when built."""
+    from .. import control as CTL
+
+    h = _card_h(whole)
+    parts = {str(kw.get("key")): ph for ph, _d, kw in whole.parts}
+    for ln in prep.sessions:
+        if id(ln) in hidden:
+            h -= parts.get(f"belkins-mac-session-{prep.index[id(ln)]}", 0.0)
+    for gkey, _t in _SES_GROUPS:
+        rows = [ln for ln in prep.sessions if _ses_group(ln) == gkey]
+        if rows and all(id(ln) in hidden for ln in rows):
+            h -= parts.get(f"mac-ses-group-{gkey}", 0.0)
+    more = CTL.more_line(tuple(ln for ln in prep.sessions if id(ln) in hidden))
+    if more:
+        h += float(round(_mac_text_lines(more, "belkins_cmm_sub", "caption_med")(_Measure(), 0.0)))
+    return h
+
+
+def _mac_sessions_page(snapshot: Any, actions: Any, room: Any, view: Any, ans: Any) -> list[_Card | None]:
+    """The Sessions page folded to fit: the whole card is built once and each fold is tried by
+    its height, then the fold that fits is built; Card L is built once, and again only for its
+    own folds. Before, every candidate fold rebuilt and re-measured every row, which grew with
+    the square of the session count on the AppKit thread (review of wave 3, SHOULD 7)."""
+    left = _mac_card_l(actions, view, MacFold())
+    if room is None:
+        return [_mac_sessions_card(snapshot, actions, room, ans, frozenset()), left]
+    prep = _ses_rows(snapshot, room)
+    whole = _mac_sessions_card(snapshot, actions, room, ans, frozenset(), prep)
+    room_h = MAC_TAB_PT - (_stack_h([whole, left]) - _card_h(whole))
+    chosen: frozenset[int] = frozenset()
+    if _card_h(whole) > room_h:
+        for hidden in _ses_folds(prep.sessions):
+            chosen = hidden
+            if _ses_fold_h(whole, prep, hidden) <= room_h:
+                break
+    card = whole if not chosen else _mac_sessions_card(snapshot, actions, room, ans, chosen, prep)
+    cards: list[_Card | None] = [card, left]
+    for lf in (MacFold(listed=False), MacFold(listed=False, attention_all=False)):
+        if _stack_h(cards) <= MAC_TAB_PT:
+            break
+        cards = [card, _mac_card_l(actions, view, lf)]
+    return cards
+
+
+# ---- Worktrees ----------------------------------------------------------------------------------
+
+def _mac_group_head(g: Any, *, chevron: bool = True, line: bool = True) -> Callable[[Any, float], float]:
+    lines = _wt_wrap(g.line, "caption", W_INNER - 16.0) if line and g.line else []
+
+    def draw(pen: Any, y0: float) -> float:
+        b = y0 + 19.0
+        tw = text(pen, g.title, "primary_med", "label", X0, b, maxw=170.0)
+        text(pen, str(g.count), "num", "belkins_cmm_sub", X0 + tw + 7.0, b)
+        r = X1 - (16.0 if chevron else 0.0)
+        text(pen, g.size_text, "num", "label", r, b, right=True, maxw=120.0)
+        if chevron:
+            symbol(pen, "chevron.right", X1 - 7.0, b - 4.0, 9.0, "belkins_cmm_sub", "semibold")
+        for i, ln in enumerate(lines):
+            text(pen, ln, "caption", "belkins_cmm_sub", X0, b + 16.0 + i * 15.0, maxw=W_INNER - 16.0)
+        return b + 8.0 + 15.0 * len(lines)
+
+    return draw
+
+
+def _mac_wt_moved_line(snap: Any) -> str:
+    """``Moved 32 from Can go`` once the last batch has ended: the tokens of the batch the worker
+    ran (``last_batch``, whoever started it) that the Trash now holds, so a folder refused or
+    already put back is not counted. No size: a moved folder has left the list its size was
+    measured in, and a size that is not in the snapshot is not drawn."""
+    from . import WT_TIER_TITLES
+
+    if getattr(snap, "moving", None) is not None:
+        return ""
+    batch = dict.fromkeys(str(t) for t in tuple(getattr(snap, "last_batch", ()) or ()))
+    held = {str(t.token) for t in tuple(getattr(snap, "trashed", ()) or ())}
+    n = sum(1 for tok in batch if tok in held)
+    if not n:
+        return ""
+    tier = str(getattr(snap, "last_batch_tier", "") or "")
+    title = WT_TIER_TITLES.get(tier, "") if tier else ""
+    return f"Moved {n}" + (f" from {title}" if title else "")
+
+
+def _mac_trash_card(actions: Any, snap: Any, shown: int) -> _Card | None:
+    """``In the Trash, can be put back``: section 14's card with a ``Put back`` pill on each row,
+    under the ``Moved N`` line of the batch that just ended."""
+    from . import worktrees_view
+
+    view = worktrees_view(snap)
+    if view is None or not view.ok or not view.trashed:
+        return None
+    card, _subs = _wt_card_trashed(actions, view, WtFold(trashed=shown))
+    moved = _mac_wt_moved_line(snap)
+    if moved:
+        line = _mac_text_lines(moved, "good_text", "secondary_med", icon="checkmark.circle", top=15.0)
+        h = float(round(line(_Measure(), 0.0)))
+        card.parts.insert(1, (h, line, {"key": "mac-wt-moved", "ax": moved, "tooltip": moved, "no_hover_bg": True}))
+    return card
+
+
+def _mac_worktrees_card(actions: Any, snap: Any, ans: Any) -> _Card:
+    from . import worktree_tiers, wt_clock, wt_total_line
+
+    card = _page_card("Worktrees", "Mac", "overview", ans, "worktrees")
+    tiers = worktree_tiers(snap)
+    head_s = wt_total_line(snap)
+    read_s = (f"read {wt_clock(getattr(snap, 'read_at', 0.0))}" if tiers is not None else "")
+    if tiers is not None and int(getattr(snap, "sizes_left", 0) or 0):
+        read_s += f" · measuring sizes: {int(snap.sizes_left)} to go"
+
+    def draw_head(pen: Any, y0: float) -> float:
+        b = y0 + 18.0
+        text(pen, head_s, "secondary_med", "label" if tiers is not None else "warn_text", X0, b, maxw=W_INNER - 4.0)
+        if read_s:
+            text(pen, read_s, "caption", "belkins_cmm_sub", X0, b + 15.0, maxw=W_INNER)
+        return y0 + (40.0 if read_s else 26.0)
+
+    card.add(draw_head, key="mac-wt-head", ax=head_s, tooltip="\n".join(p for p in (head_s, read_s) if p))
+    for i, note in enumerate(" ".join(str(n).split()) for n in tuple(getattr(snap, "notes", ()) or ())):
+        if note:
+            card.add(_mac_text_lines(note, "warn_text", "caption", icon="exclamationmark.triangle.fill"),
+                     key=f"mac-wt-note-{i}", tooltip=note, ax=note)
+    moving, moving_tier = _mac_batch(snap)
+    placed = False
+    for g in tiers or ():
+        card.add(_hair(), key=f"mac-wt-rule-{g.page}")
+        card.add(_mac_group_head(g), key=f"mac-wt-group-{g.page}", action=_go(g.page), keep_open=True,
+                 ax=f"{g.title}: {g.count}, {g.size_text}. {g.line}. Opens its page.",
+                 tooltip=f"{g.title}: {g.count}, {g.size_text}\n{g.line}\nClick to see them.", **ROW_HL)
+        if moving is not None and g.tier == moving_tier:
+            _mac_moving_parts(card, actions, moving, "mac-wt-moving")
+            placed = True
+        elif g.tier == "safe":
+            _mac_move_button(card, actions, "safe", g.rows, "filled", "mac-wt-move-safe", moving)
+    if moving is not None and not placed:
+        # The batch's group has no row left to list (its last folder is in hand): its Stop stays.
+        _mac_moving_parts(card, actions, moving, "mac-wt-moving")
+    card.add(_gap(6.0), key="mac-wt-foot")
+    return card
+
+
+def _mac_worktrees_page(actions: Any, snap: Any, ans: Any) -> list[_Card | None]:
+    from . import WORKTREES_TRASHED_SHOWN
+
+    main = _mac_worktrees_card(actions, snap, ans)
+    n = WORKTREES_TRASHED_SHOWN
+    cards: list[_Card | None] = [main, _mac_trash_card(actions, snap, n)]
+    while n > 1 and _stack_h(cards) > MAC_TAB_PT:
+        n -= 1
+        cards = [main, _mac_trash_card(actions, snap, n)]
+    return cards
+
+
+def _mac_wt_row(row: Any, g: Any, actions: Any, moving: Any, label: str) -> tuple[Callable[[Any, float], float], dict]:
+    """One row of an open group: repository and folder, size, what it keeps; a ``Hold work`` row
+    has its own quiet ``Move…``; a click elsewhere shows its folder in Finder."""
+    from . import wt_age, wt_can_reveal, wt_keeps, wt_size_text
+
+    size_s = wt_size_text(getattr(row, "size_min", None), bool(getattr(row, "size_partial", False)))
+    keeps = wt_keeps(row)
+    if g.tier == "":
+        keeps = " ".join(str(getattr(row, "evidence", "") or "").split()).split(":")[0] or "kept"
+    age = getattr(row, "age_seconds", None)
+    second = keeps or ("changed " + wt_age(age) + " ago" if age is not None else "")
+    per_row = g.tier == "work"
+    pill_kind = "dim" if moving is not None else "quiet"
+    repo = " ".join(str(getattr(row, "repo", "") or "").split()) or "?"
+    folder = " ".join(str(getattr(row, "name", "") or "").split()) or "?"
+
+    def draw(pen: Any, y0: float) -> float:
+        b = y0 + 16.0
+        r = X1 - 14.0
+        if per_row:
+            r = X1 - _row_pill(pen, "Move…", y0 + 19.0, pill_kind) - 8.0
+        else:
+            symbol(pen, "chevron.right", X1 - 7.0, b + 3.0, 9.0, "belkins_cmm_sub", "semibold")
+        sw = text(pen, size_s, "num_small", "label", r, b, right=True, maxw=110.0)
+        room = r - sw - 10.0 - X0
+        rw = text(pen, repo, "secondary_med", "label", X0, b, maxw=min(room, 120.0))
+        text(pen, label, "caption", "belkins_cmm_sub", X0 + rw + 7.0, b, maxw=room - rw - 7.0)
+        text(pen, second, "caption", "belkins_cmm_sub", X0, b + 15.0, maxw=r - X0)
+        return y0 + 38.0
+
+    reveal = getattr(actions, "worktree_reveal", None)
+    show = (lambda r=row: reveal(r)) if callable(reveal) and wt_can_reveal(row) else None
+    tip = f"{repo} · {folder}: {size_s}" + (f"\n{second}" if second else "")
+    kw: dict[str, Any] = {}
+    if per_row and moving is None:
+        one = _act(actions, "worktree_trash_one")
+        hit = (lambda r=row: one(r))
+        kw = {"action": hit, "on_click_x": _pill_click("Move…", hit, show), "keep_open": False, **ROW_HL}
+        tip += "\nMove…: you are asked first. A click elsewhere on the row shows its folder in Finder."
+    elif show is not None:
+        kw = {"action": show, "keep_open": False, **ROW_HL}
+        tip += "\nClick to show its folder in Finder."
+    kw["tooltip"] = tip
+    kw["ax"] = f"{repo}, {folder}: {size_s}. {second}" + (". Move button: you are asked first." if per_row else "")
+    return draw, kw
+
+
+def _mac_wt_label_w(row: Any, g: Any) -> float:
+    """The width a group row leaves its folder's name, measured as :func:`_mac_wt_row` lays it
+    out, so the name is cut once, here, where two cut names are kept apart."""
+    from . import wt_size_text
+
+    m = _Measure()
+    r = X1 - (_pill_btn_w("Move…") + 8.0 if g.tier == "work" else 14.0)
+    size_s = wt_size_text(getattr(row, "size_min", None), bool(getattr(row, "size_partial", False)))
+    room = r - min(110.0, text_w(m, size_s, "num_small")) - 10.0 - X0
+    repo = " ".join(str(getattr(row, "repo", "") or "").split()) or "?"
+    return max(20.0, room - min(room, 120.0, text_w(m, repo, "secondary_med")) - 7.0)
+
+
+def _mac_group_card(actions: Any, snap: Any, g: Any, ans: Any, n_rows: int) -> _Card:
+    from . import wt_name
+
+    card = _page_card(g.title, "Worktrees", "worktrees", ans, "wt:" + str(g.tier))
+    moving, moving_tier = _mac_batch(snap)
+
+    def draw_sum(pen: Any, y0: float) -> float:
+        b = y0 + 22.0
+        fw = _big(pen, str(g.count), X0, b + 2.0, 20.0, "label")
+        text(pen, "folder" if g.count == 1 else "folders", "secondary_med", "belkins_cmm_sub", X0 + fw + 6.0, b)
+        text(pen, g.size_text, "num", "label", X1, b, right=True)
+        return y0 + 30.0
+
+    card.add(draw_sum, key="mac-group-sum", ax=f"{g.count} folders, {g.size_text}")
+    card.add(_mac_text_lines(g.line, "belkins_cmm_sub", "caption"), key="mac-group-line", tooltip=g.line, ax=g.line)
+    card.add(_mac_section("The largest first", "size"), key="mac-group-section")
+    shown = g.rows[:n_rows]
+    labels = _fit_names([" ".join(str(getattr(r, "name", "") or "").split()) or "?" for r in shown], "caption",
+                        [_mac_wt_label_w(r, g) for r in shown])
+    for i, (row, label) in enumerate(zip(shown, labels)):
+        draw, kw = _mac_wt_row(row, g, actions, moving, label)
+        card.add(draw, key=f"mac-group-row-{i}", **kw)
+    rest = g.rows[n_rows:]
+    if rest:
+        more_s = f"Show {len(rest)} more"
+        card.add(_mac_text_lines(more_s, "belkins_cmm_aqua", "secondary_med", chevron=True, top=16.0),
+                 key="mac-group-more", action=_noop, keep_open=True, ax=more_s,
+                 tooltip="\n".join(wt_name(r) for r in rest[:20]) + ("\n…" if len(rest) > 20 else ""),
+                 block_ref=_SubmenuRef(_wt_submenu(rest, actions)), **ROW_HL)
+    if moving is not None and g.tier == moving_tier:
+        _mac_moving_parts(card, actions, moving, "mac-group-moving")
+    elif g.tier in _MAC_MOVES:
+        _mac_move_button(card, actions, g.tier, g.rows, "filled" if g.tier == "safe" else "quiet",
+                         f"mac-group-move-{g.tier}", moving)
+    card.add(_gap(6.0), key="mac-group-foot")
+    return card
+
+
+def _mac_group_page(actions: Any, snap: Any, g: Any, ans: Any) -> list[_Card | None]:
+    n = min(MAC_GROUP_ROWS, g.count)
+    card = _mac_group_card(actions, snap, g, ans, n)
+    while n > 1 and _stack_h([card]) > MAC_TAB_PT:
+        n -= 1
+        card = _mac_group_card(actions, snap, g, ans, n)
+    return [card]
+
+
+# ---- Memory -------------------------------------------------------------------------------------
+
+def _mac_name_row(title: str, note: str, figure: str, pill: str = "", kind: str = "quiet") -> Callable[[Any, float], float]:
+    def draw(pen: Any, y0: float) -> float:
+        b = y0 + 17.0
+        r = X1
+        if pill:
+            r -= _row_pill(pen, pill, y0 + 12.5, kind) + 8.0
+        # The figure may use the room a short title leaves ("3 running, 0 waiting" was cut at 110 pt on the
+        # real screen, 5 Dec 2026); never less than 110 pt.
+        room_for_figure = max(110.0, r - X0 - text_w(pen, title, "secondary_med") - 12.0)
+        fw = text(pen, figure, "num", "label", r, b, right=True, maxw=room_for_figure)
+        tw = text(pen, title, "secondary_med", "label", X0, b, maxw=r - fw - 12.0 - X0)
+        if note:
+            text(pen, note, "caption", "belkins_cmm_sub", X0 + tw + 7.0, b, maxw=r - fw - 12.0 - X0 - tw - 7.0)
+        return y0 + 25.0
+
+    return draw
+
+
+MAC_TREND_PT = 18.0
+"""A holder's six-hour line under its row: the first thing the Memory page folds."""
+_MAC_PILL_GAP = 6.0
+
+
+def _pill_spans(pills: tuple[str, ...], x1: float = X1) -> list[tuple[str, float, float]]:
+    """Each pill's label and its left and right edge, laid left to right so the last ends at *x1*."""
+    out: list[tuple[str, float, float]] = []
+    right = x1
+    for label in reversed(pills):
+        left = right - _pill_btn_w(label)
+        out.append((label, left, right))
+        right = left - _MAC_PILL_GAP
+    return out[::-1]
+
+
+def _pills_click(hits: dict[str, Callable[[], Any]], pills: tuple[str, ...]) -> Callable[[float], None]:
+    """A click on one of a row's pills runs that pill's hit; a click anywhere else does nothing.
+    The two ranges never overlap: the slack around a pill stops at half the gap between them."""
+    spans = _pill_spans(pills)
+    slack = _MAC_PILL_GAP / 2.0
+
+    def on_x(click_x: float) -> None:
+        cx = float(click_x)
+        for i, (label, x0, x1) in enumerate(spans):
+            lo = x0 - (slack if i else 4.0)
+            hi = x1 + (slack if i < len(spans) - 1 else 6.0)
+            if lo <= cx <= hi:
+                hits[label]()
+                return
+
+    return on_x
+
+
+def _mac_holder_row(title: str, note: str, figure: str, pills: tuple[str, ...], reserve: float = 0.0,
+                    reason: str = "") -> Callable[[Any, float], float]:
+    """A ``Holding most`` row: the name, its kind, its memory, and the quiet pills its offer allows.
+    *reserve* is the width the widest row's pills or words of why take (:func:`_mac_pill_reserve`):
+    every row keeps its figure left of it, so
+    the figures stay one column (seen on the live page, 5 Dec 2026: a row with no buttons pushed
+    its figure to the edge), and a row with no pills draws *reason* there instead."""
+    def draw(pen: Any, y0: float) -> float:
+        b = y0 + 17.0
+        r = X1
+        spans = _pill_spans(pills)
+        for label, x0, x1 in spans:
+            _row_pill(pen, label, y0 + 12.5, "quiet", x1=x1)
+        if reserve > 0.0:
+            r = X1 - reserve - 8.0
+            if reason and not spans:
+                text(pen, reason, "caption", "belkins_cmm_sub", X1, b, right=True, maxw=reserve)
+        elif spans:
+            r = spans[0][1] - 8.0
+        fw = text(pen, figure, "num", "label", r, b, right=True, maxw=110.0)
+        tw = text(pen, title, "secondary_med", "label", X0, b, maxw=r - fw - 12.0 - X0)
+        if note and not pills:
+            text(pen, note, "caption", "belkins_cmm_sub", X0 + tw + 7.0, b, maxw=r - fw - 12.0 - X0 - tw - 7.0)
+        return y0 + 25.0
+
+    return draw
+
+
+def _trend_xy(trend: Any, x0: float, x1: float, top: float, h: float) -> list[list[tuple[float, float]]]:
+    """The trend's measured points placed in a six-hour window (the newest at *x1*), one run per
+    segment, exactly one placed point per measured point. The height spans the run's low to high,
+    and never less than a quarter of the high, so a few megabytes of noise do not draw a cliff."""
+    from . import APP_TREND_WINDOW_MIN
+
+    span = max(float(trend.high - trend.low), 0.25 * float(trend.high), 1.0)
+    floor = float(trend.high) - span
+    width = x1 - x0
+    out: list[list[tuple[float, float]]] = []
+    for seg in trend.segments:
+        out.append([(x1 - width * (age / APP_TREND_WINDOW_MIN), top + h - h * ((float(v) - floor) / span))
+                    for age, v in seg])
+    return out
+
+
+def _polyline(pen: Any, pts: list[tuple[float, float]], role: str, width: float = 1.3) -> None:
+    """A line through *pts*; one point is a dot. A pen that records lines draws through its own
+    ``polyline``; the measuring pen draws nothing."""
+    if isinstance(pen, _Measure) or not pts:
+        return
+    own = getattr(pen, "polyline", None)
+    if callable(own):
+        own(pts, role, width)
+        return
+    if len(pts) == 1:
+        pen.circle(pts[0][0] - width, pts[0][1] - width, 2.0 * width, role)
+        return
+    try:
+        from AppKit import NSBezierPath, NSMakePoint
+    except Exception:  # noqa: BLE001 - no AppKit: nothing to draw on
+        return
+    path = NSBezierPath.bezierPath()
+    path.moveToPoint_(NSMakePoint(*pts[0]))
+    for x, y in pts[1:]:
+        path.lineToPoint_(NSMakePoint(x, y))
+    path.setLineWidth_(width)
+    path.setLineJoinStyle_(1)  # round
+    pen.color(role).setStroke()
+    path.stroke()
+
+
+def _mac_trend_row(trend: Any) -> Callable[[Any, float], float]:
+    """A holder's memory over the last six hours, the row's full width (the section head says
+    ``last 6 h``): the line only where points were measured, in the bar's colour for other apps
+    so it never reads as a button. A rule under it was tried and read as a double underline."""
+    def draw(pen: Any, y0: float) -> float:
+        for run in _trend_xy(trend, X0, X1, y0 + 2.0, 10.0):
+            _polyline(pen, run, "mac_seg_apps", 1.4)
+        return y0 + MAC_TREND_PT
+
+    return draw
+
+    return draw
+
+
+def _mac_holder_apps(snapshot: Any, holders: tuple[Any, ...]) -> list[tuple[Any, tuple[str, ...], str, Any]]:
+    """For each holder: its offer, its pills, the line that says why a move is not offered, and
+    its trend (``None`` when there is no line to draw). Offers are read from this snapshot."""
+    from . import app_offer_for, app_trend, holder_app_note, holder_app_pills
+
+    apps = tuple(getattr(snapshot, "apps", ()) or ())
+    out = []
+    for h in holders:
+        offer = app_offer_for(h, apps)
+        out.append((offer, holder_app_pills(h, offer), holder_app_note(h, offer), app_trend(offer)))
+    return out
+
+
+def _mac_pill_reserve(apps_of: list[tuple[Any, tuple[str, ...], str, Any]], reasons: tuple[str, ...] = ()) -> float:
+    """The width of the column right of the figures: the widest row's pills, or the widest
+    few words of why a row has none, or 0 when no row has either. The words count too: on a
+    page where no row has a button (sessions not read, every big app a session host or a
+    terminal) a reserve of pills alone was 0, and no row said why (review w4, CONSIDER 2)."""
+    widths = [X1 - _pill_spans(pills)[0][1] for _o, pills, _w, _t in apps_of if pills]
+    widths += [text_w(_Measure(), reason, "caption") for reason in reasons if reason]
+    return max(widths) if widths else 0.0
+
+
+def _holder_moves(offer: Any, pills: tuple[str, ...], actions: Any) -> tuple[dict[str, Callable[[], Any]], str]:
+    """A holder row's click map and the tooltip words for its pills, keyed on the labels
+    :func:`holder_app_pills` returns (``APP_QUIT_LABEL``, ``APP_RESTART_LABEL``), never on
+    literals: reworded labels with a literal map would leave a pill with no click, or raise
+    while the Memory page is built. The offer is bound here, from the snapshot that drew the
+    row: a click sends exactly it, and nothing about it is kept anywhere else."""
+    from . import APP_QUIT_LABEL, APP_RESTART_LABEL
+
+    quit_fn, restart_fn = _act(actions, "app_quit"), _act(actions, "app_restart")
+    moves: dict[str, tuple[Callable[[], Any], str]] = {
+        APP_QUIT_LABEL: ((lambda o=offer: quit_fn(o)),
+                         f"{APP_QUIT_LABEL} asks first, then asks the app to quit; it may ask to save."),
+        APP_RESTART_LABEL: ((lambda o=offer: restart_fn(o)),
+                            f"{APP_RESTART_LABEL} asks first, then quits it and opens it again."),
+    }
+    return {p: moves[p][0] for p in pills}, " ".join(moves[p][1] for p in pills)
+
+
+def _mac_queue_line(snapshot: Any) -> str:
+    """The heavy-check queue in :func:`heavy_queue.queue_words`'s words, the one line the native
+    menus print too, so two surfaces never disagree. ``None`` (Capacity off, or before its first
+    pass) is ``not read``: nothing says ``hq`` is missing. The queue's own words (its
+    ``unavailable`` reason) are never drawn: they can name a path."""
+    from ..heavy_queue import queue_words
+
+    return queue_words(getattr(snapshot, "queue", None))
+
+
+def _mac_memory_card(snapshot: Any, actions: Any, room: Any, parts: Any, ans: Any, holders_n: int,
+                     lines_n: int = MAC_HOLDERS_SHOWN) -> _Card:
+    """The Memory page. *holders_n* holders are drawn, and the six-hour lines of the first
+    *lines_n* of them that have one."""
+    from .. import capacity as C
+    from . import app_trend_tip, mac_savers, memory_holders
+
+    cap = getattr(snapshot, "capacity", None)
+    card = _page_card("Memory", "Mac", "overview", ans, "memory")
+    tip = _mac_key_tip(parts)
+    card.add(_mac_bar(parts), key="mac-mem-bar", tooltip=tip, ax=tip.replace("\n", ", "))
+    card.add(_mac_key(parts), key="mac-mem-key", tooltip=tip)
+    swap_s = f"Swap {C.fmt_size(parts.swap)}" if parts.swap is not None else "Swap unknown"
+    card.add(_mac_text_lines(swap_s, "belkins_cmm_sub", "caption"), key="mac-mem-swap", ax=swap_s)
+    share = parts.wall
+    tone = _wall_tone(share)
+    card.add(_hair(), key="mac-mem-r1")
+    if share is not None:
+        pct_s = f"{C.wall_pct(share)}% of what macOS allows"
+
+        def draw_wall(pen: Any, y0: float) -> float:
+            b = y0 + 18.0
+            text(pen, "Compressed memory", "secondary_med", "label", X0, b)
+            text(pen, pct_s, "num", SEV_TEXT.get(tone, "label") if tone else "belkins_cmm_sub", X1, b, right=True)
+            y = b + 9.0
+            pen.bar(X0, y, W_INNER, 7.0, 100.0 * share, {"crit": "belkins_crit_fill", "warn": "belkins_warn_fill"}.get(
+                tone, "belkins_cmm_icon"), "belkins_track")
+            for mark in (C.WALL_NEAR, C.WALL_AT):
+                tx = X0 + W_INNER * mark
+                pen.rrect(tx - 0.5, y - 2.0, 1.0, 11.0, 0.5, "label" if tone else "belkins_cmm_sub")
+            words = ("At the limit macOS starts ending processes" if tone
+                     else "Marks at 80% and 90%. macOS ends processes at the limit")
+            text(pen, words, "caption", SEV_TEXT.get(tone, "belkins_cmm_sub") if tone else "belkins_cmm_sub", X0,
+                 y + 22.0, maxw=W_INNER)
+            return y + 29.0
+
+        card.add(draw_wall, key="mac-mem-wall", ax=f"Compressed memory {pct_s}",
+                 tooltip=f"Compressed memory is at {pct_s}; macOS ends processes at the limit.")
+    else:
+        card.add(_mac_text_lines("Compressed memory: unknown", "belkins_cmm_sub", "caption_med"), key="mac-mem-wall",
+                 ax="Compressed memory: unknown")
+    if parts.claimed is not None and parts.ram is not None:
+        if parts.claimed > parts.ram:
+            claim_s = (f"Processes have claimed {C.fmt_size(parts.claimed)}. What does not fit in "
+                       f"{C.fmt_size(parts.ram)} macOS keeps compressed or in swap.")
+        else:
+            claim_s = f"Processes have claimed {C.fmt_size(parts.claimed)} of {C.fmt_size(parts.ram)}."
+        card.add(_mac_text_lines(claim_s, "belkins_cmm_sub", "caption"), key="mac-mem-claimed", ax=claim_s,
+                 tooltip=claim_s)
+    holders = memory_holders(cap, holders_n)
+    if holders:
+        apps_of = _mac_holder_apps(snapshot, holders)
+        n_lines = min(lines_n, sum(1 for _o, _p, _w, t in apps_of if t is not None))
+        card.add(_hair(), key="mac-mem-r2")
+        card.add(_mac_section("Holding most", "memory, last 6 h" if n_lines else "memory"), key="mac-mem-holding")
+        lines_left = n_lines
+        from . import holder_app_reason
+
+        reasons = tuple(holder_app_reason(h, offer) for h, (offer, _p, _w, _t) in zip(holders, apps_of))
+        reserve = _mac_pill_reserve(apps_of, reasons)
+        for i, (h, (offer, pills, why_not, trend), reason) in enumerate(zip(holders, apps_of, reasons)):
+            size_s = C.fmt_size(h.bytes)
+            tip = h.tip + (f"\n{why_not}" if why_not else "")
+            ax = f"{h.title}: {size_s}"
+            if reason:
+                ax += f". Quit and Restart not offered: {reason}"
+            kw: dict[str, Any] = {}
+            if pills:
+                hits, says = _holder_moves(offer, pills, actions)
+                tip += "\n" + says
+                ax += ". " + ", ".join(f"{p} button" for p in pills) + ": you are asked first."
+                kw = {"action": hits[pills[0]], "on_click_x": _pills_click(hits, pills), "keep_open": False}
+            card.add(_mac_holder_row(h.title, "" if h.system else "app", size_s, pills, reserve, reason),
+                     key=f"mac-mem-holder-{i}",
+                     tooltip=tip, ax=ax, **kw)
+            if trend is not None and lines_left > 0:
+                lines_left -= 1
+                trend_tip = app_trend_tip(h.title, trend)
+                card.add(_mac_trend_row(trend), key=f"mac-mem-trend-{i}", tooltip=trend_tip, ax=trend_tip)
+    savers = mac_savers(room)
+    if savers:
+        card.add(_hair(), key="mac-mem-r3")
+        card.add(_mac_section("Ways to free memory here"), key="mac-mem-ways")
+        lefts = tuple(getattr(cap, "leftovers", ()) or ())
+        for i, s in enumerate(savers):
+            if s.action == "sessions":
+                pill, hit = "Show", _go("sessions")
+                kw: dict[str, Any] = {"action": hit, "on_click_x": _pill_click("Show", hit), "keep_open": True}
+            else:
+                from . import leftover_action
+
+                targets = tuple(lf for lf in lefts if leftover_action(lf) == "stop")
+                stop = _act(actions, "capacity_stop")
+                pill = "Stop…" if targets else ""
+                kw = {}
+                if targets:
+                    hit_s = (lambda t=targets: stop(t))
+                    kw = {"action": hit_s, "on_click_x": _pill_click("Stop…", hit_s), "keep_open": False}
+            card.add(_mac_name_row(s.title, "", s.figure or "size unknown", pill), key=f"mac-mem-saver-{i}",
+                     ax=f"{s.title}: {s.figure or 'size unknown'}" + (f". {pill} button." if pill else ""),
+                     tooltip=f"{s.title}: {s.figure or 'size unknown'}", **kw)
+    q_s = _mac_queue_line(snapshot)
+    card.add(_hair(), key="mac-mem-r4")
+    card.add(_mac_name_row("Heavy checks", "", q_s), key="mac-mem-queue", ax=f"Heavy checks: {q_s}",
+             tooltip=f"Heavy checks: {q_s}")
+    settings = getattr(snapshot, "settings", None) or {}
+    on = bool(settings.get("capacity_notifications_enabled", True))
+    set_setting = _act(actions, "set_setting")
+
+    def draw_switch(pen: Any, y0: float) -> float:
+        b = y0 + 19.0
+        symbol(pen, "bell.fill" if on else "bell.slash", X0, b - 4.0, 10.5, "belkins_cmm_aqua", "semibold")
+        text(pen, "Notify me when memory runs low", "secondary_med", "label", X0 + 18.0, b, maxw=W_INNER - 60.0)
+        sw, sh = 34.0, 20.0
+        x, y = X1 - sw, y0 + 5.0
+        pen.rrect(x, y, sw, sh, sh / 2.0, "belkins_cmm_aqua" if on else "belkins_track")
+        pen.circle(x + (sw - sh + 2.0 if on else 2.0), y + 2.0, sh - 4.0, "belkins_card")
+        return y0 + 30.0
+
+    card.add(draw_switch, key="mac-mem-notify", action=lambda: set_setting("capacity_notifications_enabled", not on),
+             keep_open=True, ax=f"Notify me when memory runs low: {'on' if on else 'off'}",
+             tooltip="Notify me when memory runs low: " + ("on (click to turn off)" if on else "off (click to turn on)"),
+             **ROW_HL)
+    opener = _act(actions, "open_activity_monitor")
+    card.add(_mac_text_lines("Open Activity Monitor", "label", "secondary_med", icon="gauge.with.dots.needle.33percent",
+                             chevron=True, top=17.0), key="mac-mem-am", action=lambda: opener(), keep_open=False,
+             ax="Open Activity Monitor", tooltip="Open Activity Monitor", **ROW_HL)
+    card.add(_gap(4.0), key="mac-mem-foot")
+    return card
+
+
+def _mac_memory_page(snapshot: Any, actions: Any, room: Any, parts: Any, ans: Any) -> list[_Card | None]:
+    """The Memory page folded to fit: the six-hour lines go first, from the bottom up (each is
+    :data:`MAC_TREND_PT` tall, so how many go is arithmetic), then holders, from the bottom up.
+    No row and no type is ever made smaller."""
+    n = MAC_HOLDERS_SHOWN
+    lines = n
+    card = _mac_memory_card(snapshot, actions, room, parts, ans, n, lines)
+    over = _stack_h([card]) - MAC_TAB_PT
+    if over > 0:
+        drawn = sum(1 for _h, _d, kw in card.parts if str(kw.get("key", "")).startswith("mac-mem-trend-"))
+        lines = max(0, drawn - math.ceil(over / MAC_TREND_PT))
+        card = _mac_memory_card(snapshot, actions, room, parts, ans, n, lines)
+    while lines > 0 and _stack_h([card]) > MAC_TAB_PT:
+        lines -= 1
+        card = _mac_memory_card(snapshot, actions, room, parts, ans, n, lines)
+    while n > 1 and _stack_h([card]) > MAC_TAB_PT:
+        n -= 1
+        card = _mac_memory_card(snapshot, actions, room, parts, ans, n, 0)
+    return [card]
+
+
+# ---- the tab ------------------------------------------------------------------------------------
+
+def mac_page_cards(snapshot: Any, actions: Any) -> dict[str, list[_Card | None]]:
+    """Every page of the Mac tab as its cards, keyed by page, each folded to fit
+    :data:`MAC_TAB_PT`. A group page exists only while its group has a row."""
+    from .. import control as CTL
+    from . import capacity_view, mac_answer, memory_parts, worktree_tiers
 
     room = getattr(snapshot, "control", None)
     if not isinstance(room, CTL.ControlRoom):
         room = None
-    view = capacity_view(getattr(snapshot, "capacity", None))
-    wt_view = worktrees_view(getattr(snapshot, "worktrees", None))
-    bar = None if wt_view is None else _mac_subtab_card(room, wt_view)
-    bar_h = 0.0 if bar is None else _card_h(bar) + 4.0
-    budget = MAC_BUDGET_PT - MAC_ALWAYS_PT - bar_h
-    folder = _MacFolder(snapshot, actions, room, view)
-    chosen = MacFold()
-    for chosen in _mac_fold_steps(room):
-        if folder.height(chosen) <= budget:
-            break
-    blocks = folder.blocks(chosen)
-    if bar is None:
-        return blocks
-    card_a = folder._card_a(chosen)
-    head, side = blocks[: len(card_a.parts)], blocks[len(card_a.parts):]
-    for blk in side:
-        blk.is_visible = lambda: _MAC_SUBTAB == "sessions"
-    wt_budget = budget - (_card_h(card_a) + 4.0)
-    wt_blocks = _mac_worktree_blocks(actions, wt_view, wt_budget)
-    for blk in wt_blocks:
-        blk.is_visible = lambda: _MAC_SUBTAB == "worktrees"
-    return head + bar.blocks(4.0, 0.0) + side + wt_blocks
+    cap = getattr(snapshot, "capacity", None)
+    view = capacity_view(cap)
+    current = view is not None and view.ok and not bool(getattr(cap, "stale", False)) and (
+        room is None or CTL.machine_current(room))
+    parts = memory_parts(cap) if current else memory_parts(None)
+    ans = mac_answer(room, cap)
+    snap = getattr(snapshot, "worktrees", None)
+    pages: dict[str, list[_Card | None]] = {
+        "overview": _mac_overview(snapshot, actions, room, view, parts, ans, current),
+        "sessions": _mac_sessions_page(snapshot, actions, room, view, ans),
+        "memory": _mac_memory_page(snapshot, actions, room, parts, ans),
+    }
+    pages["worktrees"] = _mac_worktrees_page(actions, snap, ans)
+    for g in worktree_tiers(snap) or ():
+        pages[g.page] = _mac_group_page(actions, snap, g, ans)
+    return pages
+
+
+def _mac_tab_blocks(snapshot: Any, actions: ThemeActions) -> list[Block]:
+    """The Mac tab: every page built from this snapshot, one shown at a time by the page state."""
+    pages = mac_page_cards(snapshot, actions)
+    built = frozenset(pages)
+    out: list[Block] = []
+    for page, cards in pages.items():
+        blocks = _stack(cards)
+        for blk in blocks:
+            blk.is_visible = lambda p=page: _mac_page_shown(built) == p
+            blk.mac_page = page  # type: ignore[attr-defined]
+        out += blocks
+    return out
+
+
+def set_mac_subtab(sub: str) -> None:
+    """Older callers' name: ``sessions`` and ``worktrees`` open those pages."""
+    if sub in ("sessions", "worktrees"):
+        set_mac_page(sub)
+
+
+def get_mac_subtab() -> str:
+    return "worktrees" if _MAC_PAGE == "worktrees" or _MAC_PAGE.startswith("wt:") else "sessions"
 
 
 # ------------------------------------------- Mac tab: worktrees (SPEC-CAPACITY 14.8) ---
@@ -5305,56 +7034,7 @@ def _mac_tab_blocks(snapshot: Any, actions: ThemeActions) -> list[Block]:
 # go. A row is its repository's folder name, its own folder name and its evidence phrase; a
 # click on a row reveals its folder through the worker by its token, never by a path.
 
-MAC_BAR_SPLIT = 0.5
-"""Where a click on the Sessions | Worktrees bar changes side, as a share of the card's width.
-The two labels at their longest (``Sessions (25)`` 69 pt, ``Worktrees (281)`` 77 pt with their
-icons, measured with _Measure on 4 Dec 2026) each fit half of the 308 pt bar with room."""
 _WT_PILL_PAD = 6.0
-
-
-def _mac_bar_labels(room: Any, wt_view: Any) -> tuple[str, str]:
-    """``Sessions (11)`` and ``Worktrees (281)``. A count that was not read is left out, never
-    drawn as zero."""
-    sessions = "Sessions" if room is None else f"Sessions ({len(tuple(room.sessions or ()))})"
-    worktrees = "Worktrees" if wt_view.count is None else f"Worktrees ({wt_view.count})"
-    return sessions, worktrees
-
-
-def _mac_subtab_card(room: Any, wt_view: Any) -> _Card:
-    """The two-way bar under Card A, in the AGY tab's pattern with its own state variable."""
-    left_s, right_s = _mac_bar_labels(room, wt_view)
-    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
-
-    def draw(pen: Any, y0: float) -> float:
-        bar_y = y0 + 7.0
-        bar_h = 25.0
-        half_w = (W_INNER - 6.0) / 2.0
-        pen.rrect(X0, bar_y, W_INNER, bar_h, 6.5, "belkins_subtab_bg", stroke="belkins_inner_edge", stroke_width=0.6)
-        for idx, (sid, ic_name, label) in enumerate((("sessions", "terminal.fill", left_s),
-                                                    ("worktrees", "arrow.triangle.branch", right_s))):
-            sx = X0 + 2.5 + idx * (half_w + 1.0)
-            is_on = _MAC_SUBTAB == sid
-            if is_on:
-                pen.rrect(sx, bar_y + 2.0, half_w, bar_h - 4.0, 5.0, "belkins_good_pill", stroke="belkins_cmm_aqua",
-                          stroke_width=0.8)
-            role = "belkins_cmm_aqua" if is_on else "belkins_tab_inactive_text"
-            ic_sz = 8.5
-            tot_w = ic_sz + 4.5 + text_w(pen, label, "caption_med")
-            start_x = sx + max(4.0, (half_w - tot_w) / 2.0)
-            symbol(pen, ic_name, start_x, bar_y + 12.5, ic_sz, role, "semibold")
-            text(pen, label, "caption_med", role, start_x + ic_sz + 4.5, bar_y + 16.2,
-                 maxw=max(24.0, half_w - ic_sz - 10.0))
-        return bar_y + bar_h + 6.0
-
-    def on_click(click_x: float) -> None:
-        set_mac_subtab("sessions" if click_x < W * MAC_BAR_SPLIT else "worktrees")
-
-    card.add(draw, key="belkins-mac-subtabs", ax=f"Show {left_s} or {right_s}",
-             tooltip="Sessions: what runs on this Mac. Worktrees: git worktrees that could lose work, and the "
-                     "few that may go to the Trash.",
-             action=lambda: set_mac_subtab("worktrees" if _MAC_SUBTAB == "sessions" else "sessions"),
-             on_click_x=on_click, keep_open=True, no_hover_bg=True)
-    return card
 
 
 def _wt_submenu(rows: Any, actions: ThemeActions) -> tuple[tuple[str, str, Any], ...]:
@@ -5387,50 +7067,6 @@ class WtFold:
     offered: int = 6
     notes: bool = True
     trashed: int = 4
-
-
-def _wt_fold_steps(view: Any) -> Any:
-    from . import WORKTREES_OFFERED_SHOWN, WORKTREES_TRASHED_SHOWN
-
-    fold = WtFold(min(len(view.offered), WORKTREES_OFFERED_SHOWN), True,
-                  min(len(view.trashed), WORKTREES_TRASHED_SHOWN))
-    yield fold
-    # The evidence of an offered row is the same phrase on every one (only merged rows are
-    # offered); the head's tooltip and each row's keep it when the line goes.
-    fold = replace(fold, notes=False)
-    yield fold
-    while fold.trashed > 1 or fold.offered > 1:
-        fold = replace(fold, trashed=max(min(1, fold.trashed), fold.trashed - 1),
-                       offered=max(min(1, fold.offered), fold.offered - 1))
-        yield fold
-
-
-def _mac_worktree_blocks(actions: ThemeActions, view: Any, budget: float) -> list[Block]:
-    """The Worktrees side: what could be lost, then Can go with its button, then In the Trash,
-    then the rest, folded (:func:`_wt_fold_steps`) until it fits *budget*."""
-    cards: list[tuple[_Card, list[tuple[str, Any]]]] = []
-    chosen = WtFold()
-    for chosen in _wt_fold_steps(view):
-        cards = _wt_cards(actions, view, chosen)
-        h = sum(_card_h(c) for c, _subs in cards) + 4.0 * len(cards) + TAIL_GAP
-        if h <= budget:
-            break
-    out: list[Block] = []
-    for i, (card, subs) in enumerate(cards):
-        blocks = card.blocks(4.0, TAIL_GAP if i == len(cards) - 1 else 0.0)
-        for key, rows in subs:
-            _with_submenu(blocks, key, rows)
-        out += blocks
-    return out
-
-
-def _wt_cards(actions: ThemeActions, view: Any, fold: WtFold) -> list[tuple[_Card, list[tuple[str, Any]]]]:
-    cards = [_wt_card_main(actions, view)]
-    if view.ok and view.offered:
-        cards.append(_wt_card_offered(actions, view, fold))
-    if view.ok and view.trashed:
-        cards.append(_wt_card_trashed(actions, view, fold))
-    return cards
 
 
 def _wt_wrap(text_s: str, fk: str, width: float) -> list[str]:
@@ -5477,68 +7113,6 @@ def _wt_lines(text_s: str, role: str, key: str, fk: str = "caption", *, tooltip:
     return draw, key
 
 
-def _wt_card_main(actions: ThemeActions, view: Any) -> tuple[_Card, list[tuple[str, Any]]]:
-    """The head, the count and when it was read, which repositories count, notes, the groups that
-    could lose work (each opening its rows in a native submenu), and the quiet rest."""
-    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
-    subs: list[tuple[str, Any]] = []
-    pill_s = "not read" if not view.ok else ("still reading" if view.partial else "")
-
-    def draw_head(pen: Any, y0: float) -> float:
-        base = y0 + HEAD_BASE
-        symbol(pen, "arrow.triangle.branch", X0, base - 4.0, 11.5, "belkins_cmm_aqua", "semibold")
-        text(pen, "Worktrees", "title", "label", X0 + 18.0, base)
-        if pill_s:
-            pw = _pill_w(pen, pill_s)
-            pen.pill(pill_s, X1 - pw, base - 0.5, F["tag"][0], role=_MAC_PLAIN_PILL[0], bg=_MAC_PLAIN_PILL[1],
-                     weight="semibold")
-        return base + HEAD_AFTER
-
-    card.add(draw_head, key="belkins-wt-head", tooltip=view.tooltip,
-             ax="Worktrees" + (f": {pill_s}" if pill_s else ""))
-    role = "label" if view.ok else "warn_text"
-    draw, key = _wt_lines(view.header, role, "belkins-wt-header", "caption_med")
-    card.add(draw, key=key, tooltip=view.header + "\n" + view.scope, ax=view.header)
-    draw, key = _wt_lines(view.scope, "belkins_cmm_sub", "belkins-wt-scope")
-    card.add(draw, key=key, tooltip=view.scope, ax=view.scope)
-    for i, note in enumerate(view.notes):
-        card.add(_mac_line(note, "warn_text", icon="exclamationmark.triangle.fill"), key=f"belkins-wt-note-{i}",
-                 tooltip=note, ax=note)
-    if not view.ok:
-        card.add(_gap(6.0), key="belkins-wt-foot")
-        return card, subs
-    card.add(_hair(), key="belkins-wt-rule")
-    for group in view.lost:
-        def draw_group(pen: Any, y0: float, g: Any = group) -> float:
-            b = y0 + 16.5
-            pen.circle(X0 + 1.0, b - 7.6, 6.0, "belkins_warn_fill")
-            right = f"{g.count} · {g.oldest}"
-            rw = text(pen, right, "caption_med", "belkins_cmm_sub", X1 - 12.0, b, right=True, maxw=150.0)
-            text(pen, g.title, "secondary_med", "label", _MAC_NAME_X, b, maxw=X1 - 12.0 - rw - 6.0 - _MAC_NAME_X)
-            symbol(pen, "chevron.right", X1 - 7.0, b - 3.4, 8.0, "belkins_cmm_sub", "semibold")
-            return y0 + MAC_ROW_PT
-
-        key = f"belkins-wt-group-{group.key}"
-        tip = (f"{group.title}: {group.count} with {group.what}, {group.oldest}.\n"
-               "Point at it to list them, the oldest first; a click on one shows its folder in Finder.")
-        card.add(draw_group, key=key, tooltip=tip, ax=f"{group.title}: {group.count}, {group.oldest}. {group.what}",
-                 action=_noop, keep_open=True, **ROW_HL)
-        subs.append((key, _wt_submenu(group.rows, actions)))
-    if view.lost_none:
-        card.add(_mac_line(view.lost_none[0].upper() + view.lost_none[1:]), key="belkins-wt-lost-none",
-                 tooltip=view.lost_none, ax=view.lost_none)
-    if view.rest is not None:
-        draw, key = _wt_lines(view.rest.what, "belkins_cmm_sub", "belkins-wt-rest", chevron=True)
-        card.add(draw, key=key, tooltip=view.rest.what + "\nPoint at it to list them.", ax=view.rest.what,
-                 action=_noop, keep_open=True, **ROW_HL)
-        subs.append((key, _wt_submenu(view.rest.rows, actions)))
-    if view.offered_none:
-        draw, key = _wt_lines(view.offered_none, "belkins_cmm_sub", "belkins-wt-go-none")
-        card.add(draw, key=key, tooltip=view.offered_none, ax=view.offered_none)
-    card.add(_gap(6.0), key="belkins-wt-foot")
-    return card, subs
-
-
 def _noop() -> None:
     """A group row's click: the row is a submenu's parent, so the click itself does nothing and
     keeps the menu open (an action makes the row highlight under the pointer)."""
@@ -5548,9 +7122,7 @@ def _noop() -> None:
 def _wt_pill_row(left_s: str, right_s: str, pill_s: str, note: str) -> Callable[[Any, float], float]:
     def draw(pen: Any, y0: float) -> float:
         b = y0 + 16.5
-        pw = _pill_w(pen, pill_s)
-        pen.pill(pill_s, X1 - pw, b - 0.5, F["tag"][0], role=_MAC_PLAIN_PILL[0], bg=_MAC_PLAIN_PILL[1],
-                 weight="semibold")
+        pw = _row_pill(pen, pill_s, y0 + 12.0, "quiet")
         right = X1 - pw - _WT_PILL_PAD
         rw = text(pen, right_s, "caption_med", "belkins_cmm_sub", right, b, right=True, maxw=130.0)
         text(pen, left_s, "secondary_med", "label", X0, b, maxw=max(40.0, right - rw - 6.0 - X0))
@@ -5573,64 +7145,6 @@ def _on_pill(pill_s: str, hit: Callable[[], Any], miss: Callable[[], Any] | None
             miss()
 
     return on_x
-
-
-def _wt_card_offered(actions: ThemeActions, view: Any, fold: WtFold) -> tuple[_Card, list[tuple[str, Any]]]:
-    """``Can go to the Trash``: one button for all of them in the head, a Move pill on each row
-    (a click elsewhere on a row shows its folder), the rows past the fold in one line the button
-    still covers, and the size in the words of SPEC-CAPACITY 14.7."""
-    from . import wt_name, wt_size
-
-    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
-    subs: list[tuple[str, Any]] = []
-    trash = getattr(actions, "worktree_trash", None)
-    reveal = getattr(actions, "worktree_reveal", None)
-    every = tuple(view.offered)
-    button = view.button
-
-    def draw_head(pen: Any, y0: float) -> float:
-        base = y0 + HEAD_BASE
-        symbol(pen, "trash", X0, base - 4.0, 11.0, "belkins_cmm_aqua", "semibold")
-        pw = _pill_w(pen, button)
-        text(pen, view.offered_title, "title", "label", X0 + 18.0, base, maxw=X1 - pw - 8.0 - X0 - 18.0)
-        pen.pill(button, X1 - pw, base - 0.5, F["tag"][0], role=_MAC_PLAIN_PILL[0], bg=_MAC_PLAIN_PILL[1],
-                 weight="semibold")
-        return base + HEAD_AFTER
-
-    head_kw: dict[str, Any] = {}
-    if callable(trash):
-        def act_all(rows: tuple[Any, ...] = every) -> None:
-            trash(rows)
-
-        head_kw = {"action": act_all, "on_click_x": _on_pill(button, act_all, None), "keep_open": False}
-    card.add(draw_head, key="belkins-wt-go-head",
-             tooltip=f"{view.offered_title}\n{button}: you are asked first, and each folder is checked again "
-                     "before it moves.",
-             ax=f"{view.offered_title}. {button} button: you are asked first.", **head_kw)
-    card.add(_hair(), key="belkins-wt-go-rule")
-    for i, row in enumerate(every[: fold.offered]):
-        note = " ".join(str(row.evidence or "").split()) if fold.notes else ""
-        tip = f"{wt_name(row)}: {row.evidence}, {wt_size(row)}\nMove: you are asked first. A click elsewhere on " \
-              "the row shows its folder in Finder."
-        kw: dict[str, Any] = {}
-        if callable(trash):
-            def one(r: Any = row) -> None:
-                trash((r,))
-
-            show = (lambda r=row: reveal(r)) if callable(reveal) else None
-            kw = {"action": one, "on_click_x": _on_pill("Move", one, show), "keep_open": False, **ROW_HL}
-        card.add(_wt_pill_row(wt_name(row), wt_size(row), "Move", note), key=f"belkins-wt-go-{i}", tooltip=tip,
-                 ax=f"{wt_name(row)}: {wt_size(row)}, {row.evidence}. Move button: you are asked first.", **kw)
-    hidden = every[fold.offered:]
-    if hidden:
-        more_s = f"+{len(hidden)} more · covered by {button}"
-        card.add(_mac_line(more_s, chevron=True), key="belkins-wt-go-more", ax=more_s, action=_noop,
-                 keep_open=True, tooltip="\n".join(f"{wt_name(r)}: {wt_size(r)}" for r in hidden), **ROW_HL)
-        subs.append(("belkins-wt-go-more", _wt_submenu(hidden, actions)))
-    draw, key = _wt_lines(view.size_line, "belkins_cmm_sub", "belkins-wt-go-size")
-    card.add(draw, key=key, tooltip=view.size_line, ax=view.size_line)
-    card.add(_gap(6.0), key="belkins-wt-go-foot")
-    return card, subs
 
 
 def _wt_card_trashed(actions: ThemeActions, view: Any, fold: WtFold) -> tuple[_Card, list[tuple[str, Any]]]:
@@ -6143,6 +7657,58 @@ def _render_antigravity_tab(
     return blocks
 
 
+_RPG_SEGMENTS: tuple[tuple[str, str], ...] = (("evo", "sparkles"), ("trophies", "trophy.fill"), ("vault", "shield.lefthalf.filled"))
+
+
+def _rpg_seg_w() -> float:
+    return (W_INNER - 5.0 - 2.0) / 3.0
+
+
+def _draw_rpg_switch(pen: Any, y0: float, live: Any, active: str) -> float:
+    """The 3-way ``Evo | Trophies | Vault`` segmented control (32 pt)."""
+    bar_y = y0 + 4.0
+    bar_h = 25.0
+    seg_w = _rpg_seg_w()
+    pen.rrect(X0, bar_y, W_INNER, bar_h, 6.5, "belkins_subtab_bg", stroke="belkins_inner_edge", stroke_width=0.6)
+    try:
+        labels = {
+            "evo": f"Evo {live.highest_stage.stage}/8",
+            "trophies": f"Trophies {live.unlocked_badges_count}/{len(live.badges)}",
+            "vault": f"Vault ✦ {_fmt_compact_coins(live.coins_available)}",
+        }
+    except Exception:
+        labels = {"evo": "Evo", "trophies": "Trophies", "vault": "Vault"}
+    for idx, (sid, ic_name) in enumerate(_RPG_SEGMENTS):
+        sx = X0 + 2.5 + idx * (seg_w + 1.0)
+        is_on = active == sid
+        if is_on:
+            pen.rrect(sx, bar_y + 2.0, seg_w, bar_h - 4.0, 5.0, "belkins_tab_active_fill")
+        txt_role = "belkins_tab_active_text" if is_on else "belkins_tab_inactive_text"
+        slabel = labels[sid]
+        if text_w(pen, slabel, "caption_med") > seg_w - 22.0:
+            slabel = slabel.split(" ")[0]
+        tw_lbl = text_w(pen, slabel, "caption_med")
+        ic_sz = 9.0
+        tot_w = ic_sz + 4.5 + tw_lbl
+        start_x = sx + max(3.0, (seg_w - tot_w) / 2.0)
+        symbol(pen, ic_name, start_x, bar_y + 12.5, ic_sz, txt_role, "semibold")
+        text(pen, slabel, "caption_med", txt_role, start_x + ic_sz + 4.5, bar_y + 16.2,
+             maxw=max(10.0, sx + seg_w - 2.0 - (start_x + ic_sz + 4.5)))
+    return bar_y + bar_h + 3.0
+
+
+def _rpg_switch_click(click_x: float) -> None:
+    rel = max(0.0, min(W_INNER - 1.0, float(click_x) - X0))
+    idx = min(2, int(rel // (_rpg_seg_w() + 1.0)))
+    set_rpg_view(_RPG_SEGMENTS[idx][0])
+
+
+def _rpg_cycle() -> None:
+    ids = [s for s, _ in _RPG_SEGMENTS]
+    cur = get_rpg_view()
+    set_rpg_view(ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else "evo")
+
+
 def _dex_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
     """`✨ Evo` Tab: Interactive Boss Raid Arena + 8-Stage Cyber-Forms / 20-Trophy Bento Grid."""
     card = _Card("belkins_card", "belkins_card_edge", rule="belkins_flame_rule")
@@ -6280,52 +7846,19 @@ def _dex_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
         **ROW_HL,
     )
 
-    # 2. Sub-Tab Switcher inside `✨ Evo`: `[ Cyber-Forms | Hall of Fame ]` with vector SF Symbols
+    # 2. One `Evo | Trophies | Vault` switcher shared by the Evo and Vault views (both sit behind
+    # the command header's pills now, so each must reach the other in one click).
     def draw_dex_subtabs(pen: Any, y0: float) -> float:
         live = companion if isinstance(pen, _Measure) else companion_from_snapshot(snapshot)
-        bar_y = y0 + 4.0
-        bar_h = 25.0
-        half_w = (W_INNER - 6.0) / 2.0
-        pen.rrect(X0, bar_y, W_INNER, bar_h, 6.5, "belkins_subtab_bg", stroke="belkins_inner_edge", stroke_width=0.6)
-        tabs_sub = (
-            ("pokedex", "sparkles", f"Cyber-Forms ({live.highest_stage.stage}/8)"),
-            ("trophies", "trophy.fill", f"Hall of Fame ({live.unlocked_badges_count}/{len(live.badges)})"),
-        )
-        for idx, (sid, ic_name, slabel) in enumerate(tabs_sub):
-            sx = X0 + 2.5 + idx * (half_w + 1.0)
-            is_on = _DEX_SUBTAB == sid
-            if is_on:
-                pen.rrect(sx, bar_y + 2.0, half_w, bar_h - 4.0, 5.0, "belkins_tab_active_fill")
-            txt_role = "belkins_tab_active_text" if is_on else "belkins_tab_inactive_text"
-            tw_lbl = text_w(pen, slabel, "caption_med")
-            ic_sz = 9.0
-            tot_w = ic_sz + 4.5 + tw_lbl
-            start_x = sx + (half_w - tot_w) / 2.0
-            symbol(pen, ic_name, start_x, bar_y + 12.5, ic_sz, txt_role, "semibold")
-            text(
-                pen,
-                slabel,
-                "caption_med",
-                txt_role,
-                start_x + ic_sz + 4.5,
-                bar_y + 16.2,
-                maxw=half_w - ic_sz - 10.0,
-            )
-        return bar_y + bar_h + 7.5
-
-    def on_dex_subtab_click(click_x: float) -> None:
-        if click_x < W / 2.0:
-            set_dex_subtab("pokedex")
-        else:
-            set_dex_subtab("trophies")
+        return _draw_rpg_switch(pen, y0, live, "trophies" if subtab == "trophies" else "evo")
 
     card.add(
         draw_dex_subtabs,
         key=f"belkins-dex-subtabs-{subtab}",
-        ax="Switch between Pokedex and Trophy Room",
-        tooltip="",
-        action=lambda: set_dex_subtab("trophies" if _DEX_SUBTAB == "pokedex" else "pokedex"),
-        on_click_x=on_dex_subtab_click,
+        ax="Switch between Evo, Trophies and the Vault",
+        tooltip="Evo: 8-stage Cyber-Forms · Trophies: Hall of Fame · Vault: Belkins Spark Vault",
+        action=_rpg_cycle,
+        on_click_x=_rpg_switch_click,
         keep_open=True,
         no_hover_bg=True,
     )
@@ -6470,12 +8003,31 @@ def _dex_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
             )
 
     card.add(_gap(8.0), key=f"belkins-dex-foot-{subtab}")
+    # The Evo | Trophies | Vault switcher heads the card, exactly where the Vault draws it.
+    sw_idx = next((i for i, p in enumerate(card.parts) if p[2].get("key") == f"belkins-dex-subtabs-{subtab}"), None)
+    if sw_idx:
+        card.parts.insert(0, card.parts.pop(sw_idx))
     return card
 
 
 def _shop_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
     """`🛡️ Vault` Tab Card: 12-Item Belkins Spark Vault with `Relics & Lab` and `Skins & Bots` sub-tabs."""
     card = _Card("belkins_card", "belkins_card_edge", rule="belkins_gold_rule")
+
+    def draw_rpg_switch(pen: Any, y0: float) -> float:
+        live = companion if isinstance(pen, _Measure) else companion_from_snapshot(snapshot)
+        return _draw_rpg_switch(pen, y0, live, "vault")
+
+    card.add(
+        draw_rpg_switch,
+        key=f"belkins-shop-rpg-switch-{subtab}",
+        ax="Switch between Evo, Trophies and the Vault",
+        tooltip="Evo: 8-stage Cyber-Forms · Trophies: Hall of Fame · Vault: Belkins Spark Vault",
+        action=_rpg_cycle,
+        on_click_x=_rpg_switch_click,
+        keep_open=True,
+        no_hover_bg=True,
+    )
 
     def draw_shop_head(pen: Any, y0: float) -> float:
         live = companion if isinstance(pen, _Measure) else companion_from_snapshot(snapshot)
@@ -7255,11 +8807,11 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                     "Toggle retro pixel breathing/bobbing animations while menu is open",
                 ),
                 (
-                    lambda: f"Slim: {'ON' if bool(_get_s('belkins_slim_hero', False)) else 'OFF'}",
+                    lambda: f"Slim: {'ON' if bool(_get_s('belkins_slim_hero', True)) else 'OFF'}",
                     "rectangle.compress.vertical",
-                    lambda: bool(_get_s("belkins_slim_hero", False)),
-                    lambda: _toggle_key("belkins_slim_hero", "Slim Hero", False),
-                    "Collapse the top Companion Hero into a crisp 1-line HUD banner",
+                    lambda: bool(_get_s("belkins_slim_hero", True)),
+                    lambda: _toggle_key("belkins_slim_hero", "Slim Hero", True),
+                    "Compact 34pt command header (default); OFF shows the full 68pt RPG hero",
                 ),
                 (
                     lambda: f"Tail: {'ON' if bool(_get_s('belkins_native_tail', False)) else 'OFF'}",
@@ -7303,6 +8855,57 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                     lambda: bool(_get_s("global_hotkeys_enabled", False)),
                     lambda: _toggle_key("global_hotkeys_enabled", "Hotkeys", False),
                     "Enable global hotkeys (⌃⌥B Switch Best, ⌃⌥U Refresh Now)",
+                ),
+            ],
+        )
+
+        # OWNERSHIP & ISOLATION: the three switches that decide what happens when a session's
+        # account and the shared login disagree. States come from the worker-filled snapshot;
+        # shim/hooks changes are CLI operations (copied, never run from the menu).
+        def _copy_cli(cmd: str) -> None:
+            global _LAST_CFG_NOTE
+            _copy_text(cmd, actions)
+            _LAST_CFG_NOTE = f"Copied `{cmd}` ✓"
+
+        def _shim_on() -> bool:
+            return bool(getattr(snapshot, "shim_active", False))
+
+        def _hooks_on() -> bool:
+            return bool(getattr(snapshot, "hooks_installed", False))
+
+        def _dialog_on() -> bool:
+            return not bool(_get_s("account_dialog_off", False))
+
+        dlg_supported = bool(getattr(snapshot, "account_dialog_off_supported", False))
+        cc_ver = str(getattr(snapshot, "claude_code_version", "") or "").strip()
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-ownership-bar",
+            "OWNERSHIP & ISOLATION",
+            [
+                (
+                    lambda: f"Shim: {'ON' if _shim_on() else 'OFF'}",
+                    "arrow.triangle.branch",
+                    _shim_on,
+                    lambda: _copy_cli("bswap shim off" if _shim_on() else "bswap shim on"),
+                    "Shim: bswap's claude/codex shims route each new launch to its owner seat (click copies the command)",
+                ),
+                (
+                    lambda: f"Hooks: {'ON' if _hooks_on() else 'OFF'}",
+                    "link",
+                    _hooks_on,
+                    lambda: _copy_cli("bswap hooks off" if _hooks_on() else "bswap hooks on"),
+                    "Hooks: Belkins Claude Code hooks mark compactions & ownership crossings (click copies the command)",
+                ),
+                (
+                    lambda: f"AcctDlg: {'ON' if _dialog_on() else 'OFF'}",
+                    "person.crop.circle.badge.questionmark",
+                    _dialog_on,
+                    lambda: _toggle_key("account_dialog_off", "Account dialog off", False),
+                    "AcctDlg: Claude Code's cross-account dialog (default ON). OFF sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG "
+                    "for bswap launches" + (f" (Claude Code {cc_ver})" if cc_ver else "")
+                    + ("" if dlg_supported else " - needs Claude Code 2.1.337+")
+                    + "; it never restores thinking lost across organizations",
                 ),
             ],
         )
@@ -7489,9 +9092,14 @@ def _tag_blocks(
 
 
 def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
-    """CleanMyMac-style bottom utility dock (`[▤]   Open Command Center   [⊞] [↻] [⚙️] [⏻]`)."""
+    """CleanMyMac-style bottom utility dock (`[▤]   Open Command Center   [↻] [⚙] [⏻]`).
+
+    Three plain controls: the gear is Settings' one entry point (lit while Settings is open,
+    a second click goes back to the Hub). The Hub view style lives in Settings ▸ Display.
+    """
     btn_sz = 26.0
-    btn_gap = 4.5
+    btn_gap = 5.0
+    n_btn = 3
     dock_blk: Block | None = None
 
     def paint(pen: Pen, w: float, h: float) -> None:
@@ -7524,17 +9132,22 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
                 anchor="center",
             )
 
-        # Right square icon buttons (`Cycle View`, `Refresh`, `Settings`, `Quit`)
+        # Right square icon buttons (`Refresh`, `Settings`, `Quit`)
+        cfg_on = _ACTIVE_TAB == "config"
         right_icons = [
-            ("square.grid.2x2.fill", "belkins_cmm_aqua" if _cur_hub_view(snapshot) != "luxury" else "belkins_cmm_sub"),
-            ("arrow.clockwise", "belkins_cmm_sub"),
-            ("gearshape.fill", "belkins_cmm_aqua" if _ACTIVE_TAB == "config" else "belkins_cmm_sub"),
-            ("power", "belkins_cmm_coral"),
+            ("arrow.clockwise", "belkins_cmm_sub", False),
+            ("gearshape.fill", "belkins_cmm_aqua" if cfg_on else "belkins_cmm_sub", cfg_on),
+            ("power", "belkins_cmm_coral", False),
         ]
         r_start = w - CARD_X - len(right_icons) * btn_sz - (len(right_icons) - 1) * btn_gap
-        for idx, (ic_nm, ic_rl) in enumerate(right_icons):
+        for idx, (ic_nm, ic_rl, lit) in enumerate(right_icons):
             rx = r_start + idx * (btn_sz + btn_gap)
-            draw_glass_tile(pen, rx, y, btn_sz, btn_sz, 6.5, fill, edge)
+            if lit:
+                draw_glass_tile(pen, rx, y, btn_sz, btn_sz, 6.5, "belkins_tab_active_glass", "belkins_tab_active_edge",
+                                stroke_width=0.85)
+                pen.rrect(rx + 6.0, y + btn_sz - 3.2, btn_sz - 12.0, 2.0, 1.0, "belkins_codex_rule")
+            else:
+                draw_glass_tile(pen, rx, y, btn_sz, btn_sz, 6.5, fill, edge)
             pen.symbol(ic_nm, rx + btn_sz / 2.0, mid_y, 10.2, ic_rl, "semibold", anchor="center")
 
         # Center action text (`Open Command Center`) symmetrically centered between left & right docks
@@ -7552,26 +9165,16 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
         )
 
     def on_click_x(click_x: float) -> None:
-        global _LAST_CFG_NOTE
-        r_start = W - CARD_X - 4 * btn_sz - 3 * btn_gap
-        if click_x >= r_start:
-            rel = click_x - r_start
-            slot = int(rel // (btn_sz + btn_gap))
+        r_start = W - CARD_X - n_btn * btn_sz - (n_btn - 1) * btn_gap
+        if click_x >= r_start - 2.0:
+            rel = max(0.0, click_x - r_start)
+            slot = min(n_btn - 1, int(rel // (btn_sz + btn_gap)))
             if slot <= 0:
-                if dock_blk is not None:
-                    dock_blk.keep_open = True
-                cur_v = _cur_hub_view(snapshot)
-                nxt_v = _HUB_VIEWS[(_HUB_VIEWS.index(cur_v) + 1) % len(_HUB_VIEWS)]
-                _LIVE_SETTINGS["belkins_hub_view"] = nxt_v
-                actions.set_setting("belkins_hub_view", nxt_v)
-                _LAST_CFG_NOTE = f"Hub → {nxt_v.title()} ✓"
-                set_active_tab("party")
-            elif slot == 1:
                 if dock_blk is not None:
                     dock_blk.keep_open = True
                 if callable(actions.refresh):
                     actions.refresh()
-            elif slot == 2:
+            elif slot == 1:
                 if dock_blk is not None:
                     dock_blk.keep_open = True
                 set_active_tab("party" if _ACTIVE_TAB == "config" else "config")
@@ -7590,8 +9193,8 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
         40.0,
         paint,
         key="belkins-footer-dock",
-        tooltip="Open Command Center, Cycle Hub View (Luxury / Full Party / 2×2 Bento / CleanMyMac), Refresh, Settings, or Quit",
-        ax="Open Command Center, Cycle Hub View, Refresh, Settings, Quit",
+        tooltip="Open Command Center · ↻ Refresh · ⚙ Settings (click again for the Hub) · ⏻ Quit",
+        ax="Open Command Center, Refresh, Settings, Quit",
         action=actions.open_dashboard,
         on_click_x=on_click_x,
         keep_open=False,
@@ -7601,6 +9204,14 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
 
 
 # ------------------------------------------------------------------ build ---
+
+HUB_BUDGET_PT = 760.0
+"""Gate 2: header + tab bar + Hub + dock never taller than this (the Hub folds to fit)."""
+
+
+def _tab_bar_h_after(blocks: list[Block]) -> float:
+    """0 once the tab bar is in *blocks* (already counted), else its 36 pt."""
+    return 0.0 if any(b.key == "belkins-tab-bar" for b in blocks) else 36.0
 
 
 def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> list[Block]:
@@ -7635,21 +9246,35 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
     # on Hub / luxury, auto-compact the top hero to keep popover height <= 760pt.
     auto_slim_hero = bool(initial_hub == "luxury" and upd_ready and agy_live and radar is not None)
 
-    # 1. Always-visible Companion Hero + Segmented 7-Tab Bar
+    # 1. Always-visible Command Header (34pt slim by default) + 5-Tab Primary Bar
     hero_card = _companion_card(snapshot, companion, acts, auto_slim=auto_slim_hero)
     blocks: list[Block] = hero_card.blocks(TOP_GAP, 2.0)
 
     claude_sp = _claude_spec(A, R, snapshot, now, acts)
     codex_sp = _codex_spec(A, R, snapshot, now, acts)
+    if claude_sp:
+        own = _ownership_summary(snapshot)
+        if own:
+            claude_sp["ownership"] = own
+        c_hero = claude_sp.get("hero")
+        if c_hero and c_hero.get("fallback") and radar is not None:
+            nxt_u = getattr(getattr(radar, "capacity", None), "claude_next_unlock", None)
+            if nxt_u is not None:
+                al = _short_alias(str(getattr(nxt_u, "alias", "") or ""))
+                cd = str(getattr(nxt_u, "countdown_label", "") or "").strip()
+                c_hero["next_unlock"] = " ".join(p for p in ("next 🔓", al, cd) if p)
     claude_cnt = len(getattr(snapshot, "accounts", ()) or ())
     codex_cnt = len([r for r in A._visible_quota_rows_of(snapshot) if r.vendor != A.VENDOR_CLAUDE and r.slot < 0])
     blocks.append(_tab_bar_block(claude_cnt, codex_cnt))
 
     # 2. Tab "party" ("Hub"): Pre-build all 4 Hub View Styles (`luxury`, `detailed`, `bento`, `cleanmymac`) for instant in-menu switching!
+    # Each view folds (density 0 -> 4) until header + tab bar + Hub + dock fit the 760 pt budget.
+    hub_overhead = sum(b.height for b in blocks) + _tab_bar_h_after(blocks) + 40.0
     for hub_mode in _HUB_VIEWS:
         kp = "belkins-hub" if hub_mode == initial_hub else f"belkins-hub-{hub_mode}"
-        blocks += _tag_blocks(
-            _hub_bento_blocks(
+        density = 0
+        while True:
+            hub_blocks = _hub_bento_blocks(
                 claude_sp,
                 codex_sp,
                 snapshot,
@@ -7658,7 +9283,14 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
                 view_mode=hub_mode,
                 key_prefix=kp,
                 radar=radar,
-            ),
+                density=density,
+            )
+            hub_h = sum(b.height for b in hub_blocks if b.is_visible is None or b.is_visible())
+            if density >= 4 or hub_overhead + hub_h <= HUB_BUDGET_PT:
+                break
+            density += 1
+        blocks += _tag_blocks(
+            hub_blocks,
             "party",
             extra_pred=lambda m=hub_mode: _cur_hub_view(snapshot) == m,
         )

@@ -25,6 +25,10 @@ codex_accounts.json
 .codex_accounts.json.lock
 codex_quota_snapshots.json
 audit_state.json
+# The worktree size cache (SPEC-CAPACITY 15.5): hashed keys and byte counts, regenerated.
+worktree_sizes.json
+# The answer for agents (SPEC-CAPACITY 16.1): rewritten after every Capacity pass.
+room.json
 # Notification credentials + the once-per-transition ledger (roadmap 7).
 # notify.json holds a Telegram bot token. Never commit.
 notify.json
@@ -57,3 +61,6 @@ shims/
 *.command
 belkins_claude_relogin.command
 .widget_wake.json
+# Opt-in Claude Code PreCompact/SessionStart hook marks & armed state (0600). Never commit.
+.compact_marks.jsonl
+.compact_armed.json

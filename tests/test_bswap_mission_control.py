@@ -528,6 +528,8 @@ def test_cmd_update_launchd_minimal_path_plist_reload_and_tarball_fallback() -> 
             (archive_src / "cc_usage_widget" / "__init__.py").write_text("", encoding="utf-8")
             (archive_src / "docs").mkdir(parents=True, exist_ok=True)
             (archive_src / "docs" / "GUIDE.md").write_text("# Guide\n", encoding="utf-8")
+            (archive_src / "tools").mkdir(parents=True, exist_ok=True)
+            (archive_src / "tools" / "agent_memory_gate.py").write_text("# gate\n", encoding="utf-8")
             for fname in ("install.sh", "uninstall.sh", "package.sh", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE"):
                 (archive_src / fname).write_text(f"# {fname}\n", encoding="utf-8")
             mini_tar = root / "mini.tar.gz"
@@ -610,6 +612,9 @@ def test_cmd_update_launchd_minimal_path_plist_reload_and_tarball_fallback() -> 
                 for fname in ("uninstall.sh", "package.sh", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE"):
                     assert (env.widget_dir / fname).is_file(), fname
                 assert (env.widget_dir / "docs" / "GUIDE.md").is_file()
+                # The agent gate runs from the install's tools/ (SPEC-CAPACITY 16.2): an archive
+                # upgrade that skipped it would leave the hook missing or stale forever.
+                assert (env.widget_dir / "tools" / "agent_memory_gate.py").is_file()
                 # 6. Launchers & drifted plist refreshed + full bootout/bootstrap reload executed
                 assert (env.local_bin / "bswap").is_file() and (env.local_bin / "belkins").is_file()
                 assert (env.widget_dir / "run.sh").is_file()
@@ -626,6 +631,29 @@ def test_cmd_update_launchd_minimal_path_plist_reload_and_tarball_fallback() -> 
                 bswap_cli._tool_search_dirs = orig_dirs
                 bswap_cli._find_cswap = orig_find
                 bswap_cli._uv_tool_python = orig_uv_py
+
+
+def test_the_archive_upgrade_copies_every_folder_the_release_ships() -> None:
+    """The non-git `bswap upgrade` copies only `_TARBALL_SYNC_ITEMS` from the archive. Wave 4
+    taught package.sh to ship `tools/` (the agent gate, SPEC-CAPACITY 16.2) and the list was
+    not told: an install upgraded from the archive never got the gate nor any fix to it. The
+    folders are read from package.sh's own file list (`--dry-run`), so a folder the release
+    ships later fails here until the upgrade copies it too."""
+    repo = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        ["/bin/bash", str(repo / "package.sh"), "--dry-run"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=str(repo),
+    )
+    assert proc.returncode == 0, proc.stderr
+    shipped = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    folders = {line.split("/", 1)[0] for line in shipped if "/" in line}
+    # The release's folders on this tree (docs/ only where the SPECs live under it).
+    assert {"cc_usage_widget", "tests", "tools"} <= folders, sorted(folders)
+    missing = sorted(folders - set(bswap_cli._TARBALL_SYNC_ITEMS))
+    assert not missing, f"package.sh ships folders the archive upgrade never copies: {missing}"
 
 
 # ---------------------------------------------------------------------------

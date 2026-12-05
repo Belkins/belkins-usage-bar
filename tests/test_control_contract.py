@@ -60,9 +60,12 @@ def test_the_vocabularies_and_design_numbers_are_the_contract() -> None:
     assert control.SPEND_NOTES == ("", "helper", "off", "none_yet")
     assert control.VERDICTS == ("yes", "tight", "no", "unknown")
     assert control.REASONS == (
-        "memory_critical", "quota_full", "swapping", "no_headroom", "pressure_warning", "few_left", "heat",
-        "cpu", "quota_switch", "quota_unknown", "machine_unknown", "machine_stale", "capacity_off",
-    )  # fmt: skip
+        "memory_critical", "quota_full", "swapping", "memory_wall", "no_headroom", "wall_near",
+        "pressure_warning", "few_left", "heat", "cpu", "quota_switch", "quota_unknown", "machine_unknown",
+        "machine_stale", "capacity_off",
+    )  # fmt: skip  (wave 3 placed memory_wall and wall_near by how binding they are, SPEC 15.7)
+    assert control.END_IDLE_SECONDS == 900.0  # SPEC 15.6
+    assert control.SAVER_APP_FLOOR == 4 * 1024**3  # SPEC 15.7
     assert control.BACKGROUND_AFTER_SECONDS == 300.0
     assert control.STALE_INTERVALS == 3
     assert control.FOOTPRINT_SORT_STEP == 100 * 1024 * 1024  # kept for readers that import it
@@ -88,7 +91,11 @@ def test_the_shapes_keep_their_fields_and_defaults() -> None:
         ("footprint", None), ("cpu_pct", None), ("procs", None),
         ("usd", None), ("tokens", None), ("unpriced_tokens", 0), ("spend_note", ""),
         ("workflow_runs", 0), ("hit_rate_limit", False), ("latched_credits", False),
-        ("org_shifted", False),
+        ("org_shifted", False), ("can_end", False), ("end_note", ""),
+    ]  # fmt: skip
+    assert _fields(control.Saver) == [
+        ("key", "<required>"), ("title", "<required>"), ("figure", "<required>"), ("bytes", "<required>"),
+        ("action", ""),
     ]  # fmt: skip
     assert _fields(control.StartAnother) == [
         ("verdict", "<required>"), ("number", None), ("reasons", ()), ("sentence", ""), ("schema", "bswap.start/1"),
@@ -97,9 +104,9 @@ def test_the_shapes_keep_their_fields_and_defaults() -> None:
     assert _fields(control.ControlRoom) == [
         ("built_at", "<required>"), ("sessions", ()), ("helpers", ()),
         ("start", control.StartAnother("unknown")), ("spend_day", ""), ("notes", ()),
-        ("helpers_footprint", None),
+        ("helpers_footprint", None), ("savers", ()),
     ]  # fmt: skip
-    for cls in (control.SessionSpend, control.SpendToday, control.QuotaGate, control.SessionLine, control.StartAnother, control.ControlRoom):
+    for cls in (control.SessionSpend, control.SpendToday, control.QuotaGate, control.SessionLine, control.StartAnother, control.ControlRoom, control.Saver):
         assert cls.__dataclass_params__.frozen, cls  # type: ignore[attr-defined]
 
 
@@ -156,9 +163,13 @@ def test_the_fleet_the_store_and_the_snapshot_carry_the_new_fields() -> None:
     from cc_usage_widget.app import UiSnapshot
 
     assert UiSnapshot().control is None
-    # Each wave added its field at the end, with a default: the control room, then the worktrees.
-    assert [item.name for item in dataclasses.fields(UiSnapshot)][-2:] == ["control", "worktrees"]
+    # Each wave added its field at the end, with a default: the control room, then the worktrees,
+    # then the heavy-check queue (SPEC-CAPACITY 15.7, wave 3's wiring lane), then the offers to
+    # quit or restart the big apps (16.3, wave 4's apps lane).
+    assert [item.name for item in dataclasses.fields(UiSnapshot)][-4:] == ["control", "worktrees", "queue", "apps"]
     assert UiSnapshot().worktrees is None
+    assert UiSnapshot().queue is None
+    assert UiSnapshot().apps == ()
 
 
 def test_the_control_module_imports_bare_with_warnings_as_errors() -> None:
@@ -203,15 +214,18 @@ def test_the_json_keeps_its_schema_and_its_keys() -> None:
     helper = control.SessionLine(pid=8, helper=True, footprint=150 * 1024 * 1024)
     room = control.ControlRoom(built_at=1.0, sessions=(line,), helpers=(helper,))
     out = control.to_json(room)
-    assert list(out) == ["schema", "start_another", "sessions", "helpers"], out
+    assert list(out) == ["schema", "start_another", "sessions", "helpers", "savers"], out
     assert out["schema"] == "bswap.control/1"
     assert out["start_another"] == {"schema": "bswap.start/1", "verdict": "unknown", "number": None, "reasons": [], "sentence": "", "machine": "", "quota": ""}
     assert list(out["sessions"][0]) == [
         "name", "place", "account", "pinned", "status", "state", "state_since", "footprint", "cpu_pct",
-        "procs", "spend", "spend_note", "flags", "session_id",
+        "procs", "spend", "spend_note", "flags", "session_id", "can_end",
     ]  # fmt: skip
     assert out["helpers"] == {"count": 1, "footprint": 150 * 1024 * 1024}, out["helpers"]
     assert control.to_json(None)["sessions"] == []
+    saver = control.Saver(key="idle_sessions", title="2 idle sessions", figure="1.0 GB", bytes=1024**3, action="sessions")
+    out = control.to_json(control.ControlRoom(built_at=1.0, savers=(saver,)))
+    assert out["savers"] == [{"key": "idle_sessions", "title": "2 idle sessions", "bytes": 1024**3, "action": "sessions"}]
 
 
 # ---------------------------------------------------------------------------

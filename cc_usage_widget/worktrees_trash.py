@@ -26,7 +26,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .worktrees import WorktreeVerdict, _put_back_refusal
+from .worktrees import WORKTREE_TIERS, WorktreeVerdict, _put_back_refusal
 
 NO_REVEAL_ENV = "CC_USAGE_WIDGET_NO_REVEAL"
 
@@ -68,6 +68,9 @@ class TrashResult:
     :data:`PUT_BACK_REFUSALS` code for :func:`put_back`."""
     message: str = ""
     """One sentence for a person."""
+    tier: str = ""
+    """The tier of the fresh verdict the move was decided on (SPEC 15.4), ``""`` when it had
+    none or no verdict was taken."""
 
     @property
     def ok(self) -> bool:
@@ -94,6 +97,7 @@ _REFUSAL_SENTENCES = {
     "trash_item_gone": "The Trash no longer holds it.",
     "registration_gone": "Git no longer lists it, so it would not work as a worktree again.",
     "place_taken": "Something now stands at its old place.",
+    "tier_changed": "It changed since you were asked: it no longer is what you agreed to move.",
 }
 
 
@@ -111,8 +115,12 @@ _MSG_MOVE_FAILED = "The system refused the move; nothing was changed."
 
 
 def log_line(result: TrashResult) -> str:
-    """One line per folder (SPEC 14.5): repository name, folder name, outcome, and the code."""
-    parts = ["worktrees", result.repo or "?", result.name or "?", result.outcome]
+    """One line per folder (SPEC 14.5, 15.4): repository name, folder name, the tier when the
+    verdict had one, outcome, and the code."""
+    parts = ["worktrees", result.repo or "?", result.name or "?"]
+    if result.tier:
+        parts.append(result.tier)
+    parts.append(result.outcome)
     if result.refusal:
         parts.append(result.refusal)
     return " · ".join(parts)
@@ -172,17 +180,37 @@ def _mover_or_none(mover: Mover | None) -> Mover | None:
     return _rename_exclusive
 
 
-def trash(token: str, *, engine: Any, trasher: Trasher | None = None, log: Log | None = None) -> TrashResult:
+def allowed_tiers(allow: Any) -> tuple[str, ...] | None:
+    """*allow* as a tuple of tier names in the order of ``WORKTREE_TIERS``, each once, or
+    ``None`` when it is not a tuple or list of tier names (an empty one included): an ask that
+    cannot be understood moves nothing. Public: the move and the job's reading of an ask
+    (``worktrees_job.trash_ask``) share this one reading of a tier list."""
+    if not isinstance(allow, (tuple, list)) or not allow:
+        return None
+    if not all(isinstance(tier, str) and tier in WORKTREE_TIERS for tier in allow):
+        return None
+    return tuple(tier for tier in WORKTREE_TIERS if tier in allow)
+
+
+def trash(token: str, *, engine: Any, allow: tuple[str, ...] | None = None, trasher: Trasher | None = None,
+          log: Log | None = None) -> TrashResult:
     """Move ONE worktree folder to the Trash, on a verdict taken now.
 
-    Anything not offered is refused with the verdict's code and its sentence. Nothing else
-    happens: no prune, no branch, no delete. The engine remembers where the folder landed, in
-    memory, for :func:`put_back`. Never raises."""
+    With no *allow* the rule is the one of SPEC 14.5, unchanged: anything not offered (all ten
+    rules) is refused with the verdict's code and its sentence. With *allow*, a tuple of tier
+    names (SPEC 15.4), the folder moves when the fresh verdict's tier is one of them; a folder
+    with no tier is refused with the verdict's own code (why it is kept), and one now in another
+    tier than the person agreed to with ``tier_changed``. An offered verdict counts as
+    ``safe``, which it always is. Nothing else happens: no prune, no branch, no delete. The
+    engine remembers where the folder landed, in memory, for :func:`put_back`. Never raises."""
     token = str(token or "")
     try:
         repo, name = engine.names_of(token)
     except Exception:  # noqa: BLE001 - see the docstring
         repo, name = "", ""
+    tiers = None if allow is None else allowed_tiers(allow)
+    if allow is not None and tiers is None:
+        return _emit(log, TrashResult(OUTCOME_FAILED, token, repo, name, message=_MSG_NOT_CHECKED))
     try:
         verdict = engine.judge(token)
     except Exception:  # noqa: BLE001 - see the docstring
@@ -190,26 +218,37 @@ def trash(token: str, *, engine: Any, trasher: Trasher | None = None, log: Log |
     if not isinstance(verdict, WorktreeVerdict) or verdict.token != token:
         return _emit(log, TrashResult(OUTCOME_FAILED, token, repo, name, message=_MSG_NOT_CHECKED))
     repo, name = verdict.repo or repo, verdict.name or name
-    if not verdict.offered:
-        code = verdict.refusal or "status_unreadable"
+    tier = verdict.tier if verdict.tier in WORKTREE_TIERS else ""
+    shown = tier
+    if verdict.offered and not tier:
+        tier = "safe"  # a verdict that offers is safe by construction (a stand-in may not say so)
+    if tiers is None:
+        go, code = verdict.offered, verdict.refusal or "status_unreadable"
+    elif tier in tiers:
+        go, code = True, ""
+    elif not tier:
+        go, code = False, verdict.refusal or "status_unreadable"
+    else:
+        go, code = False, "tier_changed"
+    if not go:
         return _emit(log, TrashResult(OUTCOME_REFUSED, token, repo, name, refusal=code,
-                                      message=refusal_sentence(code)))
+                                      message=refusal_sentence(code), tier=shown))
     use = _trasher_or_none(trasher)
     if use is None:
-        return _emit(log, TrashResult(OUTCOME_SUPPRESSED, token, repo, name, message=_MSG_SUPPRESSED))
+        return _emit(log, TrashResult(OUTCOME_SUPPRESSED, token, repo, name, message=_MSG_SUPPRESSED, tier=shown))
     try:
         path = engine.path_of(token)
     except Exception:  # noqa: BLE001 - see the docstring
         path = None
     if not path:
-        return _emit(log, TrashResult(OUTCOME_FAILED, token, repo, name, message=_MSG_NOT_CHECKED))
+        return _emit(log, TrashResult(OUTCOME_FAILED, token, repo, name, message=_MSG_NOT_CHECKED, tier=shown))
     try:
         landed = use(path)
     except Exception:  # noqa: BLE001 - the text of the error could carry a path
-        return _emit(log, TrashResult(OUTCOME_FAILED, token, repo, name, message=_MSG_MOVE_FAILED))
+        return _emit(log, TrashResult(OUTCOME_FAILED, token, repo, name, message=_MSG_MOVE_FAILED, tier=shown))
     if isinstance(landed, str) and landed:
         engine.note_trashed(token, landed)
-    return _emit(log, TrashResult(OUTCOME_MOVED, token, repo, name, message=_MSG_MOVED))
+    return _emit(log, TrashResult(OUTCOME_MOVED, token, repo, name, message=_MSG_MOVED, tier=shown))
 
 
 def put_back(token: str, *, engine: Any, mover: Mover | None = None, log: Log | None = None) -> TrashResult:

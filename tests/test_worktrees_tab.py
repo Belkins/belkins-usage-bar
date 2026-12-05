@@ -73,15 +73,17 @@ def _wt(n: int, state: str, evidence: str, *, repo: str = "", name: str = "", ma
                     maker=maker, state=state, evidence=evidence, **over)
 
 
-ONLY = _wt(1, "only_here", "2 commits on no branch: only this folder holds them", age_seconds=12 * 86400.0)
-CHANGES = _wt(2, "changes", "3 uncommitted or untracked", age_seconds=40 * 86400.0)
-CHANGES2 = _wt(3, "changes", "1 uncommitted or untracked", age_seconds=2 * 3600.0 + 60)
+ONLY = _wt(1, "only_here", "2 commits on no branch: only this folder holds them", age_seconds=12 * 86400.0,
+           tier="work")
+CHANGES = _wt(2, "changes", "3 uncommitted or untracked", age_seconds=40 * 86400.0, tier="work", size_min=40 * MIB)
+CHANGES2 = _wt(3, "changes", "1 uncommitted or untracked", age_seconds=2 * 3600.0 + 60, tier="work")
 UNMERGED = _wt(4, "unmerged", "5 commits not in main", age_seconds=90 * 86400.0)
-GO1 = _wt(5, "merged", MERGED, repo="orbit-7c", name="agent-3f2c", offered=True, size_min=300 * MIB)
+GO1 = _wt(5, "merged", MERGED, repo="orbit-7c", name="agent-3f2c", offered=True, size_min=300 * MIB, tier="safe")
 GO2 = _wt(6, "merged", MERGED, repo="vega-ui", name="agent-91aa", offered=True, size_min=2 * GIB,
-          size_partial=True)
-KEPT = _wt(7, "merged", MERGED, refusal="ignored_files")
-OTHER = _wt(8, "merged", MERGED, maker="unknown")
+          size_partial=True, tier="safe")
+KEPT = _wt(7, "merged", MERGED, refusal="ignored_files", tier="local", local_names=(".env", "shots"),
+           local_count=2, size_min=50 * MIB)
+OTHER = _wt(8, "merged", MERGED, maker="unknown", tier="yours", size_min=70 * MIB)
 GONE = _wt(9, "gone", "git still lists it; the folder is gone")
 INUSE = _wt(10, "in_use", "a session works here")
 TRASHED = TrashedWorktree("wt:00000000aa", "orbit-7c", "agent-0bad", READ_AT - 600.0)
@@ -122,12 +124,11 @@ def test_a_complete_read_that_offers_nothing_says_why() -> None:
     assert themes.worktrees_view(replace(real, partial=True)).offered_none == "", "a partial read has not judged yet"
     assert themes.worktrees_view(_snap_wt()).offered_none == "", "an empty list offers nothing to explain"
     assert themes.worktrees_view(_snap_wt(ok=False, notes=("git did not answer",))).offered_none == ""
-    keys = [b.key for b in _mac(_ui(real), "worktrees")]
-    assert any(k.startswith("belkins-wt-go-none") for k in keys), keys
-    assert not any(k.startswith("belkins-wt-go-none") for k in [b.key for b in _mac(_ui(MIXED), "worktrees")])
-    with base._belkins_sandbox():
-        drawn = " ".join(d["text"] for d in base._paint(_mac(_ui(real), "worktrees")))
-    assert "None can go to the Trash now." in drawn and "only caches among its ignored files." in drawn, drawn[-400:]
+    # The widget (SPEC-CAPACITY 15.8) says it on the overview's disk card: no row of the real
+    # numbers carries a tier, so none can go, and the card says so instead of drawing a button.
+    drawn = _texts(_mac(_ui(real, "quiet"), "overview"))
+    assert "No worktree can go without a look" in drawn, drawn
+    assert not any(t.startswith("Move ") for t in drawn), drawn
 
 
 def _real_numbers() -> WorktreeSnapshot:
@@ -212,6 +213,19 @@ class _Calls:
         )
 
 
+class _plus:
+    """*base* with the actions the wiring lane adds (``worktree_trash_tier`` and the rest) as
+    plain attributes: the widget calls them by name with ``getattr``, so a recording stand-in
+    proves what a button sends before the app has the handler."""
+
+    def __init__(self, base: Any, **extra: Any) -> None:
+        self._base = base
+        self.__dict__.update(extra)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 @contextmanager
 def _app(answer: bool) -> Iterator[tuple[Any, list[tuple[Any, Any]], list[tuple[str, str, str]]]]:
     """An app whose sheet answers *answer*, whose worker only records and whose after-menu
@@ -236,23 +250,23 @@ def _app(answer: bool) -> Iterator[tuple[Any, list[tuple[Any, Any]], list[tuple[
 
 
 @contextmanager
-def _tab(sub: str) -> Iterator[None]:
+def _tab(page: str) -> Iterator[None]:
     with base._belkins_sandbox():
-        belkins_theme.set_mac_subtab(sub)
+        belkins_theme.set_mac_page(page)
         try:
             yield
         finally:
-            belkins_theme.set_mac_subtab("sessions")
+            belkins_theme.set_mac_page("overview")
 
 
-def _mac(snap: Any, sub: str, actions: themes.ThemeActions | None = None) -> list[Any]:
-    with _tab(sub):
+def _mac(snap: Any, page: str, actions: themes.ThemeActions | None = None) -> list[Any]:
+    with _tab(page):
         blocks = belkins_theme.build(snap, NOW, actions or themes.ThemeActions())
-        return ctab._mac(blocks)
+        return ctab._mac(blocks, page)
 
 
 def _key(blocks: list[Any], key: str) -> Any:
-    hits = [b for b in blocks if b.key == key]
+    hits = [b for b in blocks if b.key == key or b.key.split("@")[0] == key]  # page heads: mac-back@<page>
     assert len(hits) == 1, (key, [b.key for b in blocks])
     return hits[0]
 
@@ -411,105 +425,77 @@ def test_no_other_field_of_a_row_reaches_a_sheet() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_bar_shows_only_with_a_snapshot_and_switches_with_its_own_state() -> None:
-    plain = ctab._states()["eleven"]
-    with _tab("sessions"):
-        before = [b.key for b in ctab._mac(belkins_theme.build(plain, NOW, themes.ThemeActions()))]
-        unchanged = [b.key for b in ctab._mac(belkins_theme.build(_with(plain, None), NOW, themes.ThemeActions()))]
-    assert "belkins-mac-subtabs" not in before and unchanged == before
-    sessions = [b.key for b in _mac(_ui(MIXED), "sessions")]
-    assert sessions.index("belkins-mac-subtabs") == sessions.index("belkins-mac-a-foot") + 1, sessions
-    assert [k for k in sessions if k != "belkins-mac-subtabs"] == before, "the Sessions side changed"
-    assert not any(k.startswith("belkins-wt-") for k in sessions)
-    worktrees = [b.key for b in _mac(_ui(MIXED), "worktrees")]
-    assert "belkins-wt-head" in worktrees and not any(k.startswith("belkins-mac-session") for k in worktrees)
-    with _tab("sessions"):
-        bar = _key(ctab._mac(belkins_theme.build(_ui(MIXED), NOW, themes.ThemeActions())), "belkins-mac-subtabs")
-        assert bar.keep_open is True
-        bar.on_click_x(belkins_theme.X1 - 20.0)
-        assert belkins_theme.get_mac_subtab() == "worktrees"
-        assert belkins_theme.get_agy_subtab() == "gemini", "the Mac bar moved the AGY tab's state"
-        bar.on_click_x(belkins_theme.X0 + 20.0)
-        assert belkins_theme.get_mac_subtab() == "sessions"
-    # A worktrees side left selected falls back to the sessions when the snapshot goes away.
-    with _tab("worktrees"):
-        keys = [b.key for b in ctab._mac(belkins_theme.build(plain, NOW, themes.ThemeActions()))]
-    assert keys == before
+def test_without_a_snapshot_the_overview_has_no_disk_card_and_the_page_says_not_read() -> None:
+    """No worktrees snapshot (the worker publishes none yet): the overview draws no disk card and
+    no count on its Worktrees pill, and the page says the worktrees were not read; never a zero."""
+    plain = _ui(None, "quiet")
+    overview = _mac(plain, "overview")
+    keys = [b.key for b in overview]
+    assert not any(k.startswith("mac-disk") for k in keys), keys
+    pills = _texts([_key(overview, "mac-pages")])
+    assert "Worktrees" in pills and not any(re.fullmatch(r"Worktrees \d+", t) for t in pills), pills
+    page = _texts(_mac(plain, "worktrees"))
+    assert "Worktrees not read" in page and not any(re.match(r"0 worktree", t) for t in page), page
 
 
-def test_the_bar_labels_fit_their_halves_at_their_longest() -> None:
-    m = belkins_theme._Measure()
-    half = (belkins_theme.W_INNER - 6.0) / 2.0
-    for label in ("Sessions (25)", "Worktrees (281)", "Worktrees (1024)"):
-        need = belkins_theme.text_w(m, label, "caption_med") + 8.5 + 4.5 + 8.0
-        assert need <= half, (label, need, half)
-    room = ctab._room(ctab.ELEVEN)
-    assert belkins_theme._mac_bar_labels(room, themes.worktrees_view(_real_numbers())) == (
-        "Sessions (11)", "Worktrees (281)")
-    assert belkins_theme._mac_bar_labels(None, themes.worktrees_view(_states()["failed"])) == (
-        "Sessions", "Worktrees"), "a count that was not read is not drawn"
-    assert belkins_theme.MAC_BAR_SPLIT == 0.5
+def test_the_pages_row_labels_fit_their_pills_at_their_longest() -> None:
+    """Three equal pills: a label that does not fit would be cut, and a cut count misleads. Each
+    label is drawn whole, a four-digit count included."""
+    many = _snap_wt(*(_wt(5000 + i, "merged", MERGED) for i in range(1024)))
+    row = _key(_mac(_ui(many, "quiet"), "overview"), "mac-pages")
+    drawn = ctab._fitted([row])
+    assert drawn == ["Sessions 3", "Worktrees 1024", "Memory"], drawn
 
 
-def test_the_worktrees_side_draws_the_groups_in_order_and_the_rows() -> None:
+def test_the_worktrees_page_draws_the_groups_in_tier_order_and_the_trash() -> None:
+    """Can go first with its one button, then made by you or Codex, local files, work, and the
+    rows that stay; the In the Trash card under them with Put back on each row."""
     mac = _mac(_ui(MIXED), "worktrees")
     keys = [b.key for b in mac]
-    order = [keys.index(k) for k in ("belkins-wt-head", "belkins-wt-group-only_here", "belkins-wt-group-changes",
-                                     "belkins-wt-group-unmerged", "belkins-wt-rest", "belkins-wt-go-head",
-                                     "belkins-wt-go-0", "belkins-wt-go-1", "belkins-wt-go-size",
-                                     "belkins-wt-trash-head", "belkins-wt-trash-0")]
+    order = [keys.index(k) for k in ("mac-back@worktrees", "mac-wt-head", "mac-wt-group-wt:safe", "mac-wt-move-safe",
+                                     "mac-wt-group-wt:yours", "mac-wt-group-wt:local", "mac-wt-group-wt:work",
+                                     "mac-wt-group-wt:stay", "belkins-wt-trash-head", "belkins-wt-trash-0")]
     assert order == sorted(order), keys
-    texts = _texts([_key(mac, "belkins-wt-group-changes")])
-    assert "Changes" in texts and "2 · oldest 40 d" in texts, texts
-    row = _texts([_key(mac, "belkins-wt-go-0")])
-    assert {"Move", "at least 300 MB", "orbit-7c · agent-3f2c", MERGED} <= set(row), row
-    assert "Move 2 to Trash" in _texts([_key(mac, "belkins-wt-go-head")])
+    texts = _texts([_key(mac, "mac-wt-group-wt:safe")])
+    assert {"Can go", "2", "at least 2.3 GB"} <= set(texts), texts
+    assert "Move 2 to the Trash…" in _texts([_key(mac, "mac-wt-move-safe")])
     assert "Put back" in _texts([_key(mac, "belkins-wt-trash-0")])
+    assert "10 worktrees · at least 2.4 GB" in _texts([_key(mac, "mac-wt-head")])
 
 
-def test_a_group_row_carries_its_rows_as_a_submenu_that_reveals() -> None:
+def test_an_open_group_reveals_its_rows_and_a_work_row_moves_alone() -> None:
+    """Hold work opens to its rows, largest first (an unsized row last): a click on a row shows
+    its folder, its own Move… asks for that one folder only; a gone folder shows nothing."""
     calls = _Calls()
-    mac = _mac(_ui(MIXED), "worktrees", calls.actions())
-    group = _key(mac, "belkins-wt-group-changes")
-    rows = group.submenu_rows
-    assert [(left, right) for left, right, _tip, _a in rows] == [
-        ("orbit-2 · agent-0002", "3 uncommitted or untracked · 40 d"),
-        ("orbit-3 · agent-0003", "1 uncommitted or untracked · 2 h"),
-    ], rows
-    assert rows[0][2].startswith("orbit-2 · agent-0002 · 3 uncommitted or untracked · 40 d"), rows[0][2]
-    group.action()
-    assert calls.reveal == [] and calls.trash == [], "a click on the group itself did something"
-    for _l, _r, _tip, act in rows:
-        act()
-    assert calls.reveal == [CHANGES.token, CHANGES2.token] and calls.trash == []
-    rest = _key(mac, "belkins-wt-rest").submenu_rows
-    gone = [a for _l, right, _tip, a in rest if right.startswith("git still lists it")]
-    assert gone == [None], "a gone folder offered to be shown"
+    trash_one: list[str] = []
+    acts = _plus(calls.actions(), worktree_trash_one=lambda row: trash_one.append(row.token))
+    mac = _mac(_ui(MIXED), "wt:work", acts)
+    rows = [b for b in mac if re.fullmatch(r"mac-group-row-\d+", b.key or "")]
+    assert [_texts([b])[2] for b in rows] == ["orbit-2", "orbit-1", "orbit-3"], [_texts([b]) for b in rows]
+    rows[0].on_click_x(belkins_theme.X0 + 20.0)
+    rows[0].on_click_x(belkins_theme.X1 - 8.0)
+    assert calls.reveal == [CHANGES.token] and trash_one == [CHANGES.token] and calls.trash == []
+    assert not any((b.key or "").startswith("mac-group-move") for b in mac), "a group button on Hold work"
+    stay = _mac(_ui(MIXED), "wt:stay", acts)
+    gone = [b for b in stay if (b.key or "").startswith("mac-group-row-") and "folder is gone" in " ".join(_texts([b]))]
+    assert len(gone) == 1 and gone[0].action is None, [(b.key, _texts([b])) for b in stay]
 
 
-def test_an_offered_rows_move_asks_then_sends_exactly_its_token() -> None:
-    """Through the app: the pill on a row asks and sends that row's token; a click elsewhere on
-    the row reveals and asks nothing; the head's button sends exactly the offered tokens; a no
-    sends nothing; Put back sends its token."""
+def test_the_safe_button_sends_exactly_its_groups_rows_and_put_back_asks_first() -> None:
+    """The safe group's one button hands the action exactly the rows of that tier in the snapshot
+    that drew it (largest first); Put back still asks through the app and sends its token."""
+    sent: list[tuple[str, tuple[str, ...]]] = []
+    acts = _plus(themes.ThemeActions(), worktree_trash_tier=lambda tier, rows: sent.append(
+        (tier, tuple(r.token for r in rows))))
+    _key(_mac(_ui(MIXED), "worktrees", acts), "mac-wt-move-safe").action()
+    assert sent == [("safe", (GO2.token, GO1.token))], sent
     snap = _ui(MIXED)
     for answer in (True, False):
         with _app(answer) as (app, submitted, asked):
-            acts = app._theme_actions(snap)
-            mac = _mac(snap, "worktrees", acts)
-            row = _key(mac, "belkins-wt-go-1")
-            row.on_click_x(belkins_theme.X1 - 8.0)
-            row.on_click_x(belkins_theme.X0 + 10.0)
-            _key(mac, "belkins-wt-go-head").on_click_x(belkins_theme.X1 - 8.0)
-            _key(mac, "belkins-wt-go-head").on_click_x(belkins_theme.X0 + 30.0)
+            mac = _mac(snap, "worktrees", app._theme_actions(snap))
             _key(mac, "belkins-wt-trash-0").action()
-            sheets = [a[0] for a in asked]
-            assert sheets == ["Move vega-ui · agent-91aa to the Trash?", "Move 2 worktrees to the Trash?",
-                              "Put back orbit-7c · agent-0bad?"], sheets
-            want = [("worktree_reveal", GO2.token)]
-            if answer:
-                want = [("worktree_trash", (GO2.token,)), ("worktree_reveal", GO2.token),
-                        ("worktree_trash", (GO1.token, GO2.token)), ("worktree_put_back", TRASHED.token)]
-            assert submitted == want, (answer, submitted)
+            assert [a[0] for a in asked] == ["Put back orbit-7c · agent-0bad?"], asked
+            assert submitted == ([("worktree_put_back", TRASHED.token)] if answer else []), submitted
 
 
 def test_the_handlers_send_only_offered_tokens_and_a_no_logs_one_line() -> None:
@@ -570,46 +556,43 @@ def test_a_theme_click_waits_for_the_menu_to_close() -> None:
         app._worker.stop(timeout=2.0)
 
 
-def test_twelve_offered_fold_past_six_and_the_button_covers_all_twelve() -> None:
-    calls = _Calls()
-    mac = _mac(_ui(_twelve()), "worktrees", calls.actions())
-    rows = [b for b in mac if re.fullmatch(r"belkins-wt-go-\d+", b.key or "")]
-    assert len(rows) <= 6, [b.key for b in rows]
-    more = _key(mac, "belkins-wt-go-more")
-    assert _texts([more]) == [f"+{12 - len(rows)} more · covered by Move 12 to Trash"], _texts([more])
-    _key(mac, "belkins-wt-go-head").action()
-    assert calls.trash == [tuple(f"wt:{200 + i:010x}" for i in range(12))], calls.trash
-    assert len(more.submenu_rows) == 12 - len(rows)
-    # On a quiet Mac with nothing else to say, height allows seven rows: six are drawn, by rule.
-    only = _snap_wt(*(_wt(200 + i, "merged", MERGED, offered=True, size_min=100 * MIB) for i in range(12)))
-    mac = _mac(_ui(only, "quiet"), "worktrees")
-    rows = [b.key for b in mac if re.fullmatch(r"belkins-wt-go-\d+", b.key or "")]
-    assert rows == [f"belkins-wt-go-{i}" for i in range(6)], rows
-    assert _texts([_key(mac, "belkins-wt-go-more")]) == ["+6 more · covered by Move 12 to Trash"]
+def test_a_long_group_shows_what_fits_and_its_button_covers_every_row() -> None:
+    """Thirty safe folders: the page draws at most twelve, largest first, and ``Show N more``
+    lists the rest in a native submenu; the button still names all thirty."""
+    many = _snap_wt(*(_wt(200 + i, "merged", MERGED, tier="safe", size_min=(i + 1) * MIB) for i in range(30)))
+    sent: list[int] = []
+    acts = _plus(themes.ThemeActions(), worktree_trash_tier=lambda tier, rows: sent.append(len(rows)))
+    mac = _mac(_ui(many, "quiet"), "wt:safe", acts)
+    rows = [b for b in mac if re.fullmatch(r"mac-group-row-\d+", b.key or "")]
+    assert 1 <= len(rows) <= 12, len(rows)
+    assert "at least 30 MB" in _texts([rows[0]]), _texts([rows[0]])  # SPEC 14.7: a size is a floor
+    more = _key(mac, "mac-group-more")
+    assert _texts([more]) == [f"Show {30 - len(rows)} more"], _texts([more])
+    assert len(more.submenu_rows) == 30 - len(rows)
+    _key(mac, "mac-group-move-safe").action()
+    assert sent == [30], sent
 
 
 def test_every_state_fits_760pt_with_the_143pt_every_tab_shows() -> None:
+    """Every page the widget builds, under every worktrees state and every Mac state."""
     for name, wt in _states().items():
         for state in ("quiet", "eleven", "critical", "nine", "off", "failed", "no_room"):
-            for sub in ("sessions", "worktrees"):
-                mac = _mac(_ui(wt, state), sub)
+            for page in belkins_theme.MAC_PAGES:
+                mac = _mac(_ui(wt, state), page)
                 total = sum(b.height for b in mac) + 143.0
-                assert total <= 760.0, (name, state, sub, total)
+                assert total <= 760.0, (name, state, page, total)
                 keys = [b.key for b in mac]
-                assert len(keys) == len(set(keys)), (name, state, sub, keys)
-                assert "belkins-mac-head" in keys and "belkins-mac-sentence" in keys and "belkins-mac-subtabs" in keys
-                if sub == "worktrees":
-                    assert "belkins-wt-head" in keys and "belkins-wt-header" in keys, (name, keys)
+                assert len(keys) == len(set(keys)), (name, state, page, keys)
 
 
-def test_what_could_be_lost_is_never_folded() -> None:
+def test_no_group_is_ever_folded_off_the_worktrees_page() -> None:
+    """Every group with a row keeps its line on the page, whatever the Mac's state: work that
+    could be lost is never hidden to make room."""
     for name, wt in _states().items():
-        view = themes.worktrees_view(wt)
+        groups = themes.worktree_tiers(wt) or ()
         keys = [b.key for b in _mac(_ui(wt, "critical"), "worktrees")]
-        for group in view.lost:
-            assert f"belkins-wt-group-{group.key}" in keys, (name, group.key)
-        if view.offered:
-            assert "belkins-wt-go-head" in keys and "belkins-wt-go-size" in keys, (name, keys)
+        for g in groups:
+            assert f"mac-wt-group-{g.page}" in keys, (name, g.page, keys)
 
 
 def test_a_very_long_folder_name_cannot_widen_the_menu() -> None:
@@ -686,18 +669,31 @@ def test_no_snapshot_no_worktrees_anywhere() -> None:
                 if r and r.get("id") == "capacity"]
 
 
-def test_the_belkins_menu_attaches_each_group_as_a_native_submenu() -> None:
-    snap = _ui(MIXED, "eleven", menu_theme="belkins")
+def test_the_belkins_menu_attaches_show_more_as_a_native_submenu() -> None:
+    """``Show N more`` carries the rest of a group as a native submenu whose rows reveal, each
+    the folder of its own row: a callback bound late (every child revealing the last row) or a
+    child built from a row on the page would show the wrong folder in Finder."""
+    rows = tuple(_wt(200 + i, "merged", MERGED, tier="safe", size_min=(i + 1) * MIB) for i in range(30))
+    many = _snap_wt(*rows)
+    snap = _ui(many, "eleven", menu_theme="belkins")
     with _app(True) as (app, submitted, _asked):
-        with _tab("worktrees"):
-            items = app._rebuild_themed(snap, "belkins")
+        with base._belkins_sandbox():
+            belkins_theme.set_mac_page("wt:safe")
+            try:
+                items = app._rebuild_themed(snap, "belkins")
+            finally:
+                belkins_theme.set_mac_page("overview")
         assert items is not None
         parents = [i for i in items if i is not None and hasattr(i, "values") and len(list(i.values()))]
-        titles = {str(c.title).strip() for p in parents for c in p.values()}
-        assert "orbit-1 · agent-0001  2 commits on no branch · 12 d" in titles, titles
-        child = next(c for p in parents for c in p.values() if str(c.title).startswith("orbit-1 · agent-0001"))
-        child.callback(child)
-        assert submitted == [("worktree_reveal", ONLY.token)], submitted
+        children = [c for p in parents for c in p.values() if str(c.title).startswith("orbit-")]
+        # The page draws the largest rows that fit; the others, largest first, are the submenu's.
+        drawn = [b for b in _mac(snap, "wt:safe") if re.fullmatch(r"mac-group-row-\d+", b.key or "")]
+        rest = sorted(rows, key=lambda r: -int(r.size_min))[len(drawn):]
+        assert drawn and len(children) == len(rest) == 30 - len(drawn), ([str(c.title) for c in children], len(rest))
+        for child, row in zip(children, rest):
+            assert row.name in str(child.title), (str(child.title), row.name)
+            child.callback(child)
+        assert submitted == [("worktree_reveal", r.token) for r in rest], submitted
 
 
 def test_the_default_title_is_unchanged_by_worktrees() -> None:

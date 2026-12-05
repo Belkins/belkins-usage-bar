@@ -41,7 +41,7 @@ OUT="dist/${NAME}.zip"
 # Runtime-state & secret leak guard (Rule 12). Applied to BOTH --dry-run and
 # the final zip listing via a here-string (never `cmd | grep -q` under pipefail,
 # where SIGPIPE on early match masks a leak).
-LEAK_GUARD_REGEX='rollups\.json|scan_state|settings\.json|settings\.local\.json|widget\.lock|belkins_shop\.json|\.bswap_last_switch\.json|\.widget_wake\.json|attribution\.json|audit_state\.json|codex_accounts\.json|codex_quota_snapshots\.json|codex-accounts/|notify\.json|notify_state\.json|history\.sqlite|dashboard\.html|antigravity_snapshot\.json|antigravity_statusline\.json|gemini_api_key\.json|update_check\.json|backup-state-|\.tmp|\.command|logs/|widget\.log|shims/|run\.sh'
+LEAK_GUARD_REGEX='rollups\.json|worktree_sizes\.json|room\.json|scan_state|settings\.json|settings\.local\.json|widget\.lock|belkins_shop\.json|\.bswap_last_switch\.json|\.widget_wake\.json|\.compact_marks\.jsonl|\.compact_armed\.json|attribution\.json|audit_state\.json|codex_accounts\.json|codex_quota_snapshots\.json|codex-accounts/|notify\.json|notify_state\.json|history\.sqlite|dashboard\.html|antigravity_snapshot\.json|antigravity_statusline\.json|gemini_api_key\.json|update_check\.json|backup-state-|\.tmp|\.command|logs/|widget\.log|shims/|run\.sh'
 
 _check_no_leaks() {
   local listing="$1"
@@ -56,9 +56,9 @@ _check_no_leaks() {
 # Outside a git checkout (an unpacked release) the .py files on disk are the
 # list. Runtime state never lives under these two directories.
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  CODE="$(git ls-files -- 'cc_usage_widget/*.py' 'tests/*.py')"
+  CODE="$(git ls-files -- 'cc_usage_widget/*.py' 'tests/*.py' 'tools/*.py')"
 else
-  CODE="$(find cc_usage_widget tests -name '*.py' -not -path '*__pycache__*' | sort)"
+  CODE="$(find cc_usage_widget tests $([ -d tools ] && echo tools) -name '*.py' -not -path '*__pycache__*' | sort)"
 fi
 [ -n "$CODE" ] || { echo "no source files found - wrong directory?" >&2; exit 1; }
 FILES=()
@@ -93,7 +93,7 @@ while IFS= read -r found; do
     *" ${found} "*) ;;
     *) echo "NOT IN THE ALLOWLIST: ${found}" >&2; missing=1 ;;
   esac
-done < <(find cc_usage_widget tests -name '*.py' -not -path '*__pycache__*' | sort)
+done < <(find cc_usage_widget tests $([ -d tools ] && echo tools) -name '*.py' -not -path '*__pycache__*' | sort)
 [ "$missing" -eq 0 ] || { echo "refusing to package an incomplete tree" >&2; exit 1; }
 
 for file in "${FILES[@]}"; do

@@ -938,13 +938,16 @@ def test_belkins_reset_radar_card_compact_expanded_and_perishable_click() -> Non
             rec = _paint_blocks(compact_blocks)
             assert "↺ Reset Radar" in rec.texts, rec.texts
             assert any(p[0] == "Show all" for p in rec.pills), rec.pills
-            # Emerald banked credit pill when total_usable > 0
-            banked_pills = [p for p in rec.pills if "4× banked" in p[0]]
-            assert banked_pills and banked_pills[0][1] == "good_text" and banked_pills[0][2] == "belkins_good_pill", banked_pills
+            # Banked credits appear ONCE: in the Codex runway box, never again as a header pill
+            assert not any("banked" in p[0] for p in rec.pills), rec.pills
+            assert sum(1 for t in rec.texts if "4× banked" in t) == 1, rec.texts
             assert any("✦ Fable:" in t and "seats" in t for t in rec.texts), rec.texts
             assert any("◈ Codex:" in t and "seats" in t for t in rec.texts), rec.texts
-            assert any("Next 🔓 dina" in t for t in rec.texts), rec.texts
-            assert any(p[0] == "🔓 UNLOCK" and p[1] == "good_text" for p in rec.pills), rec.pills
+            # The runway box says WHEN; the alias lives once, on its own timeline row
+            assert any(t.startswith("🔓 next in") for t in rec.texts), rec.texts
+            assert not any("Next 🔓 dina" in t for t in rec.texts), rec.texts
+            assert any(t == "dina" for t in rec.texts), rec.texts
+            assert any(p[0] == "🔓" and p[1] == "good_text" for p in rec.pills), rec.pills
 
             # Advisor strip present with tooltip detail
             adv_blk = next(b for b in compact_blocks if b.key == "belkins-hub-radar-advisor")
@@ -984,7 +987,7 @@ def test_belkins_reset_radar_card_compact_expanded_and_perishable_click() -> Non
             assert switched_claude == [3], switched_claude
 
             # Non-perishable unlock row is NOT clickable (no dead action!)
-            unlock_blk = next(b for b in exp_ev_blocks if "dina" in b.tooltip and "🔓 UNLOCK" in b.ax)
+            unlock_blk = next(b for b in exp_ev_blocks if "dina" in b.tooltip and "unlocks in" in b.ax)
             assert unlock_blk.action is None
 
             # Toggle back to compact via expanded header
@@ -992,15 +995,15 @@ def test_belkins_reset_radar_card_compact_expanded_and_perishable_click() -> Non
             exp_head.action()
             assert belkins_theme.get_reset_radar_expanded() is False
 
-            # When usable_credits == 0 but live_available > 0 -> aqua pill (`belkins_cmm_aqua`)!
+            # When usable_credits == 0 but live_available > 0 the runway still names the bank, once
             snap_aqua = _mixed_fleet_snapshot(usable_credits=0, hub_view="luxury")
             blocks_aqua = belkins_theme.build(snap_aqua, NOW, actions)
             compact_aqua = [
                 b for b in blocks_aqua if b.key.startswith("belkins-hub-radar-") and not b.key.startswith("belkins-hub-radar-exp-")
             ]
             rec_aqua = _paint_blocks(compact_aqua)
-            aqua_pills = [p for p in rec_aqua.pills if "4× banked" in p[0]]
-            assert aqua_pills and aqua_pills[0][1] == "belkins_cmm_aqua", aqua_pills
+            assert sum(1 for t in rec_aqua.texts if "4× banked" in t) == 1, rec_aqua.texts
+            assert not any("banked" in p[0] for p in rec_aqua.pills), rec_aqua.pills
         finally:
             belkins_theme.set_reset_radar_expanded(orig_exp)
             belkins_theme.set_active_tab(orig_tab)

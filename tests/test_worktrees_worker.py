@@ -239,6 +239,17 @@ def _shown(worker: Any) -> Any:
     return worker._snapshot.worktrees
 
 
+def _same_slice(shown: Any, want: Any) -> bool:
+    """``shown`` is ``want``, or ``want`` with the batch the job stamped on it (SPEC 15.4)."""
+    if shown is want:
+        return True
+    if shown is None or want is None:
+        return False
+    from dataclasses import replace
+
+    return replace(shown, last_batch=(), last_batch_tier="") == want
+
+
 def _stop(worker: Any) -> None:
     job = worker._worktree_job
     worker._stop_worktree_job()
@@ -490,7 +501,9 @@ def test_each_token_reaches_the_trasher_once_and_a_refusal_does_not_stop_the_res
         _started(worker)
         slices = [c for c, _t in engine.calls].count("read_slice")
         worker._handle_command((app_mod._CMD_WORKTREE_TRASH, (T1, T2, T3, T1)))
-        assert _pump(worker, lambda: _shown(worker) is after), "no fresh slice was published after the move"
+        # The job stamps the batch's folders and group on what it hands over (SPEC 15.4), so the slice
+        # published after the move is ``after`` with those two fields, not the same object.
+        assert _pump(worker, lambda: _same_slice(_shown(worker), after)), "no fresh slice was published after the move"
     finally:
         app_mod._log = saved
         _stop(worker)
@@ -501,7 +514,8 @@ def test_each_token_reaches_the_trasher_once_and_a_refusal_does_not_stop_the_res
                           "worktrees · orbit · lane-c · moved"], move_lines
     notes = [t for t in worker._snapshot.wiring_errors if t.startswith("Could not move")]
     assert notes == ["Could not move orbit · lane-b to the Trash: It has uncommitted or untracked changes."], notes
-    assert published[-1].worktrees is after
+    assert _same_slice(published[-1].worktrees, after)
+    assert (published[-1].worktrees.last_batch, published[-1].worktrees.last_batch_tier) == ((T1, T2, T3), "safe")
     assert engine.noted == [(T1, "/trash/1"), (T3, "/trash/2")]
 
 
@@ -810,8 +824,11 @@ def test_no_path_or_branch_reaches_a_log_line_a_snapshot_or_a_note() -> None:
         _stop(worker)
     assert all(CANARY in text for text in control), control
     assert len(parked) == 1 and CANARY in str(parked[0][1]) and CANARY not in f"{parked[0][1]}{parked[0][1]!r}"
-    assert any(line == "worktrees · orbit · lane-a · moved" for line in lines), lines
-    assert any(line.startswith("worktrees · orbit · lane-b · refused") for line in lines), lines
+    assert any(line == "worktrees · orbit · lane-a · safe · moved" for line in lines), lines
+    # lane-b holds work. The menu's bare tuple keeps SPEC 14.5's rule (each folder moves only while it is
+    # still offered: clean AND merged, as its sheet said), so lane-b is refused for its changes, by the
+    # same sentence as before wave 3, and never read through a tier (a safe folder need not be merged).
+    assert any(line == "worktrees · orbit · lane-b · work · refused · changes" for line in lines), lines
     leaked = [line for line in lines if CANARY in line]
     assert leaked == [], leaked
     assert len(notes) == 1 and "lane-b" in notes[0] and CANARY not in notes[0], notes

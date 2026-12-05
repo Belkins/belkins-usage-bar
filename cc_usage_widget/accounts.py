@@ -71,6 +71,7 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -81,6 +82,7 @@ from pathlib import Path
 from typing import Any, Callable, Final
 
 from .contracts import (
+    ALERT_ACCOUNT_CHOICE,
     ALERT_ACCOUNT_QUARANTINED,
     ALERT_ALL_EXHAUSTED,
     ALERT_ERROR,
@@ -93,6 +95,7 @@ from .contracts import (
     GHOST_FLIP_WINDOW_SECONDS,
     AccountRow,
     Pct,
+    WIDGET_HOME,
     normalize_settings,
 )
 
@@ -103,11 +106,14 @@ __all__ = [
     "AUTOSWITCH_ENABLED_KEY",
     "FETCH_FAILING_KIND",
     "AccountMonitor",
+    "DEFAULT_PINNED_ADMISSION_MAX_PCT",
+    "DEFAULT_PINNED_ADMISSION_MIN_ETA_MIN",
     "SwapAccountSource",
     "create_account_source",
     "fleet_exhausted_scoped_models",
     "fleet_has_fable_accounts",
     "harvest_best_slot",
+    "pinned_admission_rejection",
     "read_account_priorities",
     "read_autoswitch_strategy",
     "record_cli_switch_marker",
@@ -115,6 +121,7 @@ __all__ = [
     "row_lacks_fable_quota",
     "set_account_priority",
     "set_autoswitch_strategy",
+    "slot_is_pinned_admissible",
     "supported_autoswitch_strategies",
 ]
 
@@ -654,6 +661,129 @@ def fleet_exhausted_scoped_models(
     return tuple(exhausted)
 
 
+DEFAULT_PINNED_ADMISSION_MAX_PCT: Final[float] = 85.0
+"""Default binding weekly/scoped ceiling (%) for launching a pinned session.
+
+Pinned sessions cannot be moved by autoswitch after launch, so they require
+a tighter admission floor than reactive default-login switching.
+"""
+
+DEFAULT_PINNED_ADMISSION_MIN_ETA_MIN: Final[float] = 45.0
+"""Default minimum EWMA Fable burn ETA (minutes) for launching a pinned session."""
+
+
+def _fmt_admission_pct(value: float) -> str:
+    rounded = round(float(value), 1)
+    if rounded == int(rounded):
+        return f"{int(rounded)}%"
+    return f"{rounded:.1f}%"
+
+
+def pinned_admission_rejection(
+    row: AccountRow | None,
+    *,
+    sentinels: Mapping[int, str] | None = None,
+    fleet_rows: Iterable[AccountRow] | None = None,
+    fable_guard: bool = True,
+    max_pct: float = DEFAULT_PINNED_ADMISSION_MAX_PCT,
+    max_5h_pct: float = 92.0,
+    min_eta_min: float = DEFAULT_PINNED_ADMISSION_MIN_ETA_MIN,
+    burn_eta_min: float | None = None,
+    ignore_scoped: bool = False,
+) -> str | None:
+    """Return a concise rejection reason if *row* should not admit a pinned launch, else ``None``.
+
+    Enforces:
+    1. Basic seat health (present, enabled, switchable, non-expired plan, no sentinel/attention).
+    2. Fable Guard (when enabled and the fleet carries Fable-capable seats).
+    3. Binding live weekly/scoped window ``< max_pct`` (respecting ``expired_windows``
+       and fleet-wide ``ignore_scoped`` fallback where ``7d`` becomes the binding window),
+       plus live ``5h < max_5h_pct``.
+    4. Known EWMA Fable burn ETA ``>= min_eta_min`` (skipped in ``ignore_scoped`` fallback).
+    """
+    if row is None:
+        return "slot unavailable"
+    if row.disabled:
+        return "slot disabled"
+    if not row.switchable:
+        return "missing credentials/backup"
+    if bool(getattr(row, "plan_expired", False)):
+        return "plan expired"
+    sentinel_map = sentinels or {}
+    if row.slot in sentinel_map:
+        return str(sentinel_map[row.slot] or "re-login needed")
+    if row.attention_note:
+        return str(row.attention_note)
+    if fable_guard and row_lacks_fable_quota(row) and fleet_rows is not None:
+        if fleet_has_fable_accounts(fleet_rows, sentinels=sentinel_map):
+            return "no included Fable quota (Team/Pro)"
+
+    ceiling = float(max_pct)
+    fh_ceiling = float(max_5h_pct)
+    fh = 0.0 if _row_window_expired(row, "five_hour") else float(row.five_hour_pct or 0.0)
+    wk = 0.0 if _row_window_expired(row, "seven_day") else float(row.seven_day_pct or 0.0)
+
+    if not ignore_scoped:
+        worst_scoped_name = ""
+        worst_scoped_pct = -1.0
+        for name, pct in row.scoped_windows or ():
+            if pct is None or _row_window_expired(row, name):
+                continue
+            val = float(pct)
+            if val > worst_scoped_pct:
+                worst_scoped_pct = val
+                worst_scoped_name = str(name).strip() or "Scoped"
+        if worst_scoped_pct >= ceiling:
+            return (
+                f"{worst_scoped_name} {_fmt_admission_pct(worst_scoped_pct)} "
+                f">= {_fmt_admission_pct(ceiling)} admission ceiling"
+            )
+
+    if wk >= ceiling:
+        return f"7d {_fmt_admission_pct(wk)} >= {_fmt_admission_pct(ceiling)} admission ceiling"
+    if fh >= fh_ceiling:
+        return f"5h {_fmt_admission_pct(fh)} >= {_fmt_admission_pct(fh_ceiling)} ceiling"
+
+    if not ignore_scoped and burn_eta_min is not None:
+        try:
+            eta_val = float(burn_eta_min)
+        except (TypeError, ValueError):
+            eta_val = math.nan
+        if math.isfinite(eta_val) and eta_val < float(min_eta_min):
+            return f"ETA {eta_val:.0f}m < {float(min_eta_min):.0f}m minimum"
+
+    return None
+
+
+def slot_is_pinned_admissible(
+    row: AccountRow | None,
+    *,
+    sentinels: Mapping[int, str] | None = None,
+    fleet_rows: Iterable[AccountRow] | None = None,
+    fable_guard: bool = True,
+    max_pct: float = DEFAULT_PINNED_ADMISSION_MAX_PCT,
+    max_5h_pct: float = 92.0,
+    min_eta_min: float = DEFAULT_PINNED_ADMISSION_MIN_ETA_MIN,
+    burn_eta_min: float | None = None,
+    ignore_scoped: bool = False,
+) -> bool:
+    """Return True when *row* passes pinned launch admission checks."""
+    return (
+        pinned_admission_rejection(
+            row,
+            sentinels=sentinels,
+            fleet_rows=fleet_rows,
+            fable_guard=fable_guard,
+            max_pct=max_pct,
+            max_5h_pct=max_5h_pct,
+            min_eta_min=min_eta_min,
+            burn_eta_min=burn_eta_min,
+            ignore_scoped=ignore_scoped,
+        )
+        is None
+    )
+
+
 def harvest_best_slot(
     rows: tuple[AccountRow, ...] | list[AccountRow],
     *,
@@ -1088,6 +1218,277 @@ def _fresh_busy_session_count(
                 continue
         count += 1
     return count
+
+
+# ---------------------------------------------------------------------------
+# Session ownership: followers, the account-choice alert, compaction boundary
+# ---------------------------------------------------------------------------
+
+MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF: Final[str] = "2.1.337"
+"""First Claude Code build verified (E8, docs/OWNERSHIP.md) to honour
+``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG``."""
+
+DEFAULT_WEEKLY_LINE_PCT: Final[float] = 88.0
+"""The weekly/Fable proactive line when the autoswitch policy sets no
+``weekly_threshold``: the Thinking Guard, the compaction plan and the
+thresholds the plan caches all read this one value."""
+
+COMPACT_MARKS_FILENAME: Final[str] = ".compact_marks.jsonl"
+"""``WIDGET_HOME`` file the ``bswap hooks`` PreCompact / SessionStart(compact)
+hooks append one JSON line to: ``{"ts", "event", "source", "session_id",
+"config_dir"}``. Read here, never written."""
+
+COMPACT_ARMED_FILENAME: Final[str] = ".compact_armed.json"
+"""``WIDGET_HOME`` file published here (``0o600``, atomic) for the hooks:
+``{"armed", "ts", "from_slot", "to_slot", "cross_org", "pinned_warn_slots"}``."""
+
+ACCOUNT_CHOICE_ALERT_TTL_S: Final[float] = 1800.0
+"""How long an :data:`ALERT_ACCOUNT_CHOICE` verdict stands after its switch."""
+
+COMPACTION_SWITCH_COOLDOWN_S: Final[float] = 120.0
+"""No compaction-boundary switch within this long of the previous switch."""
+
+COMPACTION_MANUAL_GRACE_S: Final[float] = 180.0
+"""Documented twin of the manual-switch hold :meth:`SwapAccountSource.switch_to`
+sets: no compaction-boundary switch inside it."""
+
+_COMPACT_MARK_MAX_AGE_S: Final[float] = 600.0
+_COMPACT_MARK_TS_FLOOR_SLACK_S: Final[float] = 1.5
+_COMPACT_MARKS_MAX_READ: Final[int] = 256 * 1024
+_REGISTRY_STASH_MAX_AGE_S: Final[float] = 30.0
+_OWNERSHIP_REREAD_TTL_S: Final[float] = 300.0
+
+
+_CLAUDE_CODE_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def claude_code_version_tuple(text: Any) -> tuple[int, int, int] | None:
+    """The first ``X.Y.Z`` anywhere in *text* as ints, or ``None``.
+
+    The ONE version parser for the account-dialog gate: ``claude --version``
+    prints ``2.1.337 (Claude Code)``, other surfaces say ``Claude Code 2.1.337``,
+    and the registry stores a bare ``2.1.337``. An anchored parser read the
+    second form as "no version" while the CLI read it as 2.1.337, so the engine,
+    the CLI and the panel could disagree about whether the dialog is off."""
+    match = _CLAUDE_CODE_VERSION_RE.search(str(text or ""))
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def account_dialog_off_min_version() -> tuple[int, int, int] | None:
+    """:data:`MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF` as a tuple (``None``
+    only if that literal were ever mistyped, which makes the gate refuse)."""
+    return claude_code_version_tuple(MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF)
+
+
+def account_dialog_off_supported(version_text: Any) -> bool:
+    """Whether the Claude Code named in *version_text* honours
+    ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` (the ONE gate; E8).
+
+    Reads a version anywhere in the text (``Claude Code 2.1.337`` and
+    ``2.1.337 (Claude Code)`` alike). A missing or unparsable version is
+    ``False``: the prompt is never suppressed on a guess."""
+    have = claude_code_version_tuple(version_text)
+    need = account_dialog_off_min_version()
+    return bool(have is not None and need is not None and have >= need)
+
+
+DIALOG_OFF_ENV: Final[str] = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+DIALOG_OFF_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+"""Values counted as "this process was started with the dialog off". Anything else,
+including a value Claude Code might also accept, counts as asking: a guess here would
+move the default login under a session that then asks."""
+
+
+def follower_dialog_off(record: Mapping[str, Any], env_value: Callable[[int, str], str | None] | None) -> bool:
+    """Whether this follower is KNOWN not to ask which account to use when the default
+    login moves: its registry ``version`` honours ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG``
+    AND its own start-up environment carries the variable (*env_value*, read from the
+    process; E8: the variable acts only inside a process started with it, so the opt-in
+    setting alone proves nothing about a session someone started with plain ``claude``).
+    No version, no pid, no reader, or an environment that could not be read: it asks.
+    The ONE rule for the panel's alert and the CLI's rotation refusal (review of the
+    ownership fixes, 5 Dec 2026: the engine had trusted the version alone)."""
+    if not account_dialog_off_supported(record.get("version")) or env_value is None:
+        return False
+    pid = record.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        value = env_value(pid, DIALOG_OFF_ENV)
+    except Exception:
+        return False
+    return str(value or "").strip().lower() in DIALOG_OFF_TRUE_VALUES
+
+
+def _is_follower_record(record: Mapping[str, Any]) -> bool:
+    """A live default-profile registry record a person drives (``sdk-*`` helpers
+    run in subprocess mode, where Claude Code shows no account dialog)."""
+    if str(record.get("kind") or "interactive") != "interactive":
+        return False
+    return not str(record.get("entrypoint") or "").strip().lower().startswith("sdk")
+
+
+def count_live_followers(records: Iterable[Mapping[str, Any]]) -> int:
+    """Live interactive default-profile followers in *records* (no I/O)."""
+    return sum(1 for record in records if isinstance(record, Mapping) and _is_follower_record(record))
+
+
+def count_asking_followers(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    account_dialog_off: bool = False,
+    owner_by_pid: Mapping[int, int | None] | None = None,
+    target_slot: int | None = None,
+    env_value: Callable[[int, str], str | None] | None = None,
+) -> int:
+    """Followers that will ask which account to use after the default login moves.
+
+    Every live interactive follower asks, except:
+
+    * only when *account_dialog_off* is explicitly on - one known not to ask
+      (:func:`follower_dialog_off`: its version honours the variable AND its own
+      start-up environment, read through *env_value*, carries it);
+    * one whose account-level owner (*owner_by_pid*, from the fleet rows'
+      ``owner_account_slot``) IS *target_slot*: Claude Code's dialog is an
+      ownership-mismatch prompt (E3), so a restore to a follower's own account
+      asks nothing of it. An owner that could not be read still asks."""
+    owners = owner_by_pid or {}
+    target = target_slot if isinstance(target_slot, int) and not isinstance(target_slot, bool) else None
+    count = 0
+    for record in records:
+        if not isinstance(record, Mapping) or not _is_follower_record(record):
+            continue
+        if account_dialog_off and follower_dialog_off(record, env_value):
+            continue
+        if target is not None:
+            pid = record.get("pid")
+            owner = owners.get(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
+            if isinstance(owner, int) and not isinstance(owner, bool) and owner == target:
+                continue
+        count += 1
+    return count
+
+
+def account_choice_alert_line(alias: str, count: int) -> str:
+    """The journal line for a switch that makes followers ask (alias + a count).
+
+    For the adapter's own "Recent switches" journal and log, which already name
+    accounts by alias. Never a surface's alert text: that is
+    :func:`account_choice_sentence`, built from the structured verdict."""
+    name = str(alias or "the new account").strip() or "the new account"
+    plural = "session" if int(count) == 1 else "sessions"
+    return (
+        f"Switched to {name}. {int(count)} {plural} will ask which account to use: "
+        f"choose Copy to {name} and continue, or exit them."
+    )
+
+
+@dataclass(frozen=True)
+class AccountChoice:
+    """The structured :data:`ALERT_ACCOUNT_CHOICE` verdict of one switch episode.
+
+    ``slot``: the switch target's slot number (``None`` when it could not be
+    resolved - then no target is named, never an alias). ``count``: followers
+    that will ask. ``episode``: the switch's wall time in milliseconds, so two
+    switches that happen to share a slot and a count are still two episodes and
+    one episode is one notification however often it is re-read."""
+
+    slot: int | None
+    count: int
+    episode: int
+
+
+def account_choice_sentence(count: int, slot: int | None = None) -> str:
+    """The ONE :data:`ALERT_ACCOUNT_CHOICE` sentence, formatted from structure.
+
+    A slot number and a count only: no alias, email, folder or id, so it is safe
+    on a screen someone shares. Every surface shows this text verbatim."""
+    target = f" (switched to #{slot})" if isinstance(slot, int) and not isinstance(slot, bool) and slot > 0 else ""
+    if int(count) > 1:
+        return f"{int(count)} sessions are asking which account to use{target} — send each a message to choose"
+    return f"A session is asking which account to use{target} — send it a message to choose"
+
+
+def _row_weekly_peak(row: AccountRow, exclude_scoped: Collection[str] = ()) -> float:
+    """Highest live weekly-class reading (7d or a non-excluded scoped window)."""
+    excluded = {str(m).strip().lower() for m in exclude_scoped if m}
+    peak = 0.0 if _row_window_expired(row, "seven_day") else float(row.seven_day_pct or 0.0)
+    for name, pct in row.scoped_windows or ():
+        if pct is None or _row_window_expired(row, name) or str(name).strip().lower() in excluded:
+            continue
+        peak = max(peak, float(pct))
+    return peak
+
+
+def _row_five_hour(row: AccountRow) -> float:
+    return 0.0 if _row_window_expired(row, "five_hour") else float(row.five_hour_pct or 0.0)
+
+
+def _compaction_mark_qualifies(mark: Mapping[str, Any], *, now: float, platform: str) -> bool:
+    """A mark from a default-profile follower (empty ``config_dir``), recent, of the
+    right event for this platform: ``PreCompact`` on macOS (the ~30 s Keychain
+    cache expires while it compacts), ``SessionStart`` with ``source == "compact"``
+    elsewhere."""
+    if str(mark.get("config_dir") or "").strip():
+        return False
+    ts = mark.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
+        return False
+    if (
+        float(ts) > now + 60.0
+        or now - float(ts) > _COMPACT_MARK_MAX_AGE_S + _COMPACT_MARK_TS_FLOOR_SLACK_S
+    ):
+        return False
+    event = str(mark.get("event") or "")
+    if platform == "darwin":
+        return event == "PreCompact"
+    return event == "SessionStart" and str(mark.get("source") or "") == "compact"
+
+
+def _float_or(value: Any, default: float) -> float:
+    """*value* as a finite float, else *default* (bools are not numbers here)."""
+    if isinstance(value, bool) or value is None:
+        return float(default)
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return out if math.isfinite(out) else float(default)
+
+
+def _write_private_json_atomic(path: Path, payload: Mapping[str, Any]) -> bool:
+    """Write *payload* to *path* atomically at ``0o600`` (mkstemp + fsync + replace).
+    Never raises; ``False`` when the write did not land."""
+    tmp_path: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            handle.write((json.dumps(dict(payload), sort_keys=True) + "\n").encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _is_real_claude_swap(backend: Any) -> bool:
@@ -2283,6 +2684,26 @@ class SwapAccountSource:
         self._bypass_guard_once: bool = False
         self._scoped_fallback_excluded: tuple[str, ...] = ()
         self._fable_burn: dict[int, _FableBurnSample] = {}
+        # Session ownership (F6/F8). Registry records the worker last read for the
+        # default profile, with the monotonic time of that read; the standing
+        # account-choice verdict as (kind, line, wall); fleet rows the app fed us.
+        self._registry_stash: tuple[float, tuple[Mapping[str, Any], ...]] | None = None
+        # (verdict, wall time it was raised): the structured account-choice alert.
+        self._ownership_choice: tuple[AccountChoice, float] | None = None
+        # Whether the last successful `_attempt_switch` moved the default login
+        # (False only for claude-swap's "already-active").
+        self._last_switch_moved = True
+        self._ownership_reread_cache: tuple[float, int] | None = None
+        self._fleet_sessions: tuple[Any, ...] = ()
+        self._last_switch_wall: float = 0.0
+        # Compaction boundary: where .compact_marks.jsonl was read up to
+        # (inode, offset), the last .compact_armed.json content published (sans ts),
+        # and the override directory tests point both files at.
+        self._compact_home: Path | None = None
+        self._marks_pos: tuple[int | None, int] | None = None
+        self._marks_last_ts: float = 0.0
+        self._marks_last_ts_raw: frozenset[bytes] = frozenset()
+        self._armed_published: dict[str, Any] | None = None
         self._last_sampled_snapshot: Any | None = None
         self._rows_cache_snapshot: Any | None = None
         self._identities_cache: tuple[_FileStamp | None, dict[int, tuple[str, str]]] = (None, {})
@@ -3446,6 +3867,7 @@ class SwapAccountSource:
         with self._lock:
             alert = self._alert
             external = self._external_alert
+        ownership = self.account_choice_alert()
         # A login no slot holds is the widget's own observation as well, and
         # it outranks an external switch: that switch is what put it there,
         # and until it is added any click on another account parks it.
@@ -3455,7 +3877,7 @@ class SwapAccountSource:
             # verdict, so it survives the toggle - and autoswitch is OFF by
             # default, which is precisely when a rival actor owns the login.
             # Every other verdict belongs to the engine and dies with it.
-            return unmanaged or external or self._standing_login_fight()
+            return unmanaged or ownership or external or self._standing_login_fight()
         # Precedence is deliberate: a live verdict outranks the state file.
         # An engine that will not start is the most urgent of all — nothing is
         # switching for ANY account — so it legitimately hides a per-account
@@ -3464,6 +3886,7 @@ class SwapAccountSource:
         # the engine's repair switch that retracts `external` (swap-3).
         return (
             alert
+            or ownership
             or unmanaged
             or external
             or self._standing_login_fight()
@@ -3732,11 +4155,13 @@ class SwapAccountSource:
         else:
             LOGGER.info("manual switch -> %s requested", label)
 
+        self._last_switch_moved = True
         ok = self._attempt_switch(backend, identifier)
         if not ok:
             fallback = self._slot_identifier_for(identifier)
             if fallback is not None and fallback != identifier:
                 ok = self._attempt_switch(backend, fallback)
+        moved = bool(getattr(self, "_last_switch_moved", True))
         if ok:
             LOGGER.info("manual switch -> %s succeeded", label)
             if _is_real_claude_swap(backend):
@@ -3757,8 +4182,15 @@ class SwapAccountSource:
                 self._handoff_armed = False
                 self._guard_hold_started_at = 0.0
                 self._bypass_guard_once = False
+            self._note_switch_wall()
             # Reflect the new active row now without immediately re-triggering autoswitch.
             self._refresh_after_switch()
+            if moved:
+                # A click moves the default login exactly like an autoswitch: the
+                # followers it makes ask are announced, and an earlier verdict that
+                # names the previous target is replaced (SHOULD 3, 5 Dec 2026).
+                alias = self._alias_for_ref({"number": target_slot}) if target_slot is not None else None
+                self._after_real_switch(alias or identifier, slot=target_slot)
         return ok
 
     def _refresh_after_switch(self) -> None:
@@ -3801,10 +4233,13 @@ class SwapAccountSource:
             self._record_error(f"switch to {identifier!r} returned no result")
             return False
         if result.get("switched") is True:
+            self._last_switch_moved = True
             return True
         # "already-active" / "activated" are successful end states: the target
-        # is the live account, which is all the caller asked for.
+        # is the live account, which is all the caller asked for. Only
+        # "already-active" left the default login where it was.
         if result.get("reason") in ("already-active", "activated"):
+            self._last_switch_moved = result.get("reason") != "already-active"
             return True
         self._record_error(
             f"switch to {identifier!r} did not take: "
@@ -3905,6 +4340,11 @@ class SwapAccountSource:
                 self._external_alert = None
             # Reflect the new active row now rather than up to a tick later.
             self._refresh_after_switch()
+            if reason != "already-active":
+                to_number = self._ref_number(result.get("to"))
+                self._after_real_switch(
+                    target, slot=int(to_number) if to_number and to_number.isdigit() else None
+                )
             return True
         message = result.get("message") or reason or "unknown reason"
         if reason == "already-best":
@@ -4013,7 +4453,9 @@ class SwapAccountSource:
             self._append_event(f"switch (best): {msg}")
             return True
 
+        self._last_switch_moved = True
         ok = self._attempt_switch(backend, str(overall.slot))
+        moved = bool(getattr(self, "_last_switch_moved", True))
         if ok:
             _clear_stale_credit_cache(backend.switcher)
             tags: list[str] = []
@@ -4031,6 +4473,8 @@ class SwapAccountSource:
                 self._guard_hold_started_at = 0.0
                 self._bypass_guard_once = False
             self._refresh_after_switch()
+            if moved:
+                self._after_real_switch(overall.alias, slot=overall.slot)
         return ok
 
     def _policy_models(self, backend: _Backend) -> tuple[str, ...]:
@@ -4444,23 +4888,631 @@ class SwapAccountSource:
     def poll_armed_handoff(self) -> str | None:
         """Check whether an armed Preserved-Thinking Guard hold has cleared (all
         default-profile sessions are no longer freshly ``busy``), and if so run an
-        immediate autoswitch tick at the clean turn boundary."""
-        if not self.has_armed_handoff():
-            return None
+        immediate autoswitch tick at the clean turn boundary.
+
+        The Thinking Guard decides first. Only while it still holds (or holds
+        nothing) are new ``.compact_marks.jsonl`` lines consumed (one ``stat`` when
+        none arrived): a follower compacting while a cross-org switch is pending
+        switches at that boundary, under its own check that no other session is
+        mid-turn (:meth:`_maybe_switch_at_compaction`)."""
+        if self.has_armed_handoff():
+            busy_count: int | None
+            try:
+                from . import fleet
+
+                records, unreadable = fleet.read_registry(fleet.sessions_dir())
+                self._stash_registry(records)
+                # A record that could not be read may be a session mid-turn: it counts as busy
+                # (wave 4b join, 5 Dec 2026; the compaction hold already reads it this way).
+                busy_count = _fresh_busy_session_count(records) + max(0, int(unreadable or 0))
+            except Exception:
+                busy_count = None
+            if busy_count == 0:
+                with self._lock:
+                    self._handoff_armed = False
+                    self._next_tick_at = 0.0
+                self._log.info("accounts: busy Claude turn finished; executing armed turn-boundary autoswitch")
+                return self.evaluate_autoswitch()
+        return self._maybe_switch_at_compaction()
+
+    # -- session ownership: followers \u0026 the account-choice alert (F6) --------
+
+    def _ownership_io_allowed(self) -> bool:
+        """Whether registry reads for ownership may run: a live claude-swap backend,
+        or a test that pointed the registry at a sandbox (same gate as the
+        Preserved-Thinking Guard, so a fake backend never reads ~/.claude)."""
+        with self._lock:
+            backend = getattr(self, "_backend", None)
+        if backend is not None and _is_real_claude_swap(backend):
+            return True
+        return bool(os.environ.get("CC_USAGE_WIDGET_SESSIONS_DIR"))
+
+    def _stash_registry(self, records: Iterable[Mapping[str, Any]]) -> None:
+        """Keep the default-profile registry records a worker pass just read, so the
+        zero-I/O follower helpers and the post-switch alert reuse them."""
+        stash = tuple(r for r in records if isinstance(r, Mapping))
+        with self._lock:
+            self._registry_stash = (time.monotonic(), stash)
+
+    def _fresh_registry_records(self) -> tuple[Mapping[str, Any], ...]:
+        """Worker only: the stashed registry when under 30 s old, else one read."""
+        with self._lock:
+            stash = getattr(self, "_registry_stash", None)
+        if stash is not None and (time.monotonic() - stash[0]) <= _REGISTRY_STASH_MAX_AGE_S:
+            return stash[1]
+        if not self._ownership_io_allowed():
+            return stash[1] if stash is not None else ()
         try:
             from . import fleet
 
             records, _unreadable = fleet.read_registry(fleet.sessions_dir())
-            busy_count = _fresh_busy_session_count(records)
+        except Exception:
+            return stash[1] if stash is not None else ()
+        self._stash_registry(records)
+        return tuple(records)
+
+    def note_fleet_sessions(self, sessions: Iterable[Any]) -> None:
+        """Hand the adapter the fleet rows a pass collected (``fleet.SessionRow``), so
+        :meth:`live_followers_by_owner` can answer without I/O. Optional."""
+        rows = tuple(sessions or ())
+        with self._lock:
+            self._fleet_sessions = rows
+
+    def live_follower_count(self) -> int:
+        """Live interactive default-profile followers, from memory only (zero I/O):
+        the fleet rows last handed in, else the registry records last read."""
+        from . import fleet
+
+        with self._lock:
+            sessions = tuple(getattr(self, "_fleet_sessions", ()) or ())
+            stash = getattr(self, "_registry_stash", None)
+        if sessions:
+            return sum(1 for row in sessions if fleet.is_interactive_follower(row))
+        if stash is not None:
+            return count_live_followers(stash[1])
+        return 0
+
+    def live_followers_by_owner(self, sessions: Iterable[Any] | None = None) -> dict[int | None, int]:
+        """``{owner slot (None = unknown): live follower count}``, zero I/O.
+
+        Over *sessions* when given, else the rows last handed to
+        :meth:`note_fleet_sessions`. A restore of the default login is safe only
+        when this has a single key."""
+        from . import fleet
+
+        if sessions is None:
+            with self._lock:
+                sessions = tuple(getattr(self, "_fleet_sessions", ()) or ())
+        return fleet.followers_by_owner(sessions)
+
+    def account_choice_state(self) -> AccountChoice | None:
+        """The standing structured :data:`ALERT_ACCOUNT_CHOICE` verdict, or ``None``
+        (zero I/O). It stands for :data:`ACCOUNT_CHOICE_ALERT_TTL_S` after the
+        switch that raised it; the next real switch replaces or retracts it."""
+        with self._lock:
+            standing = getattr(self, "_ownership_choice", None)
+        if standing is None:
+            return None
+        wall_fn = getattr(self, "_wall", time.time)
+        if float(wall_fn()) - standing[1] > ACCOUNT_CHOICE_ALERT_TTL_S:
+            return None
+        return standing[0]
+
+    def account_choice_alert(self) -> tuple[str, str] | None:
+        """``(ALERT_ACCOUNT_CHOICE, sentence)`` for the standing verdict, or ``None``.
+        The sentence is :func:`account_choice_sentence` of the structured verdict."""
+        state = self.account_choice_state()
+        if state is None:
+            return None
+        return ALERT_ACCOUNT_CHOICE, account_choice_sentence(state.count, state.slot)
+
+    def account_choice_slot(self) -> int | None:
+        """Target slot ``#N`` of the standing :data:`ALERT_ACCOUNT_CHOICE`, or ``None`` (zero I/O)."""
+        state = self.account_choice_state()
+        if state is None:
+            return None
+        slot = state.slot
+        return slot if isinstance(slot, int) and not isinstance(slot, bool) and slot > 0 else None
+
+    def ownership_reread_count(self) -> int | None:
+        """Worker only: recent session-crossing re-reads (E3 + E4), cached 300 s.
+
+        Calls :func:`fleet.count_session_crossings` at most once per
+        :data:`_OWNERSHIP_REREAD_TTL_S` and returns
+        ``account_choice_events + thinking_dropped_events``; fail-soft ``None``."""
+        clock_fn = getattr(self, "_monotonic", time.monotonic)
+        try:
+            now = float(clock_fn())
+        except Exception:
+            now = time.monotonic()
+        with self._lock:
+            cached = getattr(self, "_ownership_reread_cache", None)
+            projects_dir = getattr(self, "_projects_dir", None)
+        if cached is not None and (now - cached[0]) < _OWNERSHIP_REREAD_TTL_S:
+            return cached[1]
+        if projects_dir is None and not self._ownership_io_allowed():
+            return cached[1] if cached is not None else None
+        try:
+            from . import fleet
+
+            counts = fleet.count_session_crossings(projects_dir)
+            if not isinstance(counts, Mapping):
+                return cached[1] if cached is not None else None
+            # A scan that read no transcript returns zeros without raising: not counted, never
+            # "no re-reads" (the CLI's bswap roi says unknown for the same case since wave 4b).
+            scanned = counts.get("files_scanned", 0)
+            if isinstance(scanned, bool) or int(scanned or 0) <= 0:
+                return cached[1] if cached is not None else None
+            choice = counts.get("account_choice_events", 0)
+            dropped = counts.get("thinking_dropped_events", 0)
+            if isinstance(choice, bool) or isinstance(dropped, bool):
+                return cached[1] if cached is not None else None
+            total = max(0, int(choice or 0) + int(dropped or 0))
+        except Exception:
+            return cached[1] if cached is not None else None
+        with self._lock:
+            self._ownership_reread_cache = (now, total)
+        return total
+
+    def _note_switch_wall(self) -> None:
+        wall_fn = getattr(self, "_wall", time.time)
+        with self._lock:
+            self._last_switch_wall = float(wall_fn())
+
+    def _follower_owner_by_pid(self) -> dict[int, int | None]:
+        """``{pid: account-level owner slot}`` from the fleet rows last handed to
+        :meth:`note_fleet_sessions` (zero I/O). Only ``owner_account_slot``: the
+        account dialog is an account-level prompt, and an org-level owner can be
+        any slot of that organization."""
+        with self._lock:
+            sessions = tuple(getattr(self, "_fleet_sessions", ()) or ())
+        out: dict[int, int | None] = {}
+        for row in sessions:
+            pid = getattr(row, "pid", None)
+            if isinstance(pid, int) and not isinstance(pid, bool):
+                out[pid] = getattr(row, "owner_account_slot", None)
+        return out
+
+    def _follower_env_reader(self) -> Callable[[int, str], str | None] | None:
+        """``env_value(pid, key)`` over one process table read now, for
+        :func:`follower_dialog_off`; ``None`` when no table can be read (every follower
+        then asks). A test sets ``_env_value_reader``."""
+        reader = getattr(self, "_env_value_reader", None)
+        if reader is not None:
+            return reader
+        try:
+            from . import procs
+
+            table = procs.default_table()
         except Exception:
             return None
-        if busy_count > 0:
+        return None if table is None else table.env_value
+
+    def _after_real_switch(self, alias: str, slot: int | None = None) -> None:
+        """After ANY real move of the default login (engine, compaction boundary or
+        a manual click): replace the account-choice verdict with this switch's.
+
+        When live followers will ask which account to use, raise ONE structured
+        :data:`ALERT_ACCOUNT_CHOICE` (:class:`AccountChoice`: target slot, count,
+        episode); otherwise retract any earlier one, which would name the previous
+        target. A follower whose own account IS the target does not ask; dialog-off
+        suppresses only followers whose Claude Code honours it.
+
+        *slot* is the target's slot when the caller knows it; else it is resolved
+        from the claimed active slot or *alias*, and left unnamed when neither works."""
+        wall_fn = getattr(self, "_wall", time.time)
+        wall = float(wall_fn())
+        if not self._ownership_io_allowed():
+            with self._lock:
+                self._ownership_choice = None
+            return
+        try:
+            records = self._fresh_registry_records()
+        except Exception:
+            records = ()
+        slot_num: int | None = slot if isinstance(slot, int) and not isinstance(slot, bool) and slot > 0 else None
+        if slot_num is None:
+            with self._lock:
+                expected = getattr(self, "_expect_active", None)
+            if isinstance(expected, str) and expected.isdigit() and int(expected) > 0:
+                slot_num = int(expected)
+        if slot_num is None:
+            resolved = self._resolve_slot_for_logging(str(alias or ""))
+            slot_num = resolved if isinstance(resolved, int) and resolved > 0 else None
+        settings = _as_mapping(getattr(self, "_settings_obj", None)) or {}
+        dialog_off = settings.get("account_dialog_off", False) is True
+        asking = count_asking_followers(
+            records,
+            account_dialog_off=dialog_off,
+            owner_by_pid=self._follower_owner_by_pid(),
+            target_slot=slot_num,
+            env_value=self._follower_env_reader() if dialog_off else None,
+        )
+        if asking <= 0:
+            with self._lock:
+                self._ownership_choice = None
+            return
+        choice = AccountChoice(slot=slot_num, count=asking, episode=int(wall * 1000.0))
+        line = account_choice_alert_line(alias, asking)
+        with self._lock:
+            self._ownership_choice = (choice, wall)
+            self._event_log.append(f"{_stamp()} {line}")
+        self._log.warning("accounts: %s", line)
+
+    # -- compaction boundary (F8) ----------------------------------------------
+
+    def _compact_dir(self) -> Path | None:
+        """Where the marks / armed files live: the test override, else
+        ``WIDGET_HOME`` with a live claude-swap backend, else nowhere."""
+        home = getattr(self, "_compact_home", None)
+        if home is not None:
+            return Path(home)
+        with self._lock:
+            backend = getattr(self, "_backend", None)
+        if backend is not None and _is_real_claude_swap(backend):
+            return WIDGET_HOME
+        return None
+
+    def _compaction_plan(self) -> dict[str, Any]:
+        """What the hooks should know, from memory plus the cached identities.
+
+        ``pinned_warn_slots``: slots at/over the proactive line (5h threshold or the
+        weekly/Fable line) - a pinned session there should finish or hand off.
+        ``armed``: a switch is pending (Thinking Guard holding one, or the active
+        weekly/Fable reading within ``compaction_early_window_pct`` of its line)
+        AND the best target sits in a DIFFERENT organization; a same-org target
+        keeps thinking and needs no compaction boundary, so it never arms."""
+        rows = self._current_rows_for_guard()
+        with self._lock:
+            sentinels = dict(getattr(self, "_sentinels", None) or {})
+            thresholds = getattr(self, "_compaction_thresholds", None)
+            handoff = bool(getattr(self, "_handoff_armed", False))
+            excluded = tuple(getattr(self, "_scoped_fallback_excluded", ()) or ())
+            models = tuple(getattr(self, "_policy_models_cache", ()) or ())
+            policy_thresh = getattr(self, "_policy_threshold", None)
+        if thresholds is None:
+            thresholds = (_float_or(policy_thresh, 90.0), DEFAULT_WEEKLY_LINE_PCT)
+        thresh, weekly = thresholds
+        settings = normalize_settings(_as_mapping(getattr(self, "_settings_obj", None)))
+        window = float(settings["compaction_early_window_pct"])
+        active = next((r for r in rows if r.is_active), None)
+        warn = sorted(
+            {
+                r.slot
+                for r in rows
+                if r.slot >= 0
+                and not r.disabled
+                and (_row_five_hour(r) >= thresh or _row_weekly_peak(r, excluded) >= weekly)
+            }
+        )
+        plan: dict[str, Any] = {
+            "armed": False,
+            "from_slot": active.slot if active is not None else None,
+            "to_slot": None,
+            "cross_org": False,
+            "pinned_warn_slots": warn,
+        }
+        if active is None:
+            return plan
+        pending = handoff or _row_weekly_peak(active, excluded) >= (weekly - window)
+        if not pending:
+            return plan
+        identities = self._identities_for_guard()
+        active_org = (identities.get(active.slot) or ("", ""))[1]
+        wall_fn = getattr(self, "_wall", time.time)
+        best = harvest_best_slot(
+            tuple(r for r in rows if r.slot != active.slot),
+            sentinels=sentinels,
+            identities=identities,
+            prefer_org=active_org or None,
+            models=models or ("all",),
+            now=float(wall_fn()),
+            require_fable_if_fleet_has_it=bool(settings.get("belkins_fable_guard", True)),
+            allow_scoped_fallback=bool(excluded),
+        )
+        if best is None:
+            return plan
+        best_org = (identities.get(best.slot) or ("", ""))[1]
+        cross = bool(active_org and best_org and best_org != active_org)
+        plan["to_slot"] = best.slot
+        plan["cross_org"] = cross
+        plan["armed"] = cross
+        return plan
+
+    def _publish_compact_armed(self, plan: Mapping[str, Any] | None = None) -> bool:
+        """Write ``.compact_armed.json`` (atomic, ``0o600``) when its content changed.
+
+        No I/O at all while the plan is unchanged; the very first call costs one
+        ``stat`` when the plan is quiet (to retract a stale armed file)."""
+        home = self._compact_dir()
+        if home is None:
+            return False
+        try:
+            current = dict(plan) if plan is not None else self._compaction_plan()
+        except Exception as exc:
+            self._log.debug("accounts: compaction plan skipped: %r", exc)
+            return False
+        with self._lock:
+            last = getattr(self, "_armed_published", None)
+        if last == current:
+            return False
+        path = Path(home) / COMPACT_ARMED_FILENAME
+        quiet = not current["armed"] and not current["pinned_warn_slots"]
+        if last is None and quiet and not path.exists():
+            with self._lock:
+                self._armed_published = current
+            return False
+        wall_fn = getattr(self, "_wall", time.time)
+        payload = {
+            "armed": bool(current["armed"]),
+            "ts": float(wall_fn()),
+            "from_slot": current["from_slot"],
+            "to_slot": current["to_slot"],
+            "cross_org": bool(current["cross_org"]),
+            "pinned_warn_slots": [int(s) for s in current["pinned_warn_slots"]],
+        }
+        if not _write_private_json_atomic(path, payload):
+            return False
+        with self._lock:
+            self._armed_published = current
+        return True
+
+    def has_compact_armed(self) -> bool:
+        """Whether ``.compact_armed.json`` last published ``armed=True`` (zero I/O)."""
+        with self._lock:
+            published = getattr(self, "_armed_published", None)
+        return bool(isinstance(published, Mapping) and published.get("armed") is True)
+
+    @staticmethod
+    def _seed_existing_marks_cutoff(
+        path: Path, size: int, floor_cutoff: float
+    ) -> tuple[float, frozenset[bytes]]:
+        """Highest ``ts`` (and raw lines at that ``ts``) in a pre-existing marks file."""
+        newest = floor_cutoff
+        newest_raw: set[bytes] = set()
+        if size <= 0:
+            return newest, frozenset()
+        start = max(0, size - _COMPACT_MARKS_MAX_READ)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                data = fh.read(size - start)
+        except OSError:
+            return newest, frozenset()
+        if start > 0:
+            nl = data.find(b"\n")
+            data = b"" if nl == -1 else data[nl + 1 :]
+        last_nl = data.rfind(b"\n")
+        whole = data[: last_nl + 1] if last_nl != -1 else b""
+        for raw in whole.splitlines():
+            try:
+                obj = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ts = obj.get("ts")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
+                continue
+            ts_f = float(ts)
+            if ts_f > newest:
+                newest = ts_f
+                newest_raw = {bytes(raw)}
+            elif ts_f == newest:
+                newest_raw.add(bytes(raw))
+        return newest, frozenset(newest_raw)
+
+    def _read_new_compact_marks(self) -> list[dict[str, Any]]:
+        """Whole new lines of ``.compact_marks.jsonl`` since the last read, parsed.
+
+        One ``stat`` when nothing was appended. When the file already exists at
+        first sighting, only its end is recorded (history is never replayed);
+        when it does not exist yet, ``(None, 0)`` is recorded so the very first
+        hook mark that creates the file is read from byte 0 instead of swallowed.
+        Integer-second hook timestamps (``date +%s``) get a 1.5 s floor tolerance
+        against the float wall clock. At most 256 KiB per read."""
+        home = self._compact_dir()
+        if home is None:
+            return []
+        path = Path(home) / COMPACT_MARKS_FILENAME
+        wall_fn = getattr(self, "_wall", time.time)
+        try:
+            st = path.stat()
+        except OSError:
+            cutoff = max(0.0, float(wall_fn()) - _COMPACT_MARK_TS_FLOOR_SLACK_S)
+            with self._lock:
+                prev_last = float(getattr(self, "_marks_last_ts", 0.0) or 0.0)
+                self._marks_pos = (None, 0)
+                self._marks_last_ts = max(prev_last, cutoff)
+                if cutoff > prev_last:
+                    self._marks_last_ts_raw = frozenset()
+            return []
+        ino, size = int(st.st_ino), int(st.st_size)
+        with self._lock:
+            pos = getattr(self, "_marks_pos", None)
+            last_ts = float(getattr(self, "_marks_last_ts", 0.0) or 0.0)
+            last_raw = frozenset(getattr(self, "_marks_last_ts_raw", ()) or ())
+        if pos is None:
+            cutoff = max(0.0, float(wall_fn()) - _COMPACT_MARK_TS_FLOOR_SLACK_S)
+            seed_ts, seed_raw = self._seed_existing_marks_cutoff(path, size, cutoff)
+            with self._lock:
+                self._marks_pos = (ino, size)
+                self._marks_last_ts = seed_ts
+                self._marks_last_ts_raw = seed_raw
+            return []
+        if pos == (ino, size):
+            return []
+        same_inode_append = pos[0] is not None and pos[0] == ino and size >= pos[1]
+        start = pos[1] if same_inode_append else 0
+        cut = False
+        if size - start > _COMPACT_MARKS_MAX_READ:
+            start = size - _COMPACT_MARKS_MAX_READ
+            cut = True
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                data = fh.read(size - start)
+        except OSError:
+            return []
+        data_offset = start
+        if cut:
+            nl = data.find(b"\n")
+            skipped = len(data) if nl == -1 else nl + 1
+            data = data[skipped:]
+            data_offset = start + skipped
+        last_nl = data.rfind(b"\n")
+        whole = data[: last_nl + 1] if last_nl != -1 else b""
+        consumed_to = data_offset + len(whole)
+        out: list[dict[str, Any]] = []
+        newest = last_ts
+        newest_raw: set[bytes] = set(last_raw)
+        for raw in whole.splitlines():
+            try:
+                obj = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ts = obj.get("ts")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
+                continue
+            ts_f = float(ts)
+            floor_last = math.floor(last_ts) if isinstance(ts, int) else last_ts
+            if ts_f < floor_last:
+                continue
+            if ts_f <= last_ts and not same_inode_append and raw in last_raw:
+                continue
+            if ts_f > newest:
+                newest = ts_f
+                newest_raw = {bytes(raw)}
+            elif ts_f == newest:
+                newest_raw.add(bytes(raw))
+            out.append(obj)
+        with self._lock:
+            self._marks_pos = (ino, consumed_to)
+            self._marks_last_ts = newest
+            self._marks_last_ts_raw = frozenset(newest_raw)
+        return out
+
+    def _compaction_followers_hold(
+        self, marks: Iterable[Mapping[str, Any]], *, wall_now: float
+    ) -> str | None:
+        """Why a compaction-boundary switch must wait, or ``None`` when it may go.
+
+        A cross-org move of the default login drops the thinking of EVERY
+        default-profile session mid-turn (E4), not only the one that compacted.
+        So it waits while any OTHER registry record is freshly ``busy`` or
+        ``waiting`` (the 5-minute freshness rule of the Thinking Guard), and while
+        the registry cannot be read: an unreadable record, a failed read, or no
+        registry access at all counts as a live follower, never as none. The
+        compacting sessions are the qualifying marks' ``session_id``s; a mark
+        without one excludes nobody, so a busy record then holds too.
+        """
+        if not self._ownership_io_allowed():
+            return "the session registry cannot be read here"
+        try:
+            from . import fleet
+
+            records, unreadable = fleet.read_registry(fleet.sessions_dir())
+        except Exception as exc:
+            self._log.debug("accounts: registry unreadable at a compaction boundary: %r", exc)
+            return "the session registry could not be read"
+        self._stash_registry(records)
+        if unreadable:
+            return f"{int(unreadable)} session record(s) could not be read"
+        compacting = {
+            str(m.get("session_id") or "").strip()
+            for m in marks
+            if isinstance(m, Mapping) and _compaction_mark_qualifies(m, now=wall_now, platform=sys.platform)
+        }
+        compacting.discard("")
+        others = [
+            r
+            for r in records
+            if isinstance(r, Mapping) and str(r.get("sessionId") or "").strip() not in compacting
+        ]
+        # A follower at a permission prompt is mid-turn however long it has waited (as
+        # control.py reads "waiting"); only "busy" takes the Thinking Guard's 5-minute
+        # freshness rule. The re-read of 5 Dec 2026 switched to #2 under a follower that
+        # had sat at a prompt for 10 minutes.
+        waiting = sum(1 for r in others if str(r.get("status") or "").strip().lower() == "waiting")
+        mid_turn = waiting + _fresh_busy_session_count(others)
+        if mid_turn > 0:
+            return f"{mid_turn} other session(s) are mid-turn"
+        return None
+
+    def _maybe_switch_at_compaction(self) -> str | None:
+        """Switch the default login at a follower's compaction boundary, or ``None``.
+
+        Fires only when a new qualifying mark arrived (a default-profile follower,
+        ``PreCompact`` on macOS / ``SessionStart`` ``compact`` elsewhere), autoswitch
+        is on, no manual switch is inside its 180 s grace, no switch happened in
+        the last 120 s, :meth:`_compaction_plan` is armed - which requires the
+        target to be in a different organization - and no OTHER session is
+        mid-turn or unreadable (:meth:`_compaction_followers_hold`). Never a
+        same-org switch. Callers run it after the Thinking Guard and the tick
+        gate, never in front of them."""
+        try:
+            marks = self._read_new_compact_marks()
+        except Exception as exc:
+            self._log.debug("accounts: compaction marks unreadable: %r", exc)
+            return None
+        if not marks:
+            return None
+        wall_fn = getattr(self, "_wall", time.time)
+        wall_now = float(wall_fn())
+        if not any(_compaction_mark_qualifies(m, now=wall_now, platform=sys.platform) for m in marks):
+            return None
+        try:
+            if not self.autoswitch_enabled():
+                return None
+        except Exception:
             return None
         with self._lock:
+            manual_until = float(getattr(self, "_manual_hold_until", 0.0) or 0.0)
+            last_switch = float(getattr(self, "_last_switch_wall", 0.0) or 0.0)
+        if time.monotonic() < manual_until:
+            self._log.info("accounts: follower compacted inside the manual-switch grace; not switching")
+            return None
+        if last_switch and (wall_now - last_switch) < COMPACTION_SWITCH_COOLDOWN_S:
+            self._log.info("accounts: follower compacted inside the switch cooldown; not switching")
+            return None
+        try:
+            plan = self._compaction_plan()
+        except Exception as exc:
+            self._log.debug("accounts: compaction plan failed: %r", exc)
+            return None
+        target = plan.get("to_slot")
+        if not (plan.get("armed") and plan.get("cross_org") and target is not None):
+            return None
+        backend = self._backend_or_none()
+        if backend is None:
+            return None
+        hold = self._compaction_followers_hold(marks, wall_now=wall_now)
+        if hold is not None:
+            # Held, not consumed into a switch: the Thinking Guard's own hold
+            # (`_handoff_armed`, its start time) is left exactly as it was.
+            self._log.info("accounts: follower compacted but %s; not switching at this boundary", hold)
+            return None
+        label = self._switch_label(str(target))
+        if not self._attempt_switch(backend, str(target)):
+            return None
+        alias = self._alias_for_ref({"number": target}) or str(target)
+        if _is_real_claude_swap(backend):
+            _clear_stale_credit_cache(backend.switcher)
+        with self._lock:
+            self._expect_active = str(target)
+            self._external_alert = None
             self._handoff_armed = False
-            self._next_tick_at = 0.0
-        self._log.info("accounts: busy Claude turn finished; executing armed turn-boundary autoswitch")
-        return self.evaluate_autoswitch()
+            self._guard_hold_started_at = 0.0
+            self._bypass_guard_once = False
+            self._event_log.append(f"{_stamp()} compaction boundary \u2192 {label} (cross-org)")
+        self._log.info("accounts: follower compacted; cross-org switch -> %s at the boundary", label)
+        self._note_switch_wall()
+        self._refresh_after_switch()
+        self._after_real_switch(alias, slot=target if isinstance(target, int) else None)
+        self._publish_compact_armed()
+        return alias
 
     def _mirror_local_setting(self, enabled: bool) -> None:
         """Best-effort write-back of the toggle into our own settings store."""
@@ -4520,6 +5572,9 @@ class SwapAccountSource:
             self._stop_engine()
             return None
 
+        # The compaction-boundary switch is NOT tried here: it runs after the
+        # tick gate and after the tick's Thinking Guard (end of this method), so
+        # a follower's mark can never jump either of them (MUST 1, 5 Dec 2026).
         now = time.monotonic()
         with self._lock:
             if now < self._next_tick_at:
@@ -4714,7 +5769,22 @@ class SwapAccountSource:
         delay = self._tick_delay(engine, outcome)
         with self._lock:
             self._next_tick_at = time.monotonic() + delay
-        return self._drain_events()
+            self._compaction_thresholds = (
+                _float_or(getattr(orig_policy, "threshold", None), 90.0),
+                _float_or(getattr(orig_policy, "weekly_threshold", None), DEFAULT_WEEKLY_LINE_PCT),
+            )
+        switched = self._drain_events()
+        if switched:
+            self._after_real_switch(switched)
+        else:
+            # The tick did not move (the Thinking Guard may be holding it): a
+            # follower's compaction boundary can still be the moment, under the
+            # other-followers check of `_compaction_followers_hold`.
+            switched = self._maybe_switch_at_compaction()
+            if switched:
+                return switched
+        self._publish_compact_armed()
+        return switched
 
     @staticmethod
     def _engine_models(engine: Any, orig_policy: Any) -> tuple[str, ...]:
@@ -5348,7 +6418,7 @@ class SwapAccountSource:
         try:
             cur_thresh = float(getattr(orig_policy, "threshold", 90.0) or 90.0)
             cur_weekly = getattr(orig_policy, "weekly_threshold", None)
-            effective_weekly = float(cur_weekly) if cur_weekly is not None else 88.0
+            effective_weekly = float(cur_weekly) if cur_weekly is not None else DEFAULT_WEEKLY_LINE_PCT
             new_weekly = effective_weekly
             new_thresh = cur_thresh
 
@@ -5412,8 +6482,10 @@ class SwapAccountSource:
 
                 from . import fleet
 
-                records, _unreadable = fleet.read_registry(fleet.sessions_dir())
-                busy_count = _fresh_busy_session_count(records)
+                records, unreadable = fleet.read_registry(fleet.sessions_dir())
+                self._stash_registry(records)
+                # An unreadable record may be a session mid-turn: the guard holds for it too.
+                busy_count = _fresh_busy_session_count(records) + max(0, int(unreadable or 0))
                 if bypass_once:
                     if busy_count > 0:
                         self._log.info(
@@ -5639,6 +6711,7 @@ class SwapAccountSource:
 
     def _stop_engine(self) -> None:
         """Stop the engine if one is running. Idempotent, never raises."""
+        disarm_compact = False
         with self._lock:
             engine = self._engine
             self._engine = None
@@ -5647,6 +6720,11 @@ class SwapAccountSource:
             self._guard_hold_started_at = 0.0
             self._bypass_guard_once = False
             self._scoped_fallback_excluded = ()
+            prev_pub = getattr(self, "_armed_published", None)
+            if isinstance(prev_pub, Mapping) and (
+                prev_pub.get("armed") or prev_pub.get("pinned_warn_slots")
+            ):
+                disarm_compact = True
             # The alert is the RUNNING engine's verdict. Keeping it past the
             # engine that produced it is the same "stale state rendered as
             # live" bug this alert was added to end (2026-08-26). Anything
@@ -5655,6 +6733,18 @@ class SwapAccountSource:
             # switch verdict lives in its own slot and is untouched here: it is
             # a fact about the world, not a verdict of the engine being stopped.
             self._alert = None
+        if disarm_compact:
+            if not self._publish_compact_armed(
+                {
+                    "armed": False,
+                    "from_slot": None,
+                    "to_slot": None,
+                    "cross_org": False,
+                    "pinned_warn_slots": [],
+                }
+            ):
+                with self._lock:
+                    self._armed_published = None
         if engine is None:
             return
         try:
@@ -5826,6 +6916,7 @@ class SwapAccountSource:
                 self._guard_hold_started_at = 0.0
                 self._handoff_armed = False
                 self._bypass_guard_once = False
+            self._note_switch_wall()
             self._refresh_after_switch()
         return alias
 

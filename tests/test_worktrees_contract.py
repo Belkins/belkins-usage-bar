@@ -34,7 +34,18 @@ def test_the_shared_tuples_and_numbers_are_the_spec_literals() -> None:
     assert worktrees.WORKTREE_MAKERS == ("claude_code", "codex", "app", "unknown")
     assert worktrees.TRASH_REFUSALS == (
         "gone", "changed", "not_a_worktree", "maker", "locked", "leased", "status_unreadable", "changes",
-        "not_merged", "ignored_files", "nested", "in_use", "recent", "other_volume", "panel_blind")
+        "not_merged", "ignored_files", "nested", "in_use", "recent", "other_volume", "panel_blind", "tier_changed")
+    assert worktrees.WORKTREE_TIERS == ("safe", "yours", "local", "work")
+    assert worktrees.JUDGED_STATES == ("merged", "unmerged", "changes", "only_here")
+    assert worktrees.REGENERABLE_NAMES == (
+        "dist", "build", ".vercel", ".astro", ".nuxt", ".output", ".svelte-kit", ".cache", ".parcel-cache", ".vite",
+        ".swc", ".eslintcache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".gradle", ".dart_tool",
+        "Pods", ".wrangler", ".expo", "storybook-static", ".nyc_output", ".ipynb_checkpoints", ".venv", "venv",
+        "target", ".temp")
+    assert worktrees.REGENERABLE_SUFFIXES == (".egg-info",)
+    assert (worktrees.LOCAL_NAMES_SHOWN, worktrees.LOCAL_NAME_CHARS) == (3, 32)
+    assert (worktrees.SIZE_STEP_SECONDS, worktrees.SIZE_PERIOD_SECONDS, worktrees.SIZE_RECHECK_SECONDS) == (
+        2.0, 10.0, 86400.0)
     assert worktrees.RECENT_SECONDS == 7200.0
     assert worktrees.TRASH_RULES == (
         "registered", "maker", "unlocked", "status_clean", "merged", "ignored_caches", "not_nested",
@@ -57,17 +68,21 @@ def test_the_published_types_keep_their_fields_and_defaults() -> None:
     assert shape(worktrees.Worktree) == [
         ("token", none), ("repo", none), ("name", none), ("maker", none), ("state", none), ("evidence", none),
         ("changes", None), ("ahead", None), ("age_seconds", None), ("size_min", None), ("size_partial", False),
-        ("offered", False), ("refusal", "")]
+        ("offered", False), ("refusal", ""), ("tier", ""), ("on_branch", None), ("local_count", 0),
+        ("local_names", ())]
     assert shape(worktrees.TrashedWorktree) == [("token", none), ("repo", none), ("name", none), ("moved_at", none)]
     snapshot = [(f.name, f.default if f.default is not none else f.default_factory)
                 for f in dataclasses.fields(worktrees.WorktreeSnapshot)]
     assert snapshot == [("read_at", none), ("ok", True), ("repos", 0), ("sources", ()), ("items", ()),
-                        ("trashed", ()), ("partial", False), ("notes", ()), ("repos_holding", 0)], snapshot
+                        ("trashed", ()), ("partial", False), ("notes", ()), ("repos_holding", 0),
+                        ("sizes_left", 0), ("moving", None), ("moving_tier", ""),
+                        ("last_batch", ()), ("last_batch_tier", "")], snapshot
     assert shape(worktrees.WorktreeVerdict) == [
-        ("token", none), ("repo", ""), ("name", ""), ("offered", False), ("refusal", ""), ("checks", ())]
+        ("token", none), ("repo", ""), ("name", ""), ("offered", False), ("refusal", ""), ("checks", ()),
+        ("tier", ""), ("on_branch", None), ("local_count", 0), ("local_names", ())]
     assert shape(worktrees_trash.TrashResult) == [
         ("outcome", none), ("token", none), ("repo", ""), ("name", ""),
-        ("refusal", ""), ("message", "")]
+        ("refusal", ""), ("message", ""), ("tier", "")]
 
 
 def test_the_engine_and_the_move_keep_their_signatures() -> None:
@@ -82,8 +97,10 @@ def test_the_engine_and_the_move_keep_their_signatures() -> None:
     assert [p.split(":")[0] for p in params(engine.judge)] == ["self", "token"]
     assert [p.split(":")[0] for p in params(engine.path_of)] == ["self", "token"]
     kinds = {name: p.kind for name, p in inspect.signature(worktrees_trash.trash).parameters.items()}
-    assert list(kinds) == ["token", "engine", "trasher", "log"], kinds
-    assert all(kinds[n] is inspect.Parameter.KEYWORD_ONLY for n in ("engine", "trasher", "log")), kinds
+    assert list(kinds) == ["token", "engine", "allow", "trasher", "log"], kinds
+    assert all(kinds[n] is inspect.Parameter.KEYWORD_ONLY for n in ("engine", "allow", "trasher", "log")), kinds
+    # No allow is the rule of 14.5 (all ten rules), unchanged for the real-Trash harnesses.
+    assert inspect.signature(worktrees_trash.trash).parameters["allow"].default is None
     kinds = {name: p.kind for name, p in inspect.signature(worktrees_trash.put_back).parameters.items()}
     assert list(kinds) == ["token", "engine", "mover", "log"], kinds
     assert inspect.signature(worktrees_trash.trash).parameters["trasher"].default is None
@@ -106,6 +123,21 @@ def test_the_names_the_worker_and_the_registry_code_against() -> None:
     assert worktrees.APP_REGISTRY_PATH == "~/Library/Application Support/Claude/git-worktrees.json"
 
 
+def test_one_token_pattern_checks_every_token_token_for_gives() -> None:
+    """The engine's size file, the worker's command payloads and the command line check a token's
+    shape before anything is read. Three copies of the pattern could drift from ``token_for`` and
+    refuse every real token in one place only; so there is one, ``worktrees.TOKEN_RE``, and it takes
+    what ``token_for`` gives: ``wt:`` and ten hex characters."""
+    token = worktrees.token_for("/work/orbit/.git/worktrees/lane-a")
+    assert re.fullmatch(r"wt:[0-9a-f]{10}", token) and worktrees.TOKEN_RE.fullmatch(token), token
+    for bad in ("wt:0123456789a", "wt:012345678", "wt:ABCDEF0123", "/work/orbit", "wt:01234 6789"):
+        assert worktrees.TOKEN_RE.fullmatch(bad) is None, bad
+    root = Path(worktrees.__file__).resolve().parent
+    for name in ("app.py", "bswap_cli.py", "worktrees_job.py", "worktrees_trash.py"):
+        source = (root / name).read_text(encoding="utf-8")
+        assert "wt:[0-9a-f]" not in source, f"{name} keeps its own copy of the token pattern"
+
+
 def test_the_move_keeps_its_outcomes_and_put_back_refusals() -> None:
     m = worktrees_trash
     assert (m.OUTCOME_MOVED, m.OUTCOME_REFUSED, m.OUTCOME_SUPPRESSED, m.OUTCOME_FAILED) == (
@@ -115,6 +147,8 @@ def test_the_move_keeps_its_outcomes_and_put_back_refusals() -> None:
     result = m.TrashResult("refused", "wt:0123456789", "orbit", "lane-a", refusal="maker")
     assert m.log_line(result) == "worktrees · orbit · lane-a · refused · maker"
     assert m.log_line(m.TrashResult("moved", "wt:0123456789", "orbit", "lane-a")) == "worktrees · orbit · lane-a · moved"
+    assert m.log_line(m.TrashResult("moved", "wt:0123456789", "orbit", "lane-a", tier="yours")) == (
+        "worktrees · orbit · lane-a · yours · moved")
 
 
 def test_the_evidence_phrases_are_the_spec_words() -> None:
@@ -136,7 +170,8 @@ def test_the_real_effectors_are_not_public_names() -> None:
     :func:`put_back`, which hold the test switch."""
     public = sorted(n for n, v in vars(worktrees_trash).items()
                     if not n.startswith("_") and inspect.isfunction(v) and v.__module__ == worktrees_trash.__name__)
-    assert public == ["log_line", "put_back", "refusal_sentence", "trash"], public
+    # ``allowed_tiers`` only reads a tier list (shared with ``worktrees_job.trash_ask``): it moves nothing.
+    assert public == ["allowed_tiers", "log_line", "put_back", "refusal_sentence", "trash"], public
     source = Path(worktrees_trash.__file__).read_text(encoding="utf-8")
     assert source.count("trashItemAtURL_resultingItemURL_error_(") == 1
     assert "prune" not in re.sub(r'""".*?"""|#.*', "", source, flags=re.S), "no prune in the code"

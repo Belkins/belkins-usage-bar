@@ -14,16 +14,25 @@ Two facts make the attribution possible without asking any process anything:
   the account it belongs to (``claude_swap.session.session_dir_for``).
 
 So: registry files under the default config dir belong to the **default login**
-(claude-swap's active slot, whatever that is right now — those sessions follow
-every future switch); registry files under a profile directory belong to that
-profile's slot and are **pinned**.
+(claude-swap's active slot, whatever that is right now — those sessions, the
+*followers*, follow every future switch); registry files under a profile
+directory belong to that profile's slot and are **pinned**.
+
+Ownership is a second, separate fact (Claude Code 2.1.333+, docs/OWNERSHIP.md):
+every transcript records a ``session-owner`` (``accountUuid`` +
+``organizationUuid``). A session continued on any other account asks which
+account to use on its next message, and one continued in another organization
+also loses its prior thinking. So every row also carries its owner at two levels,
+read from bounded transcript tails (plus a once-per-file 32 KiB head read):
+``owner_slot`` / ``org_shifted`` (organization: preserved thinking) and
+``owner_account_slot`` / ``account_shifted`` (account: the ownership prompt).
 
 Honesty rules this module obeys (SPEC 4.3):
 
 * ``cwd`` is passed through verbatim; nothing here infers a project name;
-* a default-profile session is attributed to the active slot and to nothing
-  else — there is no way to tell from the registry which account it *was*
-  started on, so we never guess;
+* a default-profile session *spends* the active slot and nothing else; which
+  account *owns* it comes only from its own transcript's ``session-owner``
+  record, never from the registry and never guessed — no record, no owner;
 * a registry record we cannot read is counted and reported (``N unreadable``),
   never silently skipped: "no sessions" and "no readable records" are
   different answers;
@@ -64,8 +73,9 @@ INTERACTIVE_KIND = "interactive"
 Claude's own helpers, not seats at the fleet."""
 
 PIN_HINT = (
-    "Pins apply to the next 'bswap run --share-history' in that directory; "
-    "running sessions keep their login"
+    "Pins apply to the next 'bswap claude' / 'bswap run --share-history' in that directory; "
+    "running pinned sessions keep their login, while followers of the default login "
+    "ask which account to use after a switch"
 )
 
 
@@ -112,6 +122,22 @@ class SessionRow:
     hit_rate_limit: bool = False
     """True when the live session's recent transcript tail hit a hard rate-limit
     without a subsequent successful assistant response."""
+    owner_account_slot: int | None = None
+    """Slot whose account (``uuid`` + ``organizationUuid`` in ``sequence.json``) matches
+    the transcript's latest ``session-owner`` record; ``None`` when no record or no
+    slot matches. Raw ids never leave this module, only the slot."""
+    account_shifted: bool = False
+    """True when :attr:`owner_account_slot` is known and differs from :attr:`slot`:
+    the session will ask which account to use (Claude Code 2.1.333+), even within
+    one organization."""
+    awaiting_account_choice: bool = False
+    """True when the transcript tail holds Claude Code's ``stored_login_refused``
+    refusal (nothing was sent; the person must pick an account) and no good
+    assistant reply after it."""
+    thinking_dropped: bool = False
+    """True when the transcript tail holds the "can't use thinking from another
+    organization" notice and no assistant reply carrying thinking after it."""
+
     status_since: float | None = None
     """When :attr:`status` was last set (epoch seconds), from the registry's
     ``statusUpdatedAt`` only; ``None`` when it is missing, not a millisecond
@@ -129,7 +155,6 @@ class SessionRow:
     :attr:`latched_credits` reports was written: the stop record's own
     ``timestamp`` (epoch seconds), ``None`` when it has none or no flag is set.
     Never the status stamp, which moves for other reasons (SPEC-CAPACITY 13.10)."""
-
 
 SessionInfo = SessionRow
 """Backwards-compatible alias for :class:`SessionRow`."""
@@ -432,33 +457,221 @@ def detect_jsonl_owner_org(jsonl_path: Path) -> str | None:
     return _extract_owner_org_from_tail(data, start=start)
 
 
-def detect_workspace_owner_slot(
+_ACCOUNT_NEEDLE: bytes = b'"accountUuid"'
+"""What marks a record naming the session's owning *account* (``session-owner``
+carries ``accountUuid`` beside ``organizationUuid``, E2 in docs/OWNERSHIP.md)."""
+
+_HINT_ACCOUNT_ORG_KEY = "accountOrganizationUuid"
+"""Where a latch hint (:func:`_owner_hint`) keeps the account's org: a key no
+:data:`_OWNER_NEEDLES` needle matches, so the org lookup is not disturbed."""
+
+_OWNER_HEAD_BYTES = 32 * 1024
+"""How much of a transcript's head is read, once per file, when its tail names
+no account: Claude Code writes ``session-owner`` when a session starts, so in a
+long transcript the record sits at the top, far outside any tail window."""
+
+_HEAD_OWNER_CACHE: dict[tuple[str, int], tuple[str, str] | None] = {}
+"""``(path, inode) -> (accountUuid, organizationUuid) | None`` from a transcript's
+head. A transcript is append-only, so its head never changes: one read per file
+for the life of the process. Holds ids only, never transcript text."""
+
+_HEAD_OWNER_CACHE_MAX = 4096
+
+
+def _account_of_line(line: bytes) -> tuple[str, str] | None:
+    """``(accountUuid, organizationUuid)`` one whole record names, or ``None``.
+
+    The org is the record's own (``""`` when it carries none), so an account that
+    belongs to several organizations resolves to the right slot."""
+    try:
+        obj = json.loads(line.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(obj, Mapping):
+        return None
+    att = obj.get("attachment")
+    src: Mapping[str, Any] = obj
+    acct = obj.get("accountUuid")
+    if not (isinstance(acct, str) and acct.strip()) and isinstance(att, Mapping):
+        acct = att.get("accountUuid")
+        src = att
+    if not isinstance(acct, str) or not acct.strip():
+        return None
+    org = src.get("organizationUuid")
+    if not isinstance(org, str) or not org.strip():
+        org = src.get(_HINT_ACCOUNT_ORG_KEY)
+    org_text = org.strip() if isinstance(org, str) else ""
+    acct_text = acct.strip()
+    if len(acct_text) > _OWNER_ORG_MAX_CHARS or len(org_text) > _OWNER_ORG_MAX_CHARS:
+        return None
+    return acct_text, org_text
+
+
+def _extract_owner_account_from_tail(data: bytes, *, start: int) -> tuple[str, str] | None:
+    """The most recent ``(accountUuid, organizationUuid)`` in a bounded tail buffer.
+
+    Same whole-record rule as :func:`_extract_owner_org_from_tail`: a line cut by
+    the window's start is never parsed."""
+    pos = data.rfind(_ACCOUNT_NEEDLE)
+    while pos != -1:
+        line_start = data.rfind(b"\n", 0, pos) + 1
+        line_end = data.find(b"\n", pos)
+        if line_end == -1:
+            line_end = len(data)
+        if start == 0 or line_start > 0:
+            found = _account_of_line(data[line_start:line_end])
+            if found is not None:
+                return found
+        if line_start <= 0:
+            break
+        pos = data.rfind(_ACCOUNT_NEEDLE, 0, line_start - 1)
+    return None
+
+
+def _read_transcript_tail(jsonl_path: Path, limit: int = _TRANSCRIPT_TAIL_BYTES) -> tuple[bytes, int] | None:
+    """``(bytes, start offset)`` of at most the trailing *limit* bytes, or ``None``."""
+    try:
+        with jsonl_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size <= 0:
+                return None
+            start = max(0, size - limit)
+            fh.seek(start)
+            return fh.read(limit), start
+    except OSError:
+        return None
+
+
+def _head_owner_account(jsonl_path: Path) -> tuple[str, str] | None:
+    """The latest ``(accountUuid, org)`` in the transcript's first 32 KiB, cached
+    per ``(path, inode)``; ``None`` when it names none or cannot be read."""
+    try:
+        st = jsonl_path.stat()
+    except OSError:
+        return None
+    key = (str(jsonl_path), int(st.st_ino))
+    if key in _HEAD_OWNER_CACHE:
+        return _HEAD_OWNER_CACHE[key]
+    found: tuple[str, str] | None = None
+    try:
+        with jsonl_path.open("rb") as fh:
+            head = fh.read(_OWNER_HEAD_BYTES)
+    except OSError:
+        return None
+    if head:
+        last_nl = head.rfind(b"\n")
+        whole = head if len(head) < _OWNER_HEAD_BYTES else head[: last_nl + 1] if last_nl != -1 else b""
+        found = _extract_owner_account_from_tail(whole, start=0)
+    if len(_HEAD_OWNER_CACHE) >= _HEAD_OWNER_CACHE_MAX:
+        _HEAD_OWNER_CACHE.clear()
+    _HEAD_OWNER_CACHE[key] = found
+    return found
+
+
+def detect_jsonl_owner(
+    jsonl_path: Path, *, want_account: bool = True
+) -> tuple[str | None, tuple[str, str] | None]:
+    """``(organizationUuid, (accountUuid, org) | None)`` for one transcript, from
+    one bounded 256 KiB tail read plus (when the tail names no account) a cached
+    32 KiB head read. Never returns or logs transcript text."""
+    got = _read_transcript_tail(jsonl_path)
+    if got is None:
+        return None, None
+    data, start = got
+    org = _extract_owner_org_from_tail(data, start=start)
+    acct = _extract_owner_account_from_tail(data, start=start)
+    if acct is None and start > 0 and want_account:
+        acct = _head_owner_account(jsonl_path)
+    return org, acct
+
+
+def _identity_account_uuid(ident: Sequence[str] | None) -> str:
+    if ident is None or len(ident) < 3:
+        return ""
+    return str(ident[2] or "")
+
+
+def _slot_for_account(
+    owner: tuple[str, str] | None,
+    identities: Mapping[int, Sequence[str]],
+    account_uuids: Mapping[int, str],
+    *,
+    current_slot: int | None,
+) -> int | None:
+    """The slot holding the transcript's ``(accountUuid, organizationUuid)``.
+
+    Matched on the pair, because one person's account can sit in several
+    organizations (one slot each): the account alone would pick a slot whose
+    org drops thinking. A record with no org matches on the account alone. Among
+    equal candidates the current slot wins, then the lowest number."""
+    if owner is None:
+        return None
+    acct, acct_org = owner
+    cands: list[int] = []
+    for slot in sorted(identities):
+        uuid = account_uuids.get(slot) or _identity_account_uuid(identities.get(slot))
+        if not uuid or uuid != acct:
+            continue
+        ident = identities.get(slot)
+        slot_org = str(ident[1] or "") if ident is not None and len(ident) > 1 else ""
+        if acct_org and slot_org and slot_org != acct_org:
+            continue
+        cands.append(slot)
+    if not cands:
+        return None
+    if current_slot is not None and current_slot in cands:
+        return current_slot
+    return cands[0]
+
+
+def detect_workspace_owner(
     cwd: Path | str,
-    identities: Mapping[int, tuple[str, str]],
+    identities: Mapping[int, Sequence[str]],
     *,
     current_slot: int | None = None,
     session_id: str | None = None,
     pid: int | None = None,
     projects_root: Path | None = None,
     tail_cache: Mapping[Path, tuple[bytes, int]] | None = None,
-) -> tuple[int | None, bool]:
-    """Return ``(owner_slot, org_shifted)`` for *cwd* using bounded 256 KiB tail reads.
+    account_uuids: Mapping[int, str] | None = None,
+    allow_recent_fallback: bool = True,
+    want_org: bool = True,
+) -> tuple[int | None, bool, int | None, bool]:
+    """``(owner_slot, org_shifted, owner_account_slot, account_shifted)`` for *cwd*.
 
-    Shared-organization safe: when multiple slots belong to the same ``organizationUuid``
-    and *current_slot* already shares that ``organizationUuid``, returns
-    ``(current_slot, False)`` so same-org switches are never misreported as shifted.
+    Org level (``owner_slot`` / ``org_shifted``) decides preserved thinking and keeps
+    the shared-organization rule of :func:`detect_workspace_owner_slot`: a current
+    slot in the owner's org is the owner. Account level (``owner_account_slot`` /
+    ``account_shifted``) is the slot whose ``uuid`` + ``organizationUuid`` match the
+    transcript's latest ``session-owner``: a session continued on any other slot
+    asks which account to use (Claude Code 2.1.333+), same org or not.
+
+    *identities* values are ``(email, org)`` or ``(email, org, accountUuid)``;
+    *account_uuids* (``{slot: accountUuid}``) overrides the third element. Bounded
+    reads only: a cached tail, else 256 KiB of tail, plus a once-per-file 32 KiB
+    head read when no tail names an account. With *allow_recent_fallback* False
+    only the session's own transcript is consulted (never "newest in the dir"):
+    every caller whose answer can feed a gate that moves the default login passes
+    False, because a neighbour's transcript is a guess and a guess is unknown.
+    With *want_org* False (a pinned row, whose org answer is thrown away) the
+    search stops as soon as the account is known, so a cached tail that already
+    names the account costs no 256 KiB re-read on every pass.
     """
+    acct_map: Mapping[int, str] = account_uuids or {}
     org_to_slots: dict[str, list[int]] = {}
     for slot in sorted(identities):
-        _email, org = identities[slot]
+        ident = identities[slot]
+        org = str(ident[1] or "") if len(ident) > 1 else ""
         if org:
             org_to_slots.setdefault(org, []).append(slot)
-    if not org_to_slots:
-        return None, False
+    has_accounts = any(acct_map.get(s) or _identity_account_uuid(identities[s]) for s in identities)
+    if not org_to_slots and not has_accounts:
+        return None, False, None, False
 
     cwd_str = str(cwd or "").strip()
     if not cwd_str:
-        return None, False
+        return None, False, None, False
 
     if projects_root is not None:
         root = projects_root
@@ -470,13 +683,13 @@ def detect_workspace_owner_slot(
             else (Path.home() / ".claude" / "projects")
         )
     if not root.is_dir():
-        return None, False
+        return None, False, None, False
 
     slugs = _candidate_project_slugs(cwd_str)
 
     pdirs = [root / s for s in slugs if (root / s).is_dir()]
     if not pdirs:
-        return None, False
+        return None, False, None, False
 
     sid = (session_id or "").strip()
     if not sid and pid is not None:
@@ -491,25 +704,37 @@ def detect_workspace_owner_slot(
                 sid = ""
 
     owner_org: str | None = None
+    owner_acct: tuple[str, str] | None = None
     if sid:
         for pdir in pdirs:
             cand = pdir / f"{sid}.jsonl"
             cached_tail = tail_cache.get(cand) if tail_cache is not None else None
             if cached_tail is not None:
                 org = _extract_owner_org_from_tail(cached_tail[0], start=cached_tail[1])
+                acct = _extract_owner_account_from_tail(cached_tail[0], start=cached_tail[1])
+                if acct is not None and owner_acct is None:
+                    owner_acct = acct
+                if not want_org and owner_acct is not None:
+                    break
                 if org and org in org_to_slots:
                     owner_org = org
+                    if owner_acct is None and cached_tail[1] > 0 and has_accounts:
+                        owner_acct = _head_owner_account(cand)
                     break
                 if cached_tail[1] == 0:
                     # Entire file was already read into tail_cache; no second read needed.
                     continue
             if cand.is_file():
-                org = detect_jsonl_owner_org(cand)
+                org, acct = detect_jsonl_owner(cand, want_account=has_accounts)
+                if acct is not None and owner_acct is None:
+                    owner_acct = acct
+                if not want_org and owner_acct is not None:
+                    break
                 if org and org in org_to_slots:
                     owner_org = org
                     break
 
-    if owner_org is None:
+    if owner_org is None and allow_recent_fallback and want_org:
         newest: list[tuple[float, Path]] = []
         for pdir in pdirs:
             try:
@@ -522,22 +747,80 @@ def detect_workspace_owner_slot(
                 continue
         newest.sort(key=lambda item: item[0], reverse=True)
         for _mt, cand in newest[:3]:
-            org = detect_jsonl_owner_org(cand)
+            org, acct = detect_jsonl_owner(cand, want_account=has_accounts)
             if org and org in org_to_slots:
                 owner_org = org
+                if owner_acct is None:
+                    owner_acct = acct
                 break
 
+    account_slot = _slot_for_account(owner_acct, identities, acct_map, current_slot=current_slot)
+    account_shifted = bool(
+        account_slot is not None and current_slot is not None and account_slot != current_slot
+    )
+
     if owner_org is None:
-        return None, False
+        return None, False, account_slot, account_shifted
 
     slots_for_org = org_to_slots[owner_org]
     if current_slot is not None:
         cur_ident = identities.get(current_slot)
-        cur_org = cur_ident[1] if cur_ident else ""
+        cur_org = str(cur_ident[1] or "") if cur_ident is not None and len(cur_ident) > 1 else ""
         if cur_org and cur_org == owner_org:
+            return current_slot, False, account_slot, account_shifted
+        return slots_for_org[0], True, account_slot, account_shifted
+    return slots_for_org[0], False, account_slot, account_shifted
+
+
+def detect_workspace_owner_slot(
+    cwd: Path | str,
+    identities: Mapping[int, Sequence[str]],
+    *,
+    current_slot: int | None = None,
+    session_id: str | None = None,
+    pid: int | None = None,
+    projects_root: Path | None = None,
+    tail_cache: Mapping[Path, tuple[bytes, int]] | None = None,
+    account_uuids: Mapping[int, str] | None = None,
+    allow_recent_fallback: bool = True,
+) -> tuple[int | None, bool]:
+    """Return ``(owner_slot, org_shifted)`` for *cwd* using bounded tail reads.
+
+    Shared-organization safe: when multiple slots belong to the same ``organizationUuid``
+    and *current_slot* already shares that ``organizationUuid``, returns
+    ``(current_slot, False)`` so same-org switches are never misreported as shifted.
+
+    Account first: when the transcript's ``session-owner`` names an ``accountUuid``
+    that a slot holds (``identities`` values carrying a third element, or
+    *account_uuids*), that exact slot is the owner whenever the session sits outside
+    the owner's org - never merely the first slot of the org. Without an account it
+    falls back to ``organizationUuid`` exactly as before. *allow_recent_fallback*
+    as in :func:`detect_workspace_owner`: pass False wherever the answer gates a
+    move of the default login.
+    """
+    org_slot, org_shifted, account_slot, _acct_shifted = detect_workspace_owner(
+        cwd,
+        identities,
+        current_slot=current_slot,
+        session_id=session_id,
+        pid=pid,
+        projects_root=projects_root,
+        tail_cache=tail_cache,
+        account_uuids=account_uuids,
+        allow_recent_fallback=allow_recent_fallback,
+    )
+    if account_slot is not None:
+        if org_slot is not None and org_slot == current_slot and not org_shifted:
+            # Same org as the owner: thinking is preserved, the current slot owns it.
+            return org_slot, False
+        acct_ident = identities.get(account_slot)
+        cur_ident = identities.get(current_slot) if current_slot is not None else None
+        acct_org = str(acct_ident[1] or "") if acct_ident is not None and len(acct_ident) > 1 else ""
+        cur_org = str(cur_ident[1] or "") if cur_ident is not None and len(cur_ident) > 1 else ""
+        if current_slot is not None and acct_org and acct_org == cur_org:
             return current_slot, False
-        return slots_for_org[0], True
-    return slots_for_org[0], False
+        return account_slot, bool(current_slot is not None and account_slot != current_slot)
+    return org_slot, org_shifted
 
 
 def read_registry(directory: Path) -> tuple[tuple[dict[str, Any], ...], int]:
@@ -548,15 +831,26 @@ def read_registry(directory: Path) -> tuple[tuple[dict[str, Any], ...], int]:
     field, and the whole point of a fleet row is that the operator recognises
     the session by its name. The liveness rule and the "count what you could
     not read" contract are copied from it deliberately.
+
+    A folder that does not exist is no sessions: a Mac where Claude Code never
+    ran has none. A folder that exists but cannot be listed (no read or search
+    permission, or any other listing error) is ONE unreadable record, never no
+    sessions: the compaction switch, the default-login rotation and the panel's
+    Restore all treat an unreadable record as a live follower, and an empty
+    answer from a folder we could not open would let them move the login under
+    sessions we simply failed to see. ``Path.glob`` is not used to list because
+    it swallows exactly that error and yields nothing.
     """
-    if not directory.is_dir():
-        return (), 0
     records: list[dict[str, Any]] = []
     unreadable = 0
     try:
-        paths = sorted(directory.glob("*.json"))
-    except OSError:
+        with os.scandir(directory) as entries:
+            paths = sorted(directory / entry.name for entry in entries if entry.name.endswith(".json"))
+    except (FileNotFoundError, NotADirectoryError):
         return (), 0
+    except OSError as exc:
+        LOGGER.debug("fleet: session registry folder could not be listed: %r", type(exc).__name__)
+        return (), 1
     for path in paths:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -908,6 +1202,134 @@ def _fold_records(lines: Iterable[bytes], state: _StopState) -> _StopState:
     return credits, rate, since
 
 
+_OwnState = tuple[bool, bool]
+"""``(awaiting_account_choice, thinking_dropped)``."""
+
+_ASK = "ask"
+_THINKING_NOTICE = "thinking"
+_REPLY = "reply"
+_THINKING_REPLY = "thinking-reply"
+
+_REFUSAL_API_ERROR = "stored_login_refused"
+"""Claude Code's machine-readable refusal enum on the synthetic assistant record
+it writes when a session belongs to another account (E3)."""
+
+_REFUSAL_TEXT = "this session belongs to another account"
+"""Fallback for a refusal record without ``apiError``. Matched ONLY inside an
+assistant API-error record, never across arbitrary lines: the bare phrase
+"nothing was sent" matched 69 user prompts in the local corpus (E3)."""
+
+_THINKING_DROP_TEXT = "can't use thinking from another organization"
+"""The informational system notice Claude Code writes when prior thinking was
+signed by another organization (E4)."""
+
+
+def _assistant_text_lower(msg: Mapping[str, Any]) -> str:
+    """Lower-cased text items of an assistant message, joined, apostrophes folded.
+    Used for one containment test and dropped; never stored or logged."""
+    content = msg.get("content")
+    parts: list[str] = []
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for item in content[:8]:
+            if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                parts.append(item["text"][:512])
+            elif isinstance(item, str):
+                parts.append(item[:512])
+    return " ".join(parts).replace("\u2019", "'").lower()
+
+
+def _has_thinking_block(msg: Mapping[str, Any]) -> bool:
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(item, Mapping) and str(item.get("type") or "").strip().lower() in ("thinking", "redacted_thinking")
+        for item in content
+    )
+
+
+def _ownership_signal(obj: Mapping[str, Any]) -> str:
+    """What one transcript record says about ownership, from structured fields only.
+
+    :data:`_ASK` for Claude Code's synthetic refusal (``type == "assistant"`` and
+    ``apiError == "stored_login_refused"``, or an ``isApiErrorMessage`` record whose
+    text says the session belongs to another account); :data:`_THINKING_NOTICE` for
+    the ``system``/``informational`` thinking-drop notice; :data:`_THINKING_REPLY` /
+    :data:`_REPLY` for a good assistant reply with / without a thinking block;
+    ``""`` for everything else - user prompts above all, which can quote any of it."""
+    rec_type = str(obj.get("type") or "").strip().lower()
+    if rec_type == "assistant":
+        msg = obj.get("message")
+        msg_map = msg if isinstance(msg, Mapping) else {}
+        if obj.get("apiError") == _REFUSAL_API_ERROR:
+            return _ASK
+        if obj.get("isApiErrorMessage") is True and _REFUSAL_TEXT in _assistant_text_lower(msg_map):
+            return _ASK
+        model = str(msg_map.get("model") or "").strip().lower()
+        is_err = bool(
+            obj.get("isApiErrorMessage")
+            or obj.get("is_error")
+            or obj.get("error")
+            or obj.get("apiError")
+            or msg_map.get("error")
+            or model == "<synthetic>"
+        )
+        if is_err or not _has_assistant_content(msg_map):
+            return ""
+        return _THINKING_REPLY if _has_thinking_block(msg_map) else _REPLY
+    if rec_type == "system" and str(obj.get("subtype") or "").strip().lower() == "informational":
+        content = obj.get("content")
+        if isinstance(content, str) and _THINKING_DROP_TEXT in content[:1024].replace("\u2019", "'").lower():
+            return _THINKING_NOTICE
+    return ""
+
+
+def _fold_ownership(lines: Iterable[bytes], state: _OwnState) -> _OwnState:
+    """Apply transcript records in order to an ownership state. A refusal sets
+    ``awaiting_account_choice`` and any good assistant reply clears it; a
+    thinking-drop notice sets ``thinking_dropped`` and an assistant reply that
+    carries a thinking block (thinking works again) clears it."""
+    asking, thinking = state
+    for raw_line in lines:
+        line_bytes = raw_line.strip()
+        if not line_bytes:
+            continue
+        # Cheap pre-filter: only assistant and system records can signal.
+        if b'"assistant"' not in line_bytes and b'"informational"' not in line_bytes:
+            continue
+        try:
+            obj = json.loads(line_bytes.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(obj, Mapping):
+            continue
+        sig = _ownership_signal(obj)
+        if sig == _ASK:
+            asking = True
+        elif sig == _THINKING_NOTICE:
+            thinking = True
+        elif sig == _REPLY:
+            asking = False
+        elif sig == _THINKING_REPLY:
+            asking = False
+            thinking = False
+    return asking, thinking
+
+
+def _analyze_ownership_tail(raw_tail: bytes, *, truncated: bool) -> _OwnState:
+    """:func:`_fold_ownership` over a bounded tail (its cut first line dropped)."""
+    if not raw_tail:
+        return False, False
+    if truncated:
+        nl = raw_tail.find(b"\n")
+        if nl == -1:
+            return False, False
+        raw_tail = raw_tail[nl + 1 :]
+    return _fold_ownership(raw_tail.splitlines(), (False, False))
+
+
 def _analyze_interruption_tail(raw_tail: bytes, *, truncated: bool) -> tuple[bool, bool]:
     """Scan bounded transcript tail bytes in chronological order.
 
@@ -964,6 +1386,16 @@ class _LatchEntry:
     needle and names an org: ``(offset of the record's line, org)``. Enough for the
     owner lookup to get, with no read, the answer it would get from the last 16 KiB
     (:func:`_owner_hint`); no transcript text is kept, only an org id."""
+    account_mark: tuple[str, str] | None = None
+    """The latest ``(accountUuid, organizationUuid)`` of any whole record this entry
+    has read (``session-owner``), wherever it sat: ownership changes only through a
+    new such record, so it is never aged out by the 16 KiB window. Ids only."""
+    asking: bool = False
+    """The session's latest ownership signal is a ``stored_login_refused`` refusal
+    (E3) with no good assistant reply after it."""
+    thinking: bool = False
+    """A "can't use thinking from another organization" notice (E4) with no assistant
+    reply carrying a thinking block after it."""
 
 
 _OWNER_ORG_MAX_CHARS = 128
@@ -1004,10 +1436,16 @@ def _owner_hint(entry: "_LatchEntry", size: int) -> tuple[bytes, int]:
     with the window's start, so the lookup falls back to its 256 KiB read exactly
     when it did with the bytes in hand."""
     window = max(0, size - _INTERRUPTION_TAIL_BYTES)
+    # The account line carries its org under a key no org needle matches, so the
+    # org lookup sees exactly what it would see in the real 16 KiB tail.
+    head = b""
+    if entry.account_mark is not None:
+        acct, acct_org = entry.account_mark
+        head = b"\n" + json.dumps({"accountUuid": acct, _HINT_ACCOUNT_ORG_KEY: acct_org}).encode("utf-8")
     for mark in entry.owner_marks:
         if mark is not None and (window == 0 or mark[0] > window):
-            return b"\n" + json.dumps({"organizationUuid": mark[1]}).encode("utf-8"), window
-    return b"", window
+            return head + b"\n" + json.dumps({"organizationUuid": mark[1]}).encode("utf-8"), window
+    return head, window
 
 
 def _registry_process_running(pid: int, proc_start: str | None) -> bool:
@@ -1099,6 +1537,7 @@ def _latched_state(
     latch: LimitLatch,
     tail_cache: dict[Path, tuple[bytes, int]] | None,
     proc_start: Any = None,
+    notices: dict[tuple[int, str], "_OwnState"] | None = None,
 ) -> _StopState:
     """The stop state of one live session, reading only what its transcript grew by.
 
@@ -1119,6 +1558,8 @@ def _latched_state(
     ):
         if tail_cache is not None:
             tail_cache[cand] = _owner_hint(entry, size)
+        if notices is not None:
+            notices[key] = (entry.asking, entry.thinking)
         return entry.credits, entry.rate, entry.since
     grows = entry is not None and entry.path == path and size >= entry.offset
     if grows:
@@ -1128,14 +1569,20 @@ def _latched_state(
         start = max(entry.offset, size - bound)
         lost = start > entry.offset
         state: _StopState = _NO_STOP if lost else (entry.credits, entry.rate, entry.since)
+        own: _OwnState = (False, False) if lost else (entry.asking, entry.thinking)
         cut_head = lost
     else:
         start = max(0, size - _INTERRUPTION_TAIL_BYTES)
         state = _NO_STOP
+        own = (False, False)
         cut_head = start > 0
     raw = _read_span(cand, start, size) if size > start else b""
     if raw is None:
-        return (entry.credits, entry.rate, entry.since) if grows and entry is not None else _NO_STOP
+        if grows and entry is not None:
+            if notices is not None:
+                notices[key] = (entry.asking, entry.thinking)
+            return entry.credits, entry.rate, entry.since
+        return _NO_STOP
     body_start = 0
     if cut_head:
         nl = raw.find(b"\n")
@@ -1156,12 +1603,17 @@ def _latched_state(
             lines.append(rest)
             applied = size
     state = _fold_records(lines, state)
+    own = _fold_ownership(lines, own)
     body_offset = start + body_start
+    applied_body = body[: applied - body_offset]
     marks = _latest_owner_marks(
-        body[: applied - body_offset],
+        applied_body,
         body_offset,
         entry.owner_marks if grows and entry is not None else (None, None, None),
     )
+    account_mark = _extract_owner_account_from_tail(b"\n" + applied_body, start=1)
+    if account_mark is None and entry is not None and entry.path == path:
+        account_mark = entry.account_mark
     fresh = _LatchEntry(
         path=path,
         offset=applied,
@@ -1172,10 +1624,15 @@ def _latched_state(
         since=state[2],
         proc_start=start_text,
         owner_marks=marks,
+        account_mark=account_mark,
+        asking=own[0],
+        thinking=own[1],
     )
     latch._put(key, fresh)
     if tail_cache is not None:
         tail_cache[cand] = _owner_hint(fresh, size)
+    if notices is not None:
+        notices[key] = own
     return state
 
 
@@ -1188,8 +1645,14 @@ def detect_session_interruptions(
     records: Sequence[Mapping[str, Any]] | None = None,
     tail_cache: dict[Path, tuple[bytes, int]] | None = None,
     latch: LimitLatch | None = None,
+    notices: dict[int, dict[str, Any]] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Detect usage-credits latches and hard rate-limit hits in live sessions.
+
+    With *notices* (a dict the caller owns) the same bounded reads also fill
+    ``{pid: {"session_id", "awaiting_account_choice", "thinking_dropped"}}`` for
+    sessions whose transcript shows an unanswered ownership refusal (E3) or a
+    pending cross-organization thinking drop (E4); structured fields only.
 
     Reads ``sessionId`` from live interactive ``<pid>.json`` records under
     *sessions_dir* (or reuses pre-read *records*) and locates each
@@ -1237,10 +1700,13 @@ def detect_session_interruptions(
             st = cand.stat()
         except OSError:
             continue
+        own: _OwnState = (False, False)
         if latch is not None:
+            own_out: dict[tuple[int, str], _OwnState] = {}
             latched, rate_limited, since = _latched_state(
-                cand, st, (pid, sid), latch, tail_cache, record.get("procStart")
+                cand, st, (pid, sid), latch, tail_cache, record.get("procStart"), own_out
             )
+            own = own_out.get((pid, sid), (False, False))
         else:
             if max_age_s >= 0.0 and (now_ts - st.st_mtime) > max_age_s:
                 continue
@@ -1258,6 +1724,14 @@ def detect_session_interruptions(
             if tail_cache is not None:
                 tail_cache[cand] = (raw_tail, start)
             latched, rate_limited, since = _analyze_tail_state(raw_tail, truncated=(start > 0))
+            if notices is not None:
+                own = _analyze_ownership_tail(raw_tail, truncated=(start > 0))
+        if notices is not None and (own[0] or own[1]):
+            notices[pid] = {
+                "session_id": sid,
+                "awaiting_account_choice": bool(own[0]),
+                "thinking_dropped": bool(own[1]),
+            }
         if latched or rate_limited:
             prev = out.get(pid)
             if prev is not None:
@@ -1337,6 +1811,7 @@ def _row_from_record(
     pinned: bool,
     interruption: Mapping[str, Any] | None = None,
     now: float | None = None,
+    notice: Mapping[str, Any] | None = None,
 ) -> SessionRow:
     started = record.get("startedAt", 0)
     try:
@@ -1355,6 +1830,12 @@ def _row_from_record(
             stamp = interruption.get("limit_since")
             if (latched or hit_rl) and isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
                 limit_since = float(stamp) if math.isfinite(float(stamp)) else None
+    asking = thinking = False
+    if notice:
+        notice_sid = str(notice.get("session_id") or "").strip()
+        if not notice_sid or not sid or notice_sid == sid:
+            asking = bool(notice.get("awaiting_account_choice", False))
+            thinking = bool(notice.get("thinking_dropped", False))
     return SessionRow(
         pid=int(record["pid"]),
         cwd=str(record.get("cwd", "") or ""),
@@ -1372,6 +1853,8 @@ def _row_from_record(
         entrypoint=str(record.get("entrypoint") or ""),
         proc_start=_proc_start(record.get("procStart")),
         limit_since=limit_since,
+        awaiting_account_choice=asking,
+        thinking_dropped=thinking,
     )
 
 
@@ -1413,6 +1896,49 @@ def account_identities(backup_dir: Path | None) -> dict[int, tuple[str, str]]:
             continue
         out[slot] = (email, str(record.get("organizationUuid", "") or ""))
     return out
+
+
+def account_full_identities(backup_dir: Path | None) -> dict[int, tuple[str, str, str]]:
+    """``{slot: (email, organizationUuid, accountUuid)}`` from ``<backup>/sequence.json``.
+
+    The account-level companion of :func:`account_identities` (which keeps its
+    two-element shape for every existing caller): ``accountUuid`` is the record's
+    ``uuid``, ``""`` when absent. Same read, same "unreadable -> ``{}``" rule.
+    """
+    if backup_dir is None:
+        return {}
+    path = Path(backup_dir) / "sequence.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        return {}
+    out: dict[int, tuple[str, str, str]] = {}
+    for key, record in accounts.items():
+        if not isinstance(record, Mapping):
+            continue
+        try:
+            slot = int(key)
+        except (TypeError, ValueError):
+            continue
+        email = str(record.get("email", "") or "")
+        if not email:
+            continue
+        out[slot] = (
+            email,
+            str(record.get("organizationUuid", "") or ""),
+            str(record.get("uuid", "") or record.get("accountUuid", "") or ""),
+        )
+    return out
+
+
+def account_uuids(backup_dir: Path | None) -> dict[int, str]:
+    """``{slot: accountUuid}`` for every slot whose record carries one."""
+    return {slot: ident[2] for slot, ident in account_full_identities(backup_dir).items() if ident[2]}
 
 
 def identity_for_slot(backup_dir: Path | None, slot: int) -> tuple[str, str] | None:
@@ -1540,6 +2066,173 @@ def clear_mapping(backup_dir: Path, path: str | Path) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Ownership summaries (pure, or bounded and content-free)
+# ---------------------------------------------------------------------------
+
+
+def is_interactive_follower(row: Any) -> bool:
+    """A live default-profile session a person drives: unpinned and not another
+    tool's ``sdk-*`` helper (Claude Code shows no account dialog in subprocess
+    mode, E8). Reads attributes defensively so any row-like object works."""
+    if bool(getattr(row, "pinned", False)):
+        return False
+    entry = str(getattr(row, "entrypoint", "") or "").strip().lower()
+    return not entry.startswith("sdk")
+
+
+def _slot_or_none(value: Any) -> int | None:
+    """An owner field as a slot number; ``None`` for a missing, boolean or non-numeric one."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def followers_by_owner(sessions: Iterable[Any], *, unreadable: int = 0) -> dict[int | None, int]:
+    """``{owner slot: live follower count}`` over *sessions* (no I/O).
+
+    The ONE rule behind every move of the default login (the panel's Restore,
+    ``bswap fix-thinking``): a restore to ``#N`` is safe only when this returns
+    exactly ``{N: count}``, because moving the default login to one owner strands
+    every follower owned elsewhere. The owner is the account-level owner when
+    known, else the org-level owner, else ``None`` (unknown); ``sdk-*`` helpers
+    and pinned rows are not followers (:func:`is_interactive_follower`).
+
+    *unreadable* is the number of registry records that could not be read
+    (:func:`unreadable_records` of a pass's notes): each one may be a live
+    follower, so each counts under ``None`` - a reading that could not be made
+    is never read as "no follower there".
+    """
+    out: dict[int | None, int] = {}
+    for row in sessions:
+        if not is_interactive_follower(row):
+            continue
+        owner = _slot_or_none(getattr(row, "owner_account_slot", None))
+        if owner is None:
+            owner = _slot_or_none(getattr(row, "owner_slot", None))
+        out[owner] = out.get(owner, 0) + 1
+    try:
+        missing = max(0, int(unreadable))
+    except (TypeError, ValueError):
+        missing = 1
+    if missing:
+        out[None] = out.get(None, 0) + missing
+    return out
+
+
+_UNREADABLE_NOTE_RE = re.compile(r"^(\d+) session records? unreadable\b")
+
+
+def unreadable_records(notes: Iterable[str]) -> int:
+    """How many registry records :func:`collect` could not read, from its own notes.
+
+    The panel only sees a pass's notes (``UiSnapshot.fleet_notes``), so this reads
+    back the one note :func:`collect` writes for them. Pinned and default records
+    are counted together: an unreadable pinned record blocks a restore too, which
+    errs on the side of moving nobody.
+    """
+    total = 0
+    for note in notes or ():
+        match = _UNREADABLE_NOTE_RE.match(str(note or ""))
+        if match:
+            total += int(match.group(1))
+    return total
+
+
+_CROSSING_MAX_FILES = 400
+_CROSSING_MAX_AGE_S = 7 * 86400.0
+
+
+def count_session_crossings(
+    projects_dir: Path | str | None = None,
+    *,
+    max_age_s: float = _CROSSING_MAX_AGE_S,
+    max_files: int = _CROSSING_MAX_FILES,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Recent cross-account crossings in local transcripts, as counts only.
+
+    Scans at most *max_files* of the newest ``<projects>/<slug>/*.jsonl`` files
+    modified within *max_age_s*, reading only each file's last 16 KiB, and counts
+    records by structured fields (:func:`_ownership_signal`): ownership refusals
+    (``stored_login_refused``, E3) and cross-organization thinking drops (E4).
+    Returns ``{"files_scanned", "account_choice_events", "account_choice_sessions",
+    "thinking_dropped_events", "thinking_dropped_sessions"}`` - integers, never a
+    path, an id or a byte of transcript text. Never raises.
+    """
+    out = {
+        "files_scanned": 0,
+        "account_choice_events": 0,
+        "account_choice_sessions": 0,
+        "thinking_dropped_events": 0,
+        "thinking_dropped_sessions": 0,
+    }
+    if projects_dir is None:
+        roots = _default_projects_roots_for(sessions_dir())
+        root = roots[0] if roots else None
+    else:
+        root = Path(projects_dir)
+    if root is None:
+        return out
+    moment = time.time() if now is None else float(now)
+    horizon = moment - max(0.0, float(max_age_s))
+    found: list[tuple[float, str]] = []
+    try:
+        with os.scandir(root) as top:
+            subdirs = [entry.path for entry in top if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return out
+    for sub in subdirs:
+        try:
+            with os.scandir(sub) as it:
+                for entry in it:
+                    if not entry.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mtime >= horizon:
+                        found.append((mtime, entry.path))
+        except OSError:
+            continue
+    found.sort(reverse=True)
+    for _mtime, path in found[: max(0, int(max_files))]:
+        got = _read_transcript_tail(Path(path), _INTERRUPTION_TAIL_BYTES)
+        if got is None:
+            continue
+        data, start = got
+        out["files_scanned"] += 1
+        if start > 0:
+            nl = data.find(b"\n")
+            data = b"" if nl == -1 else data[nl + 1 :]
+        if b"stored_login_refused" not in data and b"another account" not in data and b"another organization" not in data:
+            continue
+        asks = drops = 0
+        for line in data.splitlines():
+            if b'"assistant"' not in line and b'"informational"' not in line:
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(obj, Mapping):
+                continue
+            sig = _ownership_signal(obj)
+            if sig == _ASK:
+                asks += 1
+            elif sig == _THINKING_NOTICE:
+                drops += 1
+        out["account_choice_events"] += asks
+        out["thinking_dropped_events"] += drops
+        out["account_choice_sessions"] += 1 if asks else 0
+        out["thinking_dropped_sessions"] += 1 if drops else 0
+    return out
+
+
+# ---------------------------------------------------------------------------
 # The pass
 # ---------------------------------------------------------------------------
 
@@ -1576,10 +2269,11 @@ def collect(
     records, unreadable = read_registry(default_dir)
     tail_cache: dict[Path, tuple[bytes, int]] = {}
     default_interruptions: dict[int, dict[str, Any]] = {}
+    default_notices: dict[int, dict[str, Any]] = {}
     if records:
         try:
             default_interruptions = detect_session_interruptions(
-                default_dir, records=records, tail_cache=tail_cache, latch=stops
+                default_dir, records=records, tail_cache=tail_cache, latch=stops, notices=default_notices
             )
         except Exception:
             default_interruptions = {}
@@ -1589,11 +2283,17 @@ def collect(
             slot=active_slot,
             pinned=False,
             interruption=default_interruptions.get(int(record["pid"])),
+            notice=default_notices.get(int(record["pid"])),
         )
         for record in records
     )
 
-    identities = account_identities(backup_dir)
+    full_identities = account_full_identities(backup_dir)
+    identities: dict[int, tuple[str, str]] = {
+        slot: (ident[0], ident[1]) for slot, ident in full_identities.items()
+    }
+    acct_uuids: dict[int, str] = {slot: ident[2] for slot, ident in full_identities.items() if ident[2]}
+    pinned_roots: dict[tuple[int, int], Path] = {}
     known: dict[int, str] = {slot: email for slot, (email, _org) in identities.items()}
     for slot, email in (emails or {}).items():
         if email:
@@ -1614,19 +2314,28 @@ def collect(
             profile_records, profile_unreadable = read_registry(directory)
             unreadable += profile_unreadable
             prof_interruptions: dict[int, dict[str, Any]] = {}
+            prof_notices: dict[int, dict[str, Any]] = {}
             if profile_records:
                 try:
                     prof_interruptions = detect_session_interruptions(
-                        directory, records=profile_records, tail_cache=tail_cache, latch=stops
+                        directory,
+                        records=profile_records,
+                        tail_cache=tail_cache,
+                        latch=stops,
+                        notices=prof_notices,
                     )
                 except Exception:
                     prof_interruptions = {}
+                prof_projects = Path(directory).parent / "projects"
+                for record in profile_records:
+                    pinned_roots[(slot, int(record["pid"]))] = prof_projects
             rows.extend(
                 _row_from_record(
                     record,
                     slot=slot,
                     pinned=True,
                     interruption=prof_interruptions.get(int(record["pid"])),
+                    notice=prof_notices.get(int(record["pid"])),
                 )
                 for record in profile_records
             )
@@ -1652,19 +2361,45 @@ def collect(
         own = exact_mapping(row.cwd, mappings) is not None if mappings else False
         owner_slot: int | None = row.slot if row.pinned else None
         org_shifted = False
+        account_slot: int | None = None
+        account_shifted = False
         if not row.pinned and identities and row.cwd:
+            # A follower's owner gates every move of the default login (Restore,
+            # ``bswap fix-thinking``), so only its own transcript counts: a
+            # neighbour's newest transcript is a guess, and a guess is unknown.
             try:
-                owner_slot, org_shifted = detect_workspace_owner_slot(
+                owner_slot, org_shifted, account_slot, account_shifted = detect_workspace_owner(
                     row.cwd,
-                    identities,
+                    full_identities,
                     current_slot=row.slot,
                     session_id=row.session_id or None,
                     pid=row.pid,
                     tail_cache=tail_cache,
+                    account_uuids=acct_uuids,
+                    allow_recent_fallback=False,
                 )
             except Exception:
-                owner_slot, org_shifted = None, False
-        if pending or own or owner_slot is not None or org_shifted:
+                owner_slot, org_shifted, account_slot, account_shifted = None, False, None, False
+        elif row.pinned and acct_uuids and row.cwd and row.session_id:
+            # A pinned session spends its own slot (owner_slot stays that slot), but
+            # it may have been resumed from another account's transcript: then it
+            # asks too. Only its own transcript counts - never "newest in the dir".
+            root = pinned_roots.get((row.slot if row.slot is not None else -1, row.pid))
+            try:
+                _o, _s, account_slot, account_shifted = detect_workspace_owner(
+                    row.cwd,
+                    full_identities,
+                    current_slot=row.slot,
+                    session_id=row.session_id,
+                    projects_root=root if root is not None and root.is_dir() else None,
+                    tail_cache=tail_cache,
+                    account_uuids=acct_uuids,
+                    allow_recent_fallback=False,
+                    want_org=False,
+                )
+            except Exception:
+                account_slot, account_shifted = None, False
+        if pending or own or owner_slot is not None or org_shifted or account_slot is not None:
             # ``replace``, never a field-by-field rebuild: the row is the registry's
             # record plus what this pass learned. A rebuild that listed its fields
             # dropped ``status_since``, ``entrypoint`` and ``proc_start`` for every
@@ -1678,6 +2413,8 @@ def collect(
                 pinned_here=own,
                 owner_slot=owner_slot,
                 org_shifted=org_shifted,
+                owner_account_slot=account_slot,
+                account_shifted=account_shifted,
             )
         resolved.append(row)
 
