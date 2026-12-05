@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-05 — Belkins Usage Panel v1.4.1: macOS 26 sentence-wrap portability
+
+- **Native menu wrapping tests (`tests/test_capacity_ui.py`):** assert the start-another sentence's two-line, whole-word contract instead of pinning one AppKit font's breakpoint. macOS 26 can fit `but` on the first line while preserving the same complete sentence and fixed menu width.
+
 ## 2026-12-04 — Round 2: Rows in the Order They Read, the Figure in the Compact Title, and Runaway Alerts That Mean Something
 
 - **Runaway alerts (`capacity.py`, `notify.py`, `themes/__init__.py`, SPEC-CAPACITY 4.6):** on its first day the fast rule notified 58 times, 21 of them in one hour, and 46 of the 58 processes were under a minute old when flagged: every typecheck and test run of a JavaScript toolchain climbs like a runaway and then ends. A fast climb is now listed, and with that notified, only when the process is still above the floor 300 s after the rule first fired (`capacity.RUNAWAY_PERSIST_SECONDS`); a climb that turns stuck or slow before that is listed as that at once, and a listed alarm keeps its name. The words follow: `grew fast` in the menu, `grew fast and is still running` in the notification. Ten planted bugs, one per route, each killed by its own test (the slow rule's test was pinned to its exact pass after one survived).

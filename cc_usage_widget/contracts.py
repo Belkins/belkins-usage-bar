@@ -749,7 +749,7 @@ group/world-readable files are refused). Never stored in ``settings.json``."""
 APP_BRAND: Final[str] = "Belkins Usage Panel"
 """Canonical user-facing product name across CLI, menu-bar UI, and notifications."""
 
-WIDGET_VERSION: Final[str] = "1.4.0"
+WIDGET_VERSION: Final[str] = "1.4.1"
 """Canonical semantic version of this Belkins Usage Panel build."""
 
 APP_REPO: Final[str] = "Belkins/belkins-usage-bar"

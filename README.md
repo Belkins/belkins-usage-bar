@@ -103,7 +103,7 @@ bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refres
 Check your installed **Belkins Usage Panel** and runtime versions anytime:
 
 ```bash
-bswap version          # e.g. Belkins Usage Panel v1.4.0 (runtime v1.3.0)
+bswap version          # e.g. Belkins Usage Panel v1.4.1 (runtime v1.3.0)
 bswap --version        # or: bswap -V
 bswap version --json   # structured JSON (never prints update notices on stderr)
 ```
@@ -154,7 +154,7 @@ When a newer release is available, **Belkins Usage Panel** surfaces a single uni
   - **`🎨 Skins & Bots`**: `Solar Forge Pad`, `Emerald Grove Pad`, `Void Nebula Pad`, `Cyber Halo Aura`, `Mini-Drone Sidekick`, and `Cyber Arcade UI Skin` (reskins all menu cards into a Gold Arcade Console!).
 - **`Settings` Tab (Compact 2-Sub-Tab Control Center: `Display` | `Engine & Updates`)**:
   - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`) + `Slim Hero` toggle (`belkins_slim_hero`), **`THEME`** 5-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller default, `Bolt`, `Crown`, `Flame`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
-  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.4.0` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
+  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.4.1` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
 
 ### `bswap` / `belkins` Interactive TUI & CLI Reference
 
