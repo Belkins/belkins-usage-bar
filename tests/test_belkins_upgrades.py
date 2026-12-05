@@ -1596,18 +1596,24 @@ def test_fable_guard_excludes_team_poison_trap_manual_grace_hold_cap_and_credit_
     with tempfile.TemporaryDirectory() as sess_tmp:
         orig_env = os.environ.get("CC_USAGE_WIDGET_SESSIONS_DIR")
         orig_read = fleet.read_registry
+        orig_mono = time.monotonic
+        clock = [100.0]
         try:
             os.environ["CC_USAGE_WIDGET_SESSIONS_DIR"] = sess_tmp
             fleet.read_registry = lambda _d: ([{"status": "busy"}], 0)
+            # Keep the simulated elapsed timestamp positive even on a freshly booted
+            # hosted runner whose monotonic uptime is shorter than the 95 s hold.
+            time.monotonic = lambda: clock[0]
             g1 = src._thinking_guard_policy(eng, pol)
             assert g1 is not None and g1.weekly_threshold == 91.5
             assert src.has_armed_handoff() is True
             # Simulate 95s elapsed hold -> releases hold cleanly!
-            src._guard_hold_started_at = time.monotonic() - 95.0
+            src._guard_hold_started_at = clock[0] - 95.0
             g2 = src._thinking_guard_policy(eng, pol)
             assert g2 is None
             assert src.has_armed_handoff() is False
         finally:
+            time.monotonic = orig_mono
             fleet.read_registry = orig_read
             if orig_env is None:
                 os.environ.pop("CC_USAGE_WIDGET_SESSIONS_DIR", None)
