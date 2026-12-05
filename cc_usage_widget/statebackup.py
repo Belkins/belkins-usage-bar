@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Iterable
@@ -165,6 +166,45 @@ def latest_backup(home: Path | str) -> Path | None:
     return backups[-1] if backups else None
 
 
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically replace *dst* with the contents of *src* at mode ``0o600``.
+
+    Writes into a ``0o600`` temporary file in *dst*'s parent directory, flushes
+    and ``fsync``s it, then atomically renames it into place with ``os.replace``.
+    Removes the temporary file on any failure so partial restores never land on
+    the live state file.
+    """
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, _FILE_MODE)
+        except OSError:  # pragma: no cover - filesystems without modes
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            with src.open("rb") as reader:
+                shutil.copyfileobj(reader, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp_path, _FILE_MODE)
+        except OSError:  # pragma: no cover - filesystems without modes
+            pass
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def restore_backup(backup: Path | str, home: Path | str) -> tuple[str, ...]:
     """Copy every file of *backup* back into *home*. Returns the names copied.
 
@@ -182,16 +222,13 @@ def restore_backup(backup: Path | str, home: Path | str) -> tuple[str, ...]:
     root = Path(home)
     if not source.name.startswith(BACKUP_PREFIX) or not source.is_dir():
         raise ValueError(f"not a state backup directory: {source}")
+    root.mkdir(parents=True, exist_ok=True)
     restored: list[str] = []
     for path in sorted(source.iterdir()):
-        if not path.is_file():
+        if not path.is_file() or path.is_symlink():
             continue
         target = root / path.name
-        shutil.copy2(path, target)
-        try:
-            os.chmod(target, _FILE_MODE)
-        except OSError:  # pragma: no cover
-            pass
+        _atomic_copy_file(path, target)
         restored.append(path.name)
     return tuple(restored)
 

@@ -146,6 +146,11 @@ def build(snapshot: Any, now: float, actions: ThemeActions) -> list[Block]:
 
     def tags_claude(row: Any) -> list[tuple[str, str, str | None]]:
         tags: list[tuple[str, str, str | None]] = []
+        if bool(getattr(row, "plan_expired", False)):
+            tags.append(("LAPSED", "crit", None))
+        prio = int(getattr(row, "priority", 0) or 0)
+        if prio > 0:
+            tags.append((f"P{prio}", "warn", None))
         if row.disabled:
             tags.append(("disabled", "state", None))
         if row.usage_is_stale:
@@ -558,6 +563,55 @@ def build(snapshot: Any, now: float, actions: ThemeActions) -> list[Block]:
             login = actions.codex_login_for(row)
             blocks.append(Block(ROW_H, p_cx, ax="Codex " + tip + (". Click to log in again." if login else ""),
                                 tooltip=tip, key=f"codex-{row.alias}", action=login))
+
+    # ---- Mac (SPEC-CAPACITY 4.13) -----------------------------------------------
+    # Absent snapshot, absent section; a failed pass draws its notes and no figure.
+    from . import CAPACITY_GROUP_TITLES, capacity_card_heading, capacity_row_action, capacity_view
+
+    cap_view = capacity_view(getattr(snap, "capacity", None))
+    if cap_view is not None and cap_view.card_rows():  # a calm Mac is the tail's one row
+        if blocks:
+            sep()
+        tone_text = {"ok": "label", "warn": "warn_text", "crit": "crit_text"}
+        head_role = tone_text.get(cap_view.tone, "secondary") if cap_view.ok else "secondary"
+        dot = {"ok": "ok", "warn": "warn", "crit": "crit"}.get(cap_view.tone) if cap_view.ok else None
+        # Short: a sentence in the header was cut mid-word. The sentence is the first row(s).
+        cap_head = cap_view.head if cap_view.ok else cap_view.headline
+
+        def p_cap_head(pen: Pen, w: float, h: float) -> None:
+            x = X0
+            if dot:
+                pen.circle(X0, SECTION_BASE - 7.5, 7, dot)
+                x = X0 + 12
+            tw = _t(pen, "Mac", x, SECTION_BASE, F_HDR, "secondary")
+            _t(pen, cap_head, x + tw + 8, SECTION_BASE, F_HDR, head_role, maxw=R - (x + tw + 8))
+
+        blocks.append(Block(SECTION_H, p_cap_head, ax=f"Mac. {cap_view.headline}",
+                            tooltip=cap_view.tooltip, key="sec-capacity"))
+        headed: set[str] = set()
+        for i, row in enumerate(cap_view.card_rows()):  # the sentence and the alarms; the list is in the tail
+            if row.group in ("runaways", "leftovers"):  # one heading over every alarm row (SPEC-CAPACITY 12.5)
+                if "alarms" not in headed:
+                    headed.add("alarms")
+                    heading, more = capacity_card_heading(cap_view)
+                    section(heading, more, f"sec-capacity-{row.group}")
+            elif row.group in CAPACITY_GROUP_TITLES and row.group != "machine" and row.group not in headed:
+                headed.add(row.group)
+                section(CAPACITY_GROUP_TITLES[row.group], "", f"sec-capacity-{row.group}")
+            role = tone_text.get(row.tone, "label")
+
+            def p_cap(pen: Pen, w: float, h: float, row: Any = row, role: str = role) -> None:
+                rw = _t(pen, row.right, R, 16.0, F_CAP_NUM, "secondary" if role == "label" else role,
+                        right=True, maxw=R - X0 - 60) if row.right else 0.0
+                quiet = row.group in ("note", "reason")
+                _t(pen, row.left, X0, 16.0, F_SEC if quiet else F_PRI,
+                   "secondary" if quiet else role, maxw=R - X0 - (rw + 8 if rw else 0))
+
+            ax = f"{row.left}: {row.right}".strip(": ")
+            click = capacity_row_action(row, actions)
+            if click is not None:
+                ax += ". Asks before it stops anything."
+            blocks.append(Block(22.0, p_cap, ax=ax, tooltip=row.tip or ax, key=f"capacity-{i}", action=click))
 
     if not blocks:
         def p_empty(pen: Pen, w: float, h: float) -> None:

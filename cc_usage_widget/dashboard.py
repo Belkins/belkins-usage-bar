@@ -66,6 +66,7 @@ import html
 import math
 import os
 import re
+import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -92,9 +93,14 @@ from .contracts import (
     vendor_label,
     vendor_of_key,
 )
+try:
+    from .contracts import APP_BRAND
+except ImportError:  # pragma: no cover - fallback for older contracts builds
+    APP_BRAND = "Belkins Usage Panel"
 from .render import coarse_duration, fleet_reset_label, plan_label
 
 __all__ = [
+    "ANTIGRAVITY_HEADING",
     "Cell",
     "DASHBOARD_FILENAME",
     "DASHBOARD_PATH",
@@ -162,6 +168,9 @@ than a class name that could drift."""
 
 RESET_RADAR_HEADING: Final[str] = "Fleet Reset Timeline & Capacity Forecast"
 """Heading for the unified Claude + Codex Reset Timeline & Capacity Forecast."""
+
+ANTIGRAVITY_HEADING: Final[str] = "Antigravity & Gemini Models"
+"""Heading for the Antigravity & Gemini Models availability and health section."""
 
 INDEXING_BANNER: Final[str] = (
     "The index is still being built, so every figure below is partial and will "
@@ -1390,7 +1399,7 @@ def _belkins_dex_section(
     quota_rows: Sequence[AccountRow],
     today: DayKey,
 ) -> str:
-    """Belkins Companion Hero, 5-stage Evolution Dex, and 8-badge Trophy Room."""
+    """Belkins Companion Hero, 8-stage Evolution Dex, and 14-badge Trophy Room."""
     if not cells and not accounts and not quota_rows:
         return ""
     from .belkins_game import EVOLUTION_LINE, compute_companion, render_sprite_svg
@@ -2058,10 +2067,15 @@ def _build_reset_radar(
     now: float,
     account_notes: Mapping[int, str] | None = None,
     fable_guard: bool = True,
+    antigravity: Any = None,
 ) -> Any:
     """Lazily invoke ``cc_usage_widget.resets.build_fleet_reset_radar`` with clean fallback."""
     if not accounts and not quota_rows:
         return None
+    agy_active = (
+        antigravity is not None
+        and str(_ag_get(antigravity, "probe_mode", "") or "").strip().lower() != "disabled"
+    )
     try:
         from . import resets as resets_mod
     except Exception:
@@ -2069,6 +2083,20 @@ def _build_reset_radar(
     if resets_mod is not None:
         builder = getattr(resets_mod, "build_fleet_reset_radar", None)
         if callable(builder):
+            if agy_active:
+                try:
+                    return builder(
+                        accounts,
+                        quota_rows,
+                        account_notes=account_notes,
+                        now=now,
+                        fable_guard=fable_guard,
+                        antigravity=antigravity,
+                    )
+                except TypeError:
+                    pass
+                except Exception:
+                    return None
             try:
                 return builder(
                     accounts,
@@ -2089,7 +2117,28 @@ def _build_reset_radar(
 
 
 def _vendor_glyph(vendor: str) -> str:
-    return "✦" if vendor == "claude" else ("◈" if vendor == "codex" else "•")
+    if vendor == "claude":
+        return "✦"
+    if vendor == "codex":
+        return "◈"
+    if vendor == "antigravity":
+        return "✧"
+    return "•"
+
+
+def _rr_vendor_label(vendor: str) -> str:
+    if vendor == "antigravity":
+        return "Antigravity"
+    return vendor_label(vendor)
+
+
+def _rr_vendor_css(vendor: str, *, svg: bool = False) -> str:
+    prefix = "rr-svg-v-" if svg else "rr-v-"
+    if vendor == "claude":
+        return f"{prefix}claude"
+    if vendor == "antigravity":
+        return f"{prefix}agy"
+    return f"{prefix}codex"
 
 
 def _status_bucket(kind: str) -> str:
@@ -2341,7 +2390,7 @@ def _reset_gantt_svg(radar: Any) -> str:
         )
         alt_cls = " rr-lane-alt" if row_idx % 2 == 1 else ""
         glyph = _vendor_glyph(vendor)
-        v_cls = "rr-svg-v-claude" if vendor == "claude" else "rr-svg-v-codex"
+        v_cls = _rr_vendor_css(vendor, svg=True)
         name_cls = (
             "rr-lane-name rr-lane-muted"
             if is_muted
@@ -2371,7 +2420,7 @@ def _reset_gantt_svg(radar: Any) -> str:
         )
         parts.append(
             f'<text class="{name_cls}" x="26" y="{_round(cy + 4.0)}">{_esc(shown_alias)}'
-            f"<title>{_esc(vendor_label(vendor))}: {_esc(alias)}</title></text>"
+            f"<title>{_esc(_rr_vendor_label(vendor))}: {_esc(alias)}</title></text>"
         )
         parts.append(
             f'<text class="rr-lane-win" x="{_round(plot_x - 10.0)}" y="{_round(cy + 3.5)}" '
@@ -2479,8 +2528,8 @@ def _reset_schedule_table(radar: Any) -> str:
         vendor = str(getattr(ev, "vendor", "claude") or "claude")
         slot = int(getattr(ev, "slot", 0) or 0)
         alias = _safe_alias(getattr(ev, "alias", ""), vendor=vendor, slot=slot)
-        v_cls = "rr-v-claude" if vendor == "claude" else "rr-v-codex"
-        v_cell = f'<span class="{v_cls}">{_esc(_vendor_glyph(vendor))}</span> {_esc(vendor_label(vendor))}'
+        v_cls = _rr_vendor_css(vendor)
+        v_cell = f'<span class="{v_cls}">{_esc(_vendor_glyph(vendor))}</span> {_esc(_rr_vendor_label(vendor))}'
 
         tags: list[str] = []
         if bool(getattr(ev, "is_active", False)):
@@ -2566,8 +2615,8 @@ def _reset_schedule_table(radar: Any) -> str:
         vendor = str(getattr(ca, "vendor", "codex") or "codex")
         slot = int(getattr(ca, "slot", 0) or 0)
         alias = _safe_alias(getattr(ca, "alias", ""), vendor=vendor, slot=slot)
-        v_cls = "rr-v-claude" if vendor == "claude" else "rr-v-codex"
-        v_cell = f'<span class="{v_cls}">{_esc(_vendor_glyph(vendor))}</span> {_esc(vendor_label(vendor))}'
+        v_cls = _rr_vendor_css(vendor)
+        v_cell = f'<span class="{v_cls}">{_esc(_vendor_glyph(vendor))}</span> {_esc(_rr_vendor_label(vendor))}'
         av = int(getattr(ca, "available", 0) or 0)
         us = int(getattr(ca, "usable", 0) or 0)
         relogin = bool(getattr(ca, "needs_relogin", False))
@@ -2649,6 +2698,761 @@ def _reset_radar_section(radar: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Antigravity & Gemini Models (duck-typed consumer of AntigravitySnapshot)
+# ---------------------------------------------------------------------------
+
+_MODEL_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
+    r"MODEL_PLACEHOLDER_[A-Za-z0-9_-]*",
+    re.IGNORECASE,
+)
+_AGY_SECRET_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{12,}"
+    r"|(?:x-goog-api-key|gemini_api_key|google_api_key)\s*[:=]\s*\S+)",
+    re.IGNORECASE,
+)
+_URL_SCHEME_RE: Final[re.Pattern[str]] = re.compile(
+    r"https?://[^\s<>\"']+",
+    re.IGNORECASE,
+)
+_HTTP_WORD_RE: Final[re.Pattern[str]] = re.compile(r"http", re.IGNORECASE)
+_CSS_IMPORT_RE: Final[re.Pattern[str]] = re.compile(r"@import", re.IGNORECASE)
+_CSS_URL_RE: Final[re.Pattern[str]] = re.compile(r"url\s*\(", re.IGNORECASE)
+
+
+def _ag_get(obj: Any, name: str, default: Any = None) -> Any:
+    """Duck-typed field lookup supporting both dataclass/attribute objects and dicts."""
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        val = obj.get(name, default)
+        return default if val is None else val
+    val = getattr(obj, name, default)
+    return default if val is None else val
+
+
+def _is_placeholder_model(value: Any) -> bool:
+    return "model_placeholder_" in str(value or "").lower()
+
+
+def _sanitize_agy_text(value: Any) -> str:
+    """Scrub emails, API keys/tokens, placeholder IDs, and URLs before HTML escaping."""
+    text = str(value or "")
+    if not text:
+        return ""
+    text = _EMAIL_RE.sub("[redacted]", text)
+    text = _TOKEN_RE.sub("[redacted]", text)
+    text = _AGY_SECRET_RE.sub("[redacted]", text)
+    text = _MODEL_PLACEHOLDER_RE.sub("", text)
+    text = _URL_SCHEME_RE.sub("", text)
+    text = _HTTP_WORD_RE.sub("API", text)
+    text = _CSS_IMPORT_RE.sub("import", text)
+    text = _CSS_URL_RE.sub("link(", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return text
+
+
+def _agy_format_version(version: Any) -> str:
+    cleaned = _sanitize_agy_text(version).strip()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.lower().startswith("v") else f"v{cleaned}"
+
+
+def _agy_format_plan_tier(tier: Any) -> str:
+    raw = _sanitize_agy_text(tier).strip().lower()
+    mapping = {
+        "auto": "Auto",
+        "free": "Free",
+        "plus": "Plus",
+        "pro": "Pro",
+        "ultra": "Ultra",
+        "enterprise": "Enterprise",
+        "ent": "Enterprise",
+    }
+    if not raw:
+        return "Auto"
+    return mapping.get(raw, raw.title())
+
+
+def _agy_format_probe_mode(probe_mode: str) -> str:
+    mapping = {
+        "live_api+cli": "Live API + CLI",
+        "live_api": "Live API",
+        "cli_live": "CLI Live",
+        "statusline": "StatusLine",
+        "local_catalog": "Local Catalog",
+    }
+    cleaned = _sanitize_agy_text(probe_mode).strip().lower()
+    if cleaned in mapping:
+        return mapping[cleaned]
+    return cleaned.replace("_", " ").title() if cleaned else "Local Catalog"
+
+
+def _agy_format_context(tokens: Any) -> str:
+    if tokens is None or isinstance(tokens, bool):
+        return ""
+    try:
+        n = int(tokens)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return ""
+    if n >= 1_000_000:
+        if 1_000_000 <= n <= 1_050_000:
+            return "1M"
+        if 2_000_000 <= n <= 2_100_000:
+            return "2M"
+        return f"{n / 1_000_000.0:.1f}M".replace(".0M", "M")
+    if n >= 10_000:
+        return f"{round(n / 1_000.0)}K"
+    if n >= 1_000:
+        return f"{n / 1_000.0:.1f}K".replace(".0K", "K")
+    return str(n)
+
+
+def _agy_format_thinking(levels: Any) -> str:
+    if levels is None:
+        return ""
+    if isinstance(levels, str):
+        return _sanitize_agy_text(levels).strip()
+    if not isinstance(levels, Iterable):
+        return ""
+    items = [_sanitize_agy_text(item).strip().lower() for item in levels]
+    items = [item for item in items if item]
+    if not items:
+        return ""
+    if any(lv in ("xhigh", "extra", "extra_high", "extra-high") for lv in items):
+        return "xhigh"
+    if "high" in items:
+        return "high"
+    if any(lv in ("medium", "med") for lv in items):
+        return "med"
+    if "low" in items:
+        return "low"
+    return "/".join(items[:3])
+
+
+def _agy_format_plans(plans: Any) -> str:
+    if plans is None:
+        return "—"
+    if isinstance(plans, str):
+        cleaned = _sanitize_agy_text(plans).strip()
+        return cleaned or "—"
+    if not isinstance(plans, Iterable):
+        return "—"
+    labels = {
+        "free": "Free",
+        "plus": "Plus",
+        "pro": "Pro",
+        "ultra": "Ultra",
+        "enterprise": "Ent",
+        "ent": "Ent",
+        "api": "API",
+        "all": "All plans",
+    }
+    ordered: list[str] = []
+    for raw in plans:
+        tok = _sanitize_agy_text(raw).strip().lower()
+        if not tok:
+            continue
+        lbl = labels.get(tok, tok.title())
+        if lbl not in ordered:
+            ordered.append(lbl)
+    if not ordered:
+        return "—"
+    if "All plans" in ordered or ("Free" in ordered and len(ordered) >= 4):
+        return "All plans"
+    return " / ".join(ordered)
+
+
+def _agy_family_meta(family: Any) -> tuple[str, str]:
+    raw = _sanitize_agy_text(family).strip().lower()
+    if raw in ("gemini-4", "gemini_4", "gemini4"):
+        return "Gemini 4", "agy-fam-g4"
+    if raw in ("gemini-3", "gemini_3", "gemini3"):
+        return "Gemini 3", "agy-fam-g3"
+    if raw == "partner":
+        return "Partner", "agy-fam-partner"
+    return (raw.title() if raw else "Other"), "agy-fam-other"
+
+
+_AGY_MONTH_NAMES: Final[tuple[str, ...]] = (
+    "",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+_AGY_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])"
+)
+
+
+def _agy_reference_date(antigravity: Any, *, now: float | None) -> dt.date:
+    """Resolve the local calendar date used for Antigravity deprecation checks."""
+    for candidate in (now, _ag_get(antigravity, "generated_at", None)):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        try:
+            val = float(candidate)
+            if math.isfinite(val) and val > 0.0:
+                return dt.date.fromtimestamp(val)
+        except (TypeError, ValueError, OSError, OverflowError):
+            continue
+    return dt.date.today()
+
+
+def _agy_sunset_info(
+    deprecation_date: Any, *, today: dt.date
+) -> tuple[str, str, str, str]:
+    """Return ``(state, label, css_class, title_text)`` for a deprecation date.
+
+    ``state`` is ``""``, ``"sunset_future"``, ``"sunset_today"``, or ``"retired"``.
+    """
+    dep_raw = _sanitize_agy_text(deprecation_date).strip()
+    if not dep_raw:
+        return "", "", "", ""
+    m = _AGY_ISO_DATE_RE.match(dep_raw)
+    if m:
+        try:
+            dep_day = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            dep_day = None
+        if dep_day is not None:
+            iso_day = dep_day.isoformat()
+            mon_day = f"{_AGY_MONTH_NAMES[dep_day.month]} {dep_day.day}"
+            if dep_day < today:
+                return (
+                    "retired",
+                    f"Retired {mon_day}",
+                    "agy-tag-retired",
+                    f"Retired {iso_day}",
+                )
+            if dep_day == today:
+                return (
+                    "sunset_today",
+                    "Sunsetting today",
+                    "agy-tag-sunset-today",
+                    f"Sunsetting today ({iso_day})",
+                )
+            return (
+                "sunset_future",
+                f"Sunset {mon_day}",
+                "agy-tag-sunset",
+                f"Sunset {iso_day}",
+            )
+    return "sunset_future", f"Sunset {dep_raw}", "agy-tag-sunset", f"Sunset {dep_raw}"
+
+
+def _agy_is_retired_row(row: Any, *, today: dt.date) -> bool:
+    """True when a model row is explicitly retired or past its deprecation date."""
+    status = str(_ag_get(row, "status", "") or "").strip().lower()
+    if status == "retired":
+        return True
+    state, _, _, _ = _agy_sunset_info(_ag_get(row, "deprecation_date", ""), today=today)
+    return state == "retired"
+
+
+def _agy_status_meta(status: Any, status_label: Any, *, live_verified: bool, probe_mode: str) -> tuple[str, str]:
+    raw = str(status or "").strip().lower()
+    defaults: dict[str, tuple[str, str]] = {
+        "ready": ("agy-pill-ready", "Live API" if (live_verified and probe_mode == "live_api") else "Ready"),
+        "plan_ok": ("agy-pill-plan", "Plan ✓"),
+        "warn": ("agy-pill-warn", "Warn"),
+        "sunset_today": ("agy-pill-warn", "Sunsetting today"),
+        "capped": ("agy-pill-capped", "Capped"),
+        "degraded": ("agy-pill-warn", "Degraded"),
+        "locked": ("agy-pill-muted", "Pro+"),
+        "retired": ("agy-pill-retired", "Retired"),
+        "unavailable": ("agy-pill-capped", "Unavailable"),
+    }
+    pill_cls, default_lbl = defaults.get(raw, ("agy-pill-muted", raw.title() if raw else "Unknown"))
+    custom = _sanitize_agy_text(status_label).strip()
+    return pill_cls, (custom or default_lbl)
+
+
+def _agy_filter_models(raw_models: Any) -> tuple[Any, ...]:
+    if not raw_models or isinstance(raw_models, (str, bytes)):
+        return ()
+    out: list[Any] = []
+    for row in raw_models:
+        mid = str(_ag_get(row, "model_id", "") or "").strip()
+        dname = str(_ag_get(row, "display_name", "") or "").strip()
+        if _is_placeholder_model(mid) or (not mid and _is_placeholder_model(dname)):
+            continue
+        out.append(row)
+    return tuple(out)
+
+
+def _agy_kpi_strip(
+    antigravity: Any, models: Sequence[Any], probe_mode: str, *, today: dt.date | None = None
+) -> str:
+    """4-card KPI strip: Models Ready, Probe Source & Plan, Service Health, Local Activity."""
+    ref_day = today if today is not None else _agy_reference_date(antigravity, now=None)
+    # Card 1: Gemini Models Ready
+    g4_models = [
+        m for m in models
+        if str(_ag_get(m, "family", "") or "").strip().lower() in ("gemini-4", "gemini_4", "gemini4")
+    ]
+    gem_models = [
+        m for m in models
+        if str(_ag_get(m, "family", "") or "").strip().lower().startswith("gemini")
+        or str(_ag_get(m, "provider", "") or "").strip().lower() == "google"
+    ]
+    partner_count = sum(
+        1 for m in models
+        if str(_ag_get(m, "family", "") or "").strip().lower() == "partner"
+    )
+    live_verified_count = sum(
+        1
+        for m in models
+        if bool(_ag_get(m, "live_verified", False)) and not _agy_is_retired_row(m, today=ref_day)
+    )
+
+    if g4_models:
+        g4_total = len(g4_models)
+        g4_ready = sum(
+            1 for m in g4_models
+            if not _agy_is_retired_row(m, today=ref_day)
+            and str(_ag_get(m, "status", "") or "").strip().lower() in ("ready", "warn", "sunset_today")
+        )
+        g4_plan_ok = sum(
+            1 for m in g4_models
+            if not _agy_is_retired_row(m, today=ref_day)
+            and str(_ag_get(m, "status", "") or "").strip().lower() == "plan_ok"
+        )
+        if g4_ready > 0 or live_verified_count > 0:
+            m_val = f"{g4_ready} / {g4_total} Gemini 4 Ready"
+            m_pct = (g4_ready / g4_total * 100.0) if g4_total > 0 else 0.0
+        elif g4_plan_ok > 0:
+            m_val = f"{g4_plan_ok} / {g4_total} Gemini 4 Plan ✓"
+            m_pct = (g4_plan_ok / g4_total * 100.0) if g4_total > 0 else 0.0
+        else:
+            m_val = f"0 / {g4_total} Gemini 4 Ready"
+            m_pct = 0.0
+    else:
+        total_m = len(models)
+        avail_m = sum(
+            1 for m in models
+            if not _agy_is_retired_row(m, today=ref_day)
+            and str(_ag_get(m, "status", "") or "").strip().lower() in ("ready", "warn", "sunset_today")
+        )
+        plan_m = sum(
+            1 for m in models
+            if not _agy_is_retired_row(m, today=ref_day)
+            and str(_ag_get(m, "status", "") or "").strip().lower() == "plan_ok"
+        )
+        if avail_m > 0 or live_verified_count > 0:
+            m_val = f"{avail_m} / {total_m} Models Ready"
+            m_pct = (avail_m / total_m * 100.0) if total_m > 0 else 0.0
+        elif plan_m > 0:
+            m_val = f"{plan_m} / {total_m} Plan ✓"
+            m_pct = (plan_m / total_m * 100.0) if total_m > 0 else 0.0
+        else:
+            m_val = "No models reported"
+            m_pct = 0.0
+
+    verified_badge = (
+        '<span class="agy-pill agy-pill-ready">Live Verified</span>'
+        if live_verified_count > 0
+        else ""
+    )
+    m_sub_bits: list[str] = []
+    if gem_models:
+        m_sub_bits.append(f"{len(gem_models)} Gemini")
+    if partner_count:
+        m_sub_bits.append(f"{partner_count} Partner")
+    if live_verified_count > 0:
+        m_sub_bits.append(f"{live_verified_count} live-verified")
+    elif models:
+        m_sub_bits.append("Catalog matrix")
+    m_sub = " · ".join(m_sub_bits) if m_sub_bits else "Awaiting model catalog"
+    m_fill_cls = "agy-fill-ready" if live_verified_count > 0 else "agy-fill-accent"
+
+    # Card 2: Probe Source & Plan
+    probe_lbl = _agy_format_probe_mode(probe_mode)
+    raw_latency = _ag_get(antigravity, "api_latency_ms", None)
+    latency_str = ""
+    if raw_latency is not None and not isinstance(raw_latency, bool):
+        try:
+            lat = float(raw_latency)
+            if math.isfinite(lat) and lat >= 0:
+                latency_str = f" · {int(round(lat))}ms"
+        except (TypeError, ValueError):
+            latency_str = ""
+    plan_lbl = _agy_format_plan_tier(_ag_get(antigravity, "plan_tier", "auto"))
+    api_key_cfg = bool(_ag_get(antigravity, "api_key_configured", False))
+    api_code = _ag_get(antigravity, "api_http_status", None)
+    api_err = _sanitize_agy_text(_ag_get(antigravity, "api_error", "")).strip()
+
+    probe_sub_bits: list[str] = [
+        "API key configured" if api_key_cfg else "API key not set"
+    ]
+    if api_code is not None and not isinstance(api_code, bool):
+        try:
+            probe_sub_bits.append(f"API status {int(api_code)}")
+        except (TypeError, ValueError):
+            pass
+    if api_err:
+        probe_sub_bits.append(_clip(api_err, 64))
+    elif probe_mode == "local_catalog":
+        probe_sub_bits.append("Add GEMINI_API_KEY or agy CLI for live probes")
+    probe_sub = " · ".join(probe_sub_bits)
+
+    # Card 3: Gemini Service Health
+    health = _ag_get(antigravity, "service_health", None)
+    h_status = str(_ag_get(health, "status", "unknown") or "unknown").strip().lower()
+    h_incidents = int(_ag_get(health, "active_incidents", 0) or 0)
+    h_headline = _sanitize_agy_text(_ag_get(health, "headline", "")).strip()
+
+    health_map: dict[str, tuple[str, str, str]] = {
+        "operational": ("Operational", "agy-pill-ready", ""),
+        "degraded": ("Degraded", "agy-pill-warn", " agy-kpi-warn"),
+        "outage": ("Outage", "agy-pill-capped", " agy-kpi-crit"),
+        "unknown": ("Unknown", "agy-pill-muted", ""),
+    }
+    h_lbl, h_pill_cls, h_card_cls = health_map.get(
+        h_status, ("Unknown", "agy-pill-muted", "")
+    )
+    inc_badge = (
+        f'<span class="agy-pill {h_pill_cls}">{h_incidents} active</span>'
+        if h_incidents > 0
+        else ""
+    )
+    if h_headline:
+        h_sub = _clip(h_headline, 96)
+    elif h_status == "operational":
+        h_sub = "No active Vertex Gemini API incidents"
+    elif h_status in ("degraded", "outage"):
+        h_sub = "Active Gemini service disruption reported"
+    else:
+        h_sub = "Service health check offline or pending"
+
+    # Card 4: Local Antigravity Activity
+    act = _ag_get(antigravity, "activity", None)
+    surfaces: list[str] = []
+    if bool(_ag_get(act, "app_installed", False)):
+        ver = _agy_format_version(_ag_get(act, "app_version", ""))
+        surfaces.append(f"App {ver}" if ver else "App ✓")
+    if bool(_ag_get(act, "ide_installed", False)):
+        ver = _agy_format_version(_ag_get(act, "ide_version", ""))
+        surfaces.append(f"IDE {ver}" if ver else "IDE ✓")
+    if bool(_ag_get(act, "cli_installed", False)):
+        ver = _agy_format_version(_ag_get(act, "cli_version", ""))
+        surfaces.append(f"CLI {ver}" if ver else "CLI ✓")
+    act_val = " · ".join(surfaces) if surfaces else "No local app detected"
+
+    active_24h = int(_ag_get(act, "active_24h", 0) or 0)
+    active_7d = int(_ag_get(act, "active_7d", 0) or 0)
+    running_conv = int(_ag_get(act, "running_conversations", 0) or 0)
+    total_conv = int(_ag_get(act, "total_conversations", 0) or 0)
+    plugins = int(_ag_get(act, "plugin_count", 0) or 0)
+    cfg_model_raw = str(_ag_get(act, "configured_model", "") or "").strip()
+    cfg_model = "" if _is_placeholder_model(cfg_model_raw) else _sanitize_agy_text(cfg_model_raw)
+
+    act_sub_bits: list[str] = []
+    if active_24h > 0 or total_conv > 0 or running_conv > 0:
+        act_sub_bits.append(f"{active_24h}/24h")
+        if active_7d > 0:
+            act_sub_bits.append(f"{active_7d}/7d")
+        act_sub_bits.append(f"{running_conv} running")
+        if total_conv > 0:
+            act_sub_bits.append(f"{_int(total_conv)} total")
+    if plugins > 0:
+        act_sub_bits.append(f"{plugins} plugins")
+    if cfg_model:
+        act_sub_bits.append(f"model {cfg_model}")
+    act_sub = " · ".join(act_sub_bits) if act_sub_bits else "No local conversation activity recorded"
+
+    return (
+        '<div class="agy-kpi-grid">'
+        '<div class="agy-kpi">'
+        '<div class="agy-kpi-label"><span class="agy-glyph">✧</span> Gemini Models Ready</div>'
+        f'<div class="agy-kpi-val">{_esc(m_val)} {verified_badge}</div>'
+        f'<div class="agy-mini-track"><div class="agy-mini-fill {m_fill_cls}" style="width:{m_pct:.1f}%"></div></div>'
+        f'<div class="agy-kpi-sub">{_esc(m_sub)}</div>'
+        "</div>"
+        '<div class="agy-kpi">'
+        '<div class="agy-kpi-label">Probe Source &amp; Plan</div>'
+        f'<div class="agy-kpi-val">{_esc(probe_lbl + latency_str)} '
+        f'<span class="agy-pill agy-pill-plan">{_esc(plan_lbl)}</span></div>'
+        f'<div class="agy-kpi-sub">{_esc(probe_sub)}</div>'
+        "</div>"
+        f'<div class="agy-kpi{h_card_cls}">'
+        '<div class="agy-kpi-label">Gemini Service Health</div>'
+        f'<div class="agy-kpi-val"><span class="agy-dot agy-dot-{_esc(h_status if h_status in health_map else "unknown")}"></span>'
+        f'{_esc(h_lbl)} {inc_badge}</div>'
+        f'<div class="agy-kpi-sub">{_esc(h_sub)}</div>'
+        "</div>"
+        '<div class="agy-kpi">'
+        '<div class="agy-kpi-label">Local Antigravity Activity</div>'
+        f'<div class="agy-kpi-val">{_esc(act_val)}</div>'
+        f'<div class="agy-kpi-sub">{_esc(act_sub)}</div>'
+        "</div>"
+        "</div>"
+    )
+
+
+def _agy_incident_and_notes(antigravity: Any, probe_mode: str) -> str:
+    """Active incident callout (never `.banner`), catalog setup hint, and sanitized notes."""
+    parts: list[str] = []
+    health = _ag_get(antigravity, "service_health", None)
+    h_status = str(_ag_get(health, "status", "unknown") or "unknown").strip().lower()
+    h_incidents = int(_ag_get(health, "active_incidents", 0) or 0)
+    h_headline = _sanitize_agy_text(_ag_get(health, "headline", "")).strip()
+    if h_status in ("degraded", "outage") and (h_headline or h_incidents > 0):
+        callout_cls = "agy-callout-crit" if h_status == "outage" else "agy-callout-warn"
+        badge = "SERVICE OUTAGE" if h_status == "outage" else "SERVICE DEGRADED"
+        detail = h_headline or "Active Vertex Gemini API service incident reported."
+        parts.append(
+            f'<div class="agy-callout {callout_cls}" role="status">'
+            f'<span class="agy-callout-badge">{badge}</span>'
+            f'<div class="agy-callout-body"><strong>{_esc(detail)}</strong></div>'
+            "</div>"
+        )
+
+    raw_notes = _ag_get(antigravity, "notes", ()) or ()
+    clean_notes: list[str] = []
+    if not isinstance(raw_notes, (str, bytes)):
+        for note in raw_notes:
+            cleaned = _sanitize_agy_text(note).strip()
+            if cleaned:
+                clean_notes.append(cleaned)
+    if probe_mode == "local_catalog" and not clean_notes:
+        clean_notes.append(
+            "Catalog view: set GEMINI_API_KEY (bswap agy key set) or install the agy CLI "
+            "and statusLine hook (bswap agy hook) for live model verification and quota buckets."
+        )
+    if clean_notes:
+        items = "".join(f"<li>{_esc(n)}</li>" for n in clean_notes)
+        parts.append(f'<ul class="agy-notes">{items}</ul>')
+    return "".join(parts)
+
+
+def _agy_quota_buckets_html(antigravity: Any, *, now: float) -> str:
+    """Live Quota Buckets rendered with inline CSS progress bars and reset countdowns."""
+    raw_buckets = _ag_get(antigravity, "quota_buckets", ()) or ()
+    if not raw_buckets or isinstance(raw_buckets, (str, bytes)):
+        return ""
+    cards: list[str] = []
+    for bucket in raw_buckets:
+        raw_lbl = _ag_get(bucket, "label", "") or _ag_get(bucket, "bucket_id", "Quota")
+        label = _sanitize_agy_text(raw_lbl).strip() or "Quota"
+        disabled = bool(_ag_get(bucket, "disabled", False))
+
+        raw_used = _ag_get(bucket, "used_pct", None)
+        raw_rem_frac = _ag_get(bucket, "remaining_fraction", None)
+        used: float | None = None
+        if raw_used is not None and not isinstance(raw_used, bool):
+            try:
+                val = float(raw_used)
+                if math.isfinite(val):
+                    used = max(0.0, min(100.0, val))
+            except (TypeError, ValueError):
+                used = None
+        if used is None and raw_rem_frac is not None and not isinstance(raw_rem_frac, bool):
+            try:
+                frac = float(raw_rem_frac)
+                if math.isfinite(frac):
+                    used = max(0.0, min(100.0, (1.0 - frac) * 100.0))
+            except (TypeError, ValueError):
+                used = None
+        if used is None:
+            used = 100.0 if disabled else 0.0
+        rem = max(0.0, 100.0 - used)
+
+        capped = disabled or used >= 100.0
+        if capped:
+            fill_cls = "agy-qfill-capped"
+        elif used >= 85.0:
+            fill_cls = "agy-qfill-warn"
+        else:
+            fill_cls = "agy-qfill-ok"
+
+        pct_bits = [f"{used:.0f}% used", f"{rem:.0f}% left"]
+        if capped:
+            pct_bits.append("capped")
+        rem_amt = _ag_get(bucket, "remaining_amount", None)
+        if rem_amt is not None and str(rem_amt).strip():
+            cleaned_amt = _sanitize_agy_text(rem_amt).strip()
+            if cleaned_amt:
+                pct_bits.append(cleaned_amt)
+
+        reset_lbl = _sanitize_agy_text(_ag_get(bucket, "reset_label", "")).strip()
+        raw_ep = _ag_get(bucket, "resets_at_epoch", None)
+        countdown = ""
+        if raw_ep is not None and not isinstance(raw_ep, bool):
+            try:
+                ep = float(raw_ep)
+                if math.isfinite(ep) and ep > now:
+                    countdown = _fallback_format_countdown(ep - now)
+                    if not reset_lbl:
+                        reset_lbl = _fallback_format_local_reset_label(ep, now=now)
+            except (TypeError, ValueError):
+                countdown = ""
+
+        if reset_lbl and countdown and not reset_lbl.lower().startswith("in "):
+            reset_text = f"resets {reset_lbl} (in {countdown})"
+        elif reset_lbl:
+            reset_text = f"resets {reset_lbl}"
+        elif countdown:
+            reset_text = f"resets in {countdown}"
+        else:
+            reset_text = ""
+
+        reset_html = (
+            f'<span class="agy-bucket-reset">{_esc(reset_text)}</span>'
+            if reset_text
+            else ""
+        )
+        cards.append(
+            '<div class="agy-bucket">'
+            '<div class="agy-bucket-top">'
+            f'<strong>{_esc(label)}</strong>'
+            f'<span class="agy-bucket-pct">{_esc(" · ".join(pct_bits))}</span>'
+            "</div>"
+            '<div class="agy-qtrack">'
+            f'<div class="agy-qfill {fill_cls}" style="width:{used:.1f}%"></div>'
+            "</div>"
+            f"{reset_html}"
+            "</div>"
+        )
+    if not cards:
+        return ""
+    return (
+        '<h3 class="agy-subhead">Live Antigravity Quota Buckets</h3>'
+        f'<div class="agy-buckets">{"".join(cards)}</div>'
+    )
+
+
+def _agy_models_table_html(
+    models: Sequence[Any], probe_mode: str, *, today: dt.date | None = None
+) -> str:
+    """Gemini & Antigravity Models Availability Matrix Table."""
+    if not models:
+        return ""
+    ref_day = today if today is not None else dt.date.today()
+    rows_html: list[str] = []
+    for row in models:
+        model_id = _sanitize_agy_text(_ag_get(row, "model_id", "")).strip()
+        raw_dname = _ag_get(row, "display_name", "")
+        display_name = (
+            ""
+            if _is_placeholder_model(raw_dname)
+            else _sanitize_agy_text(raw_dname).strip()
+        ) or model_id or "Unknown model"
+        tier_badge = _sanitize_agy_text(_ag_get(row, "tier_badge", "")).strip()
+        tier_html = (
+            f' <span class="agy-tag">{_esc(tier_badge)}</span>'
+            if tier_badge
+            else ""
+        )
+        sub_html = (
+            f'<div class="agy-model-id">{_esc(model_id)}</div>'
+            if model_id and model_id.lower() != display_name.lower()
+            else ""
+        )
+
+        fam_lbl, fam_cls = _agy_family_meta(_ag_get(row, "family", ""))
+        ctx_str = _agy_format_context(_ag_get(row, "context_tokens", None))
+        think_str = _agy_format_thinking(_ag_get(row, "thinking_levels", None))
+        ctx_bits = [bit for bit in (ctx_str, think_str) if bit]
+        ctx_text = " · ".join(ctx_bits) if ctx_bits else "—"
+
+        sunset_state, sunset_lbl, sunset_cls, sunset_title = _agy_sunset_info(
+            _ag_get(row, "deprecation_date", ""), today=ref_day
+        )
+        dep_html = (
+            f' <span class="agy-tag {sunset_cls}" title="{_esc(sunset_title)}">{_esc(sunset_lbl)}</span>'
+            if sunset_lbl
+            else ""
+        )
+
+        plans_text = _agy_format_plans(_ag_get(row, "plans", None))
+
+        raw_status = str(_ag_get(row, "status", "") or "").strip().lower()
+        live_verified = bool(_ag_get(row, "live_verified", False))
+        pill_cls, pill_text = _agy_status_meta(
+            raw_status,
+            _ag_get(row, "status_label", ""),
+            live_verified=live_verified,
+            probe_mode=probe_mode,
+        )
+        is_retired = sunset_state == "retired" or raw_status == "retired"
+        if is_retired:
+            pill_cls = "agy-pill-retired"
+            pill_text = "Retired"
+        elif sunset_state == "sunset_today" and raw_status in ("ready", "plan_ok", "sunset_today", ""):
+            pill_cls = "agy-pill-warn"
+            pill_text = "Sunsetting today"
+
+        raw_used = _ag_get(row, "used_pct", None)
+        pct_html = ""
+        if not is_retired and raw_used is not None and not isinstance(raw_used, bool):
+            try:
+                u = float(raw_used)
+                if math.isfinite(u):
+                    pct_str = f"{max(0.0, min(100.0, u)):.0f}%"
+                    if pct_str not in pill_text:
+                        pct_html = f' <span class="agy-quota-pct">{pct_str}</span>'
+            except (TypeError, ValueError):
+                pct_html = ""
+
+        row_attr = ' class="agy-row-retired"' if is_retired else ""
+        rows_html.append(
+            f"<tr{row_attr}>"
+            f"<td><strong>{_esc(display_name)}</strong>{tier_html}{sub_html}</td>"
+            f'<td><span class="agy-fam {fam_cls}">{_esc(fam_lbl)}</span></td>'
+            f"<td>{_esc(ctx_text)}{dep_html}</td>"
+            f"<td>{_esc(plans_text)}</td>"
+            f'<td class="num"><span class="agy-pill {pill_cls}">{_esc(pill_text)}</span>{pct_html}</td>'
+            "</tr>"
+        )
+    return (
+        '<h3 class="agy-subhead">Gemini &amp; Antigravity Models Availability Matrix</h3>'
+        '<div class="agy-table-wrap">'
+        "<table><thead><tr>"
+        "<th>Model</th><th>Family</th><th>Context &amp; Thinking</th>"
+        '<th>Plans</th><th class="num">Availability</th>'
+        f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>"
+    )
+
+
+def _antigravity_section(antigravity: Any, *, now: float) -> str:
+    """Antigravity & Gemini Models offline HTML section, or ``""`` when disabled/absent."""
+    if antigravity is None:
+        return ""
+    probe_mode = str(_ag_get(antigravity, "probe_mode", "") or "").strip().lower()
+    if probe_mode == "disabled":
+        return ""
+
+    models = _agy_filter_models(_ag_get(antigravity, "models", ()))
+    health = _ag_get(antigravity, "service_health", None)
+    act = _ag_get(antigravity, "activity", None)
+    buckets = _ag_get(antigravity, "quota_buckets", ()) or ()
+    notes = _ag_get(antigravity, "notes", ()) or ()
+    if not probe_mode and not models and health is None and act is None and not buckets and not notes:
+        return ""
+
+    ref_day = _agy_reference_date(antigravity, now=now)
+    parts = [
+        _agy_kpi_strip(antigravity, models, probe_mode, today=ref_day),
+        _agy_incident_and_notes(antigravity, probe_mode),
+        _agy_quota_buckets_html(antigravity, now=now),
+        _agy_models_table_html(models, probe_mode, today=ref_day),
+    ]
+    return "".join(part for part in parts if part)
+
+
+# ---------------------------------------------------------------------------
 # Style
 # ---------------------------------------------------------------------------
 
@@ -2686,7 +3490,13 @@ def _style() -> str:
         "--rr-unlock:#15803d;--rr-unlock-bg:#dcfce7;--rr-perish:#b45309;--rr-perish-bg:#fef3c7;"
         "--rr-upcoming:#4f46e5;--rr-upcoming-bg:#e0e7ff;--rr-credit:#0e7490;--rr-credit-bg:#cffafe;"
         "--rr-warn-bg:#fee2e2;--rr-band24:#f0f9ff;--rr-lane-alt:#f8f9fb;--rr-card:#fafaf8;"
-        "--rr-claude:#b3402f;--rr-codex:#0e7490;"
+        "--rr-claude:#b3402f;--rr-codex:#0e7490;--rr-agy:#2563eb;"
+        "--agy-accent:#2563eb;--agy-accent-bg:#dbeafe;"
+        "--agy-ready:#15803d;--agy-ready-bg:#dcfce7;"
+        "--agy-warn:#b45309;--agy-warn-bg:#fef3c7;"
+        "--agy-crit:#b91c1c;--agy-crit-bg:#fee2e2;"
+        "--agy-partner:#7c3aed;--agy-partner-bg:#ede9fe;"
+        "--agy-muted-bg:#ecece8;"
         + light
         + "}"
         "@media (prefers-color-scheme: dark){:root{--bg:#0d0e12;--panel:#15171e;"
@@ -2695,17 +3505,37 @@ def _style() -> str:
         "--rr-unlock:#34d399;--rr-unlock-bg:#0c2c20;--rr-perish:#fbbf24;--rr-perish-bg:#2e220b;"
         "--rr-upcoming:#818cf8;--rr-upcoming-bg:#1e2140;--rr-credit:#38bdf8;--rr-credit-bg:#0f293a;"
         "--rr-warn-bg:#331515;--rr-band24:#182032;--rr-lane-alt:#191c26;--rr-card:#12141c;"
-        "--rr-claude:#ff6b2c;--rr-codex:#38bdf8;" + dark + "}}"
+        "--rr-claude:#ff6b2c;--rr-codex:#38bdf8;--rr-agy:#60a5fa;"
+        "--agy-accent:#60a5fa;--agy-accent-bg:#172554;"
+        "--agy-ready:#34d399;--agy-ready-bg:#0c2c20;"
+        "--agy-warn:#fbbf24;--agy-warn-bg:#2e220b;"
+        "--agy-crit:#f87171;--agy-crit-bg:#331515;"
+        "--agy-partner:#c084fc;--agy-partner-bg:#26163a;"
+        "--agy-muted-bg:#232634;" + dark + "}}"
         "*{box-sizing:border-box}"
+        "html{scroll-behavior:smooth}"
+        "@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}"
+        ":focus-visible{outline:2px solid var(--accent);outline-offset:2px}"
+        ".skip{position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden}"
+        ".skip:focus,.skip:focus-visible{position:fixed;left:16px;top:12px;width:auto;height:auto;"
+        "overflow:visible;z-index:100;background:var(--panel);color:var(--ink);"
+        "border:2px solid var(--accent);border-radius:6px;padding:6px 12px;font-weight:600;text-decoration:none}"
         "body{margin:0;background:var(--bg);color:var(--ink);"
         "font:14px/1.5 -apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif}"
-        "header,main,footer{max-width:1000px;margin:0 auto;padding:0 20px}"
+        "header,nav.toc,main,footer{max-width:1000px;margin:0 auto;padding:0 20px}"
         "header{padding-top:28px}"
+        "nav.toc{display:flex;flex-wrap:wrap;gap:6px;margin:10px auto 4px}"
+        "nav.toc a{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;"
+        "border:1px solid var(--rule);background:var(--panel);color:var(--ink);text-decoration:none;"
+        "font-size:12px;font-weight:500;line-height:1.3;transition:border-color .12s ease,color .12s ease}"
+        "nav.toc a:hover{border-color:var(--accent);color:var(--accent)}"
+        "nav.toc a.toc-live{border-color:var(--rr-credit);color:var(--rr-credit);font-weight:600}"
+        "nav.toc a.toc-live:hover{border-color:var(--accent);color:var(--accent)}"
         "h1{font-size:20px;margin:0 0 4px}"
         "h2{font-size:15px;margin:0 0 10px;letter-spacing:.02em;text-transform:uppercase;color:var(--dim)}"
         "h3{font-size:14px;margin:0 0 8px}"
         "section{background:var(--panel);border:1px solid var(--rule);border-radius:10px;"
-        "padding:16px 18px;margin:16px 0}"
+        "padding:16px 18px;margin:16px 0;scroll-margin-top:12px}"
         ".sub,.note{color:var(--dim);margin:0 0 10px;font-size:12px}"
         ".banner{color:var(--accent);border:1px solid var(--accent);border-radius:6px;"
         "padding:8px 12px;margin:0 0 10px;font-size:12px;font-weight:600}"
@@ -2771,7 +3601,7 @@ def _style() -> str:
         ".rr-mini-track{height:5px;background:var(--track);border-radius:99px;overflow:hidden;margin:0 0 6px}"
         ".rr-mini-fill{height:100%;border-radius:99px}"
         ".rr-fill-unlock{background:var(--rr-unlock)}.rr-fill-credit{background:var(--rr-credit)}"
-        ".rr-v-claude{color:var(--rr-claude);font-weight:700}.rr-v-codex{color:var(--rr-codex);font-weight:700}"
+        ".rr-v-claude{color:var(--rr-claude);font-weight:700}.rr-v-codex{color:var(--rr-codex);font-weight:700}.rr-v-agy{color:var(--rr-agy);font-weight:700}"
         ".rr-advisor{display:flex;flex-wrap:wrap;gap:10px;align-items:center;border:1px solid var(--rule);border-left:4px solid var(--rr-upcoming);border-radius:8px;background:var(--rr-card);padding:10px 12px;margin-bottom:14px}"
         ".rr-advisor-use_reset_credit,.rr-advisor-unlock_soon{border-left-color:var(--rr-unlock)}"
         ".rr-advisor-burn_perishable{border-left-color:var(--rr-perish)}"
@@ -2796,6 +3626,7 @@ def _style() -> str:
         "line.rr-track-line{stroke:var(--track);stroke-width:2}"
         "text.rr-svg-v-claude{fill:var(--rr-claude);font-size:12px;font-weight:700}"
         "text.rr-svg-v-codex{fill:var(--rr-codex);font-size:12px;font-weight:700}"
+        "text.rr-svg-v-agy{fill:var(--rr-agy);font-size:12px;font-weight:700}"
         "text.rr-lane-name{fill:var(--ink);font-size:12px;font-weight:500}"
         "text.rr-lane-active{font-weight:700}"
         "text.rr-lane-muted{fill:var(--dim)}"
@@ -2828,8 +3659,74 @@ def _style() -> str:
         ".rr-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;background:var(--track);color:var(--dim);vertical-align:middle}"
         ".rr-tag-active{background:var(--rr-unlock-bg);color:var(--rr-unlock)}"
         ".rr-tag-muted{opacity:.8}"
+        ".agy-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px;margin-bottom:12px}"
+        ".agy-kpi{background:var(--rr-card);border:1px solid var(--rule);border-radius:8px;padding:11px 12px}"
+        ".agy-kpi-warn{border-color:var(--agy-warn)}"
+        ".agy-kpi-crit{border-color:var(--agy-crit)}"
+        ".agy-kpi-label{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.03em;color:var(--dim);margin-bottom:4px}"
+        ".agy-kpi-val{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:6px}"
+        ".agy-kpi-sub{font-size:12px;color:var(--dim);line-height:1.4}"
+        ".agy-glyph{color:var(--agy-accent);font-weight:700}"
+        ".agy-mini-track{height:5px;background:var(--track);border-radius:99px;overflow:hidden;margin:0 0 6px}"
+        ".agy-mini-fill{height:100%;border-radius:99px}"
+        ".agy-fill-ready{background:var(--agy-ready)}.agy-fill-accent{background:var(--agy-accent)}"
+        ".agy-dot{display:inline-block;width:8px;height:8px;border-radius:50%}"
+        ".agy-dot-operational{background:var(--agy-ready)}.agy-dot-degraded{background:var(--agy-warn)}"
+        ".agy-dot-outage{background:var(--agy-crit)}.agy-dot-unknown{background:var(--dim)}"
+        ".agy-callout{display:flex;flex-wrap:wrap;gap:10px;align-items:center;border:1px solid var(--rule);border-left:4px solid var(--agy-accent);border-radius:8px;background:var(--rr-card);padding:10px 12px;margin-bottom:12px}"
+        ".agy-callout-warn{border-left-color:var(--agy-warn)}"
+        ".agy-callout-crit{border-left-color:var(--agy-crit)}"
+        ".agy-callout-badge{font-size:10px;font-weight:700;letter-spacing:.04em;padding:3px 8px;border-radius:99px;white-space:nowrap;background:var(--agy-accent-bg);color:var(--agy-accent)}"
+        ".agy-callout-warn .agy-callout-badge{background:var(--agy-warn-bg);color:var(--agy-warn)}"
+        ".agy-callout-crit .agy-callout-badge{background:var(--agy-crit-bg);color:var(--agy-crit)}"
+        ".agy-callout-body{flex:1;min-width:200px;font-size:13px}"
+        ".agy-notes{margin:0 0 12px;padding-left:18px;color:var(--dim);font-size:12px}"
+        ".agy-subhead{margin:14px 0 8px;font-size:13px;color:var(--ink)}"
+        ".agy-buckets{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:12px}"
+        ".agy-bucket{background:var(--rr-card);border:1px solid var(--rule);border-radius:8px;padding:10px 12px}"
+        ".agy-bucket-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px;font-size:12px}"
+        ".agy-bucket-pct{color:var(--dim);font-variant-numeric:tabular-nums;font-size:11px;white-space:nowrap}"
+        ".agy-qtrack{height:8px;background:var(--track);border-radius:99px;overflow:hidden;margin-bottom:5px}"
+        ".agy-qfill{height:100%;border-radius:99px}"
+        ".agy-qfill-ok{background:var(--agy-accent)}.agy-qfill-warn{background:var(--agy-warn)}.agy-qfill-capped{background:var(--agy-crit)}"
+        ".agy-bucket-reset{display:block;font-size:11px;color:var(--dim)}"
+        ".agy-table-wrap{overflow-x:auto}"
+        ".agy-model-id{font-size:11px;color:var(--dim);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}"
+        ".agy-fam{display:inline-block;padding:2px 7px;border-radius:5px;font-size:11px;font-weight:600;white-space:nowrap}"
+        ".agy-fam-g4{background:var(--agy-accent-bg);color:var(--agy-accent)}"
+        ".agy-fam-g3{background:var(--rr-credit-bg);color:var(--rr-credit)}"
+        ".agy-fam-partner{background:var(--agy-partner-bg);color:var(--agy-partner)}"
+        ".agy-fam-other{background:var(--agy-muted-bg);color:var(--dim)}"
+        ".agy-pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap}"
+        ".agy-pill-ready{background:var(--agy-ready-bg);color:var(--agy-ready)}"
+        ".agy-pill-plan{background:var(--agy-accent-bg);color:var(--agy-accent)}"
+        ".agy-pill-warn{background:var(--agy-warn-bg);color:var(--agy-warn)}"
+        ".agy-pill-capped{background:var(--agy-crit-bg);color:var(--agy-crit)}"
+        ".agy-pill-retired{background:var(--agy-crit-bg);color:var(--agy-crit)}"
+        ".agy-pill-muted{background:var(--agy-muted-bg);color:var(--dim)}"
+        ".agy-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;background:var(--track);color:var(--dim);vertical-align:middle}"
+        ".agy-tag-sunset{background:var(--agy-warn-bg);color:var(--agy-warn)}"
+        ".agy-tag-sunset-today{background:var(--agy-warn-bg);color:var(--agy-warn);font-weight:700}"
+        ".agy-tag-retired{background:var(--agy-crit-bg);color:var(--agy-crit)}"
+        ".agy-row-retired{opacity:.78}"
+        ".agy-quota-pct{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;margin-left:4px}"
         "footer{padding:8px 20px 32px;color:var(--dim);font-size:11px}"
         "footer p{margin:2px 0}"
+        "@media print{:root{color-scheme:light;--bg:#ffffff;--panel:#ffffff;--ink:#111111;"
+        "--dim:#4a4e54;--rule:#d4d4d0;--accent:#b3402f;--ok:#3f8b62;--track:#e8e8e4;"
+        "--rr-unlock:#15803d;--rr-unlock-bg:#dcfce7;--rr-perish:#b45309;--rr-perish-bg:#fef3c7;"
+        "--rr-upcoming:#4f46e5;--rr-upcoming-bg:#e0e7ff;--rr-credit:#0e7490;--rr-credit-bg:#cffafe;"
+        "--rr-warn-bg:#fee2e2;--rr-band24:#f0f9ff;--rr-lane-alt:#f8f9fb;--rr-card:#ffffff;"
+        "--rr-claude:#b3402f;--rr-codex:#0e7490;--rr-agy:#2563eb;"
+        "--agy-accent:#2563eb;--agy-accent-bg:#dbeafe;--agy-ready:#15803d;--agy-ready-bg:#dcfce7;"
+        "--agy-warn:#b45309;--agy-warn-bg:#fef3c7;--agy-crit:#b91c1c;--agy-crit-bg:#fee2e2;"
+        "--agy-partner:#7c3aed;--agy-partner-bg:#ede9fe;--agy-muted-bg:#ecece8;"
+        + light
+        + "}body{background:#ffffff;color:#111111}"
+        ".toc,.skip{display:none!important}"
+        "section,.card,.rr-gantt-wrap,.rr-kpi,.agy-kpi,.agy-bucket,.account,.bk-hero,.bk-boss,"
+        ".bk-stage,.bk-badge{break-inside:avoid;page-break-inside:avoid}"
+        "section{border-color:#d4d4d0}svg.rr-gantt{min-width:0}}"
     )
 
 
@@ -2852,6 +3749,7 @@ def render_dashboard(
     account_notes: Mapping[int, str] | None = None,
     fable_guard: bool = True,
     reset_radar: Any = None,
+    antigravity: Any = None,
 ) -> str:
     """One self-contained HTML document describing what the stores hold.
 
@@ -2898,52 +3796,163 @@ def render_dashboard(
             now=stamp,
             account_notes=account_notes,
             fable_guard=fable_guard,
+            antigravity=antigravity,
         )
     )
     wall_body, wall_note = _wall_section(rows, stamp, history=history)
 
-    sections = [
-        _section("Windows", _totals_section(cells, today)),
-        _section(
-            "Subscription ROI",
-            _roi_section(
-                cells,
-                rows,
-                today,
-                monthly_subscription_usd=monthly_subscription_usd,
+    section_specs: list[tuple[str, str, str, bool]] = [
+        (
+            "overview",
+            "Overview",
+            _section("Windows", _totals_section(cells, today), ident="overview"),
+            False,
+        ),
+        (
+            "roi",
+            "ROI",
+            _section(
+                "Subscription ROI",
+                _roi_section(
+                    cells,
+                    rows,
+                    today,
+                    monthly_subscription_usd=monthly_subscription_usd,
+                ),
+                ident="roi",
             ),
-            ident="roi",
+            False,
         ),
-        _section("Tokens per day", _daily_section(cells, today)),
-        _section("Notional spend per day", _daily_usd_section(cells, today)),
-        _section(
-            "Prompt-cache efficiency",
-            _cache_efficiency_section(cells, today, pricing),
-            ident="cache-efficiency",
+        (
+            "fleet-reset-radar",
+            "Reset Radar",
+            _section(
+                RESET_RADAR_HEADING,
+                _reset_radar_section(radar),
+                ident="fleet-reset-radar",
+            ),
+            True,
         ),
-        _section("By model", _model_section(cells, today, pricing=pricing)),
-        _section(
-            "Model mix over time",
-            _mix_section(cells, today),
-            note="Share of each day's tokens, per vendor. Absolute volume is the chart above.",
+        (
+            "antigravity-gemini",
+            "Antigravity",
+            _section(
+                ANTIGRAVITY_HEADING,
+                _antigravity_section(antigravity, now=stamp),
+                ident="antigravity-gemini",
+            ),
+            True,
         ),
-        _section("By project", _project_section(history, today, pricing=pricing)),
-        _section("Workflow runs", _workflow_section(workflow_runs), note=WORKFLOW_NOTE),
-        _section(
-            RESET_RADAR_HEADING,
-            _reset_radar_section(radar),
-            ident="fleet-reset-radar",
+        (
+            "quota-windows",
+            "Quota",
+            _section("Quota windows", _quota_section(rows), ident="quota-windows"),
+            True,
         ),
-        _section("Quota windows", _quota_section(rows)),
-        _section("Hours at the wall", wall_body, note=wall_note),
-        _section("Unpriced volume", _unpriced_section(cells, today)),
-        _section(
-            "Belkins Companion & Trophy Dex",
-            _belkins_dex_section(cells, accounts, quota_rows, today),
-            ident="belkins-dex",
+        (
+            "wall",
+            "Hours at Wall",
+            _section("Hours at the wall", wall_body, note=wall_note, ident="wall"),
+            False,
+        ),
+        (
+            "daily-tokens",
+            "Daily Tokens",
+            _section("Tokens per day", _daily_section(cells, today), ident="daily-tokens"),
+            False,
+        ),
+        (
+            "daily-spend",
+            "Daily Spend",
+            _section(
+                "Notional spend per day",
+                _daily_usd_section(cells, today),
+                ident="daily-spend",
+            ),
+            False,
+        ),
+        (
+            "cache-efficiency",
+            "Cache",
+            _section(
+                "Prompt-cache efficiency",
+                _cache_efficiency_section(cells, today, pricing),
+                ident="cache-efficiency",
+            ),
+            False,
+        ),
+        (
+            "models",
+            "Models",
+            _section(
+                "By model",
+                _model_section(cells, today, pricing=pricing),
+                ident="models",
+            ),
+            False,
+        ),
+        (
+            "model-mix",
+            "Model Mix",
+            _section(
+                "Model mix over time",
+                _mix_section(cells, today),
+                note="Share of each day's tokens, per vendor. Absolute volume is the chart above.",
+                ident="model-mix",
+            ),
+            False,
+        ),
+        (
+            "projects",
+            "Projects",
+            _section(
+                "By project",
+                _project_section(history, today, pricing=pricing),
+                ident="projects",
+            ),
+            False,
+        ),
+        (
+            "workflows",
+            "Workflows",
+            _section(
+                "Workflow runs",
+                _workflow_section(workflow_runs),
+                note=WORKFLOW_NOTE,
+                ident="workflows",
+            ),
+            False,
+        ),
+        (
+            "unpriced",
+            "Unpriced",
+            _section("Unpriced volume", _unpriced_section(cells, today), ident="unpriced"),
+            False,
+        ),
+        (
+            "belkins-dex",
+            "Companion",
+            _section(
+                "Belkins Companion & Trophy Dex",
+                _belkins_dex_section(cells, accounts, quota_rows, today),
+                ident="belkins-dex",
+            ),
+            False,
         ),
     ]
-    body = "".join(section for section in sections if section)
+    rendered = [
+        (ident, label, markup, is_live)
+        for ident, label, markup, is_live in section_specs
+        if markup
+    ]
+    body = "".join(markup for _, _, markup, _ in rendered)
+    toc_html = ""
+    if rendered:
+        toc_links = "".join(
+            f'<a{" class=\"toc-live\"" if is_live else ""} href="#{_esc(ident)}">{_esc(label)}</a>'
+            for ident, label, _, is_live in rendered
+        )
+        toc_html = f'<nav class="toc" aria-label="Dashboard sections">{toc_links}</nav>'
     if not body:
         body = (
             f'<section><div class="empty"><p><strong>{_esc(EMPTY_MARKER)}</strong></p>'
@@ -2956,18 +3965,21 @@ def render_dashboard(
     counted = len(cells)
     sourced = sorted({cell.source for cell in cells})
     provenance = ", ".join(sourced) if sourced else "no source read"
+    page_title = f"{APP_BRAND} — Command Center"
     return (
         "<!doctype html>\n"
         '<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        "<title>Usage Bar dashboard</title>"
+        f"<title>{_esc(page_title)}</title>"
         f"<style>{_style()}</style></head><body>"
-        f"<header><h1>Usage Bar dashboard</h1>"
+        '<a class="skip" href="#main">Skip to content</a>'
+        f"<header><h1>{_esc(page_title)}</h1>"
         f'<p class="sub">Generated {_esc(when)} local &middot; {_esc(NOTIONAL_LABEL)} '
         f"&middot; {_esc(_int(counted))} cells read ({_esc(provenance)})</p>"
         + _banner(indexing)
         + "</header>"
-        f"<main>{body}</main>"
+        + toc_html
+        + f'<main id="main">{body}</main>'
         "<footer>"
         f"<p>Dollar figures are {_esc(NOTIONAL_LABEL)}; no invoice is involved.</p>"
         "<p>Days still inside the rollup window are read from the live store; "
@@ -2982,22 +3994,42 @@ def write_dashboard(document: str, path: Path | str) -> Path:
 
     Atomic because the browser may still be reading the previous file when the
     next open regenerates it: a truncate-then-write would hand a half-page to a
-    reload. The mode is set on the temporary file BEFORE the rename, so the
-    document is never briefly world-readable - the same rule the credential
-    files follow, applied to a page that is nothing but someone's spend.
+    reload. Uses a unique ``mkstemp`` file in the target directory (never a
+    fixed ``.tmp`` name, preventing symlink-follow hazards), writes all bytes,
+    calls ``fsync``, sets ``0o600`` BEFORE the rename, and unlinks the temporary
+    file on any error so no orphan ``.tmp`` file is left behind.
     """
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_name(target.name + ".tmp")
     data = document.encode("utf-8")
-    handle = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    handle = None
     try:
-        os.write(handle, data)
-    finally:
-        os.close(handle)
-    os.chmod(temp, FILE_MODE)
-    os.replace(temp, target)
-    return target
+        os.fchmod(fd, FILE_MODE)
+        handle = os.fdopen(fd, "wb")
+        with handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, FILE_MODE)
+        os.replace(tmp_path, target)
+        return target
+    except BaseException:
+        if handle is None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def build_dashboard(
@@ -3015,6 +4047,7 @@ def build_dashboard(
     account_notes: Mapping[int, str] | None = None,
     fable_guard: bool = True,
     reset_radar: Any = None,
+    antigravity: Any = None,
 ) -> Path:
     """Render and write in one call. Returns the file written.
 
@@ -3037,6 +4070,7 @@ def build_dashboard(
         account_notes=account_notes,
         fable_guard=fable_guard,
         reset_radar=reset_radar,
+        antigravity=antigravity,
     )
     destination = (
         Path(path)

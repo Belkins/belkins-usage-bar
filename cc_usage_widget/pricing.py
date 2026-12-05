@@ -718,6 +718,8 @@ OPENAI_PRICE_ROWS: Final[tuple[PriceRow, ...]] = (
     # this corpus (1,257 turn_context records in the three days to
     # 2026-09-09 vs 404 for Sol). Standard tier; Fast/Batch/Flex tiers are
     # not represented because a rollout does not say which tier ran.
+    _openai_row("gpt-6.2-astra", "10.00", "1.00", "50.00", cache_write_usd="12.50"),
+    _openai_row("gpt-6.2-sol", "2.00", "0.20", "10.00", cache_write_usd="2.50"),
     _openai_row("gpt-6-astra", "10.00", "1.00", "50.00", cache_write_usd="12.50"),
     _openai_row("gpt-6.1-sol", "2.00", "0.20", "10.00", cache_write_usd="2.50"),
     # gpt-6-sol / gpt-6-luna: first listed 2026-09-25 (luna was already in use
@@ -805,6 +807,8 @@ MODEL_DISPLAY_NAMES: Final[Mapping[VendorModelKey, str]] = {
     "claude-haiku-4-5": "Haiku 4.5",
     # OpenAI keys are vendor-qualified, so a future Anthropic model that
     # happened to share a name could not overwrite one of these.
+    "codex:gpt-6.2-astra": "gpt-6.2-astra",
+    "codex:gpt-6.2-sol": "gpt-6.2-sol",
     "codex:gpt-6-astra": "gpt-6-astra",
     "codex:gpt-6.1-sol": "gpt-6.1-sol",
     "codex:gpt-6-sol": "gpt-6-sol",

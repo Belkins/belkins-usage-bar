@@ -48,6 +48,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -372,22 +373,25 @@ def _write_json_atomic(path: str, payload: Any) -> bool:
     payload, ``KeyboardInterrupt``/``SystemExit`` mid-write - propagates.
     """
     data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    tmp = f"{path}.tmp.{os.getpid()}"
+    parent = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    tmp: str | None = None
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         return True
     except BaseException as exc:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         if isinstance(exc, OSError):
             return False
         raise

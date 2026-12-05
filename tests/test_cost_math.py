@@ -1156,6 +1156,8 @@ def test_the_cache_read_override_moves_no_pre_existing_rate() -> None:
         "gpt-6-luna",
         "gpt-6-sol",
         "gpt-6.1-sol",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
     ], added
 
 

@@ -260,20 +260,6 @@ def _write_codex_fixture(widget_dir: Path, auth_path: Path, *, now: float = FIXE
     )
 
 
-class _PinnedClock:
-    """The real ``time`` module with ``time()`` pinned; every other attribute passes through."""
-
-    def __init__(self, real: Any, now: float) -> None:
-        self._real = real
-        self._now = float(now)
-
-    def time(self) -> float:
-        return self._now
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._real, name)
-
-
 @contextlib.contextmanager
 def _isolated_env(
     root: Path,
@@ -306,11 +292,6 @@ def _isolated_env(
     orig_create_src = accounts_mod.create_account_source
     orig_collect = fleet_mod.collect
     orig_sessions_env = os.environ.get("CC_USAGE_WIDGET_SESSIONS_DIR")
-    try:
-        from cc_usage_widget import resets as resets_mod
-    except Exception:  # pragma: no cover - the radar engine is optional for the CLI
-        resets_mod = None  # type: ignore[assignment]
-    orig_resets_time = getattr(resets_mod, "time", None)
 
     try:
         bswap_cli.WIDGET_DIR = widget_dir
@@ -319,11 +300,6 @@ def _isolated_env(
         bswap_cli._claude_config_path = lambda _src=None: claude_cfg  # type: ignore[assignment]
         bswap_cli._codex_auth_path = lambda: codex_auth  # type: ignore[assignment]
         bswap_cli._now_ts = lambda: now  # type: ignore[assignment]
-        if orig_resets_time is not None:
-            # The radar's helpers fall back to the wall clock when a caller passes no `now`
-            # (resets.parse_reset_epoch and friends). Unpinned, the +2 h 54 min fixture below reads as
-            # already reset on any run after 12:54 local time, and the unlock this module asserts vanishes.
-            resets_mod.time = _PinnedClock(orig_resets_time, now)  # type: ignore[union-attr]
         os.environ["CC_USAGE_WIDGET_SESSIONS_DIR"] = str(sessions_dir)
 
         if fake_source is not None:
@@ -347,8 +323,6 @@ def _isolated_env(
         bswap_cli._claude_config_path = orig_claude_cfg
         bswap_cli._codex_auth_path = orig_codex_auth
         bswap_cli._now_ts = orig_now_ts
-        if orig_resets_time is not None:
-            resets_mod.time = orig_resets_time  # type: ignore[union-attr]
         accounts_mod.create_account_source = orig_create_src
         fleet_mod.collect = orig_collect
         if orig_sessions_env is None:
@@ -863,13 +837,18 @@ def test_bswap_status_and_doctor_reset_radar_integration() -> None:
                 assert "Advisor:" in out and "belkins-pro" in out, out
                 assert EMAIL_CANARY_CLAUDE not in out and EMAIL_CANARY_CODEX not in out
 
-                # 2. `bswap status --json` preserves pure JSON (no ANSI Reset Radar appended!)
+                # 2. `bswap status --json` preserves upstream keys AND enriches with clean JSON (zero ANSI/emails)
                 buf_j = io.StringIO()
                 with contextlib.redirect_stdout(buf_j):
                     rc_j = bswap_cli.main(["status", "--json"])
                 assert rc_j == 0
-                parsed_status = json.loads(buf_j.getvalue())
-                assert parsed_status == {"activeAccount": 1}
+                raw_j = buf_j.getvalue()
+                assert "\x1b[" not in raw_j, raw_j
+                assert EMAIL_CANARY_CLAUDE not in raw_j and EMAIL_CANARY_CODEX not in raw_j
+                parsed_status = json.loads(raw_j)
+                assert parsed_status["activeAccount"] == 1, parsed_status
+                for key in ("codex", "antigravity", "reset_radar", "panel", "policy"):
+                    assert key in parsed_status, (key, parsed_status)
 
                 # 3. `bswap doctor` includes Reset Radar check line (unlocks, perishable, credits)
                 (env.backup_dir / "settings.json").write_text(

@@ -474,7 +474,8 @@ def test_every_theme_header_is_honest() -> None:
         head = next(b for b in blocks if b.key == key)
         assert "%" not in head.ax, (theme, head.ax)
         assert "figures withheld" in head.ax or "re-login needed" in head.ax, (theme, head.ax)
-        assert any(RELOGIN in (b.tooltip or "") for b in blocks), (theme, "remedy not reachable")
+        expected_remedy = RELOGIN.replace("cswap add", "bswap add") if theme == "belkins" else RELOGIN
+        assert any(expected_remedy in (b.tooltip or "") for b in blocks), (theme, "remedy not reachable")
         head = next(b for b in themes.build_blocks(theme, stale_snap, NOW, actions) if b.key == key)
         assert "1h old" in head.ax, (theme, head.ax)
     try:

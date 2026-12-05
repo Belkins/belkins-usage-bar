@@ -1062,8 +1062,8 @@ def menu_items_for(blocks: Sequence[Block], *, width: float = W) -> list[Any]:
         if block.action is not None:
             def callback(_sender: Any, _action: Callable[[], Any] = block.action) -> None:
                 _action()
-        # ns: one label can be the title of two blocks in one rebuild, and the same str object
-        # crossing twice is what leaks (bridge.py).
+        # ns: one label can be the title of two blocks in one rebuild (the same row in two Hub
+        # views), and the same str object crossing twice is what leaks (bridge.py).
         item = rumps.MenuItem(ns(fit_menu_title(block.label or " ")), callback=callback)
         view = BlockView.viewForBlock_width_(block, width)
         item._menuitem.setView_(view)

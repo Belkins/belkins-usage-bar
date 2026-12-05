@@ -220,11 +220,10 @@ def test_rebuilding_the_menu_leaves_no_strings_behind() -> None:
     from one rich snapshot, each rebuild in its own autorelease pool as the run loop gives it,
     and Python's own count of live allocations may grow by fewer than 8 per rebuild. A leaked
     string is one allocation that never dies. Measured on 4 Dec 2026: 1 to 2 per rebuild with
-    the fix on the development tree; before it 247 in the default layout and 18 to 23 in
-    Apple, Dense and Cards."""
-    import test_theme_cards as cards_suite
+    the fix; before it 247 in the default layout and 18 to 23 in Apple, Dense and Cards."""
+    import test_ui_excellence as uix
 
-    base = cards_suite._snapshot()
+    base = uix._rich_snapshot(hub_view="luxury", with_update=False, with_agy=True)
     grown: dict[str, float] = {}
     for theme in ("belkins", "apple", "dense", "cards", "glance", "classic"):
         settings = {**base.settings, "menu_theme": theme}
@@ -256,9 +255,9 @@ def test_every_text_set_on_a_native_object_goes_through_ns_or_is_written_in_plac
     """The guard for each site on its own. A text set as a tooltip, an accessibility label, an
     attributed string or a badge is the usual second crossing: it is also a title, or it was
     just measured. Whether it is the second depends on the data (a tooltip equal to its title,
-    a label that fits), so with the snapshot above four of these sites cross once, and taking
-    ``ns()`` away from any one of them moved no measurement (4 Dec 2026: four planted bugs,
-    four survivors). So the source is read: in the three modules that build the menu, every
+    a label that fits), so with the snapshot above eight of these sites cross once, and taking
+    ``ns()`` away from any one of them moved no measurement (4 Dec 2026: eight planted bugs,
+    eight survivors). So the source is read: in the three modules that build the menu, every
     such call passes ``ns(...)``, or a text written in place, which is a new object that
     crosses once."""
     import ast

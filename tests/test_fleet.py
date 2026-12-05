@@ -36,6 +36,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import traceback
 from contextlib import contextmanager
 from dataclasses import replace
@@ -710,6 +711,79 @@ def test_a_record_that_vanishes_mid_pass_is_not_an_unreadable_record() -> None:
         finally:
             Path.read_text = original  # type: ignore[assignment]
     assert records == () and unreadable == 0, (records, unreadable)
+
+
+def test_the_registry_stamps_the_control_room_reads_are_parsed_and_never_guessed() -> None:
+    """``status_since``, ``entrypoint`` and ``proc_start`` (SPEC-CAPACITY 13.2).
+
+    ``statusUpdatedAt`` is epoch milliseconds: anything that is not a positive
+    number above 1e11 (a bool, a text, a seconds-sized number, a time in the
+    future) is ``None``, and ``updatedAt`` is never a fallback, because it moves
+    for other reasons and a "waiting 40 min" built from it would be a guess.
+    ``procStart`` is local time with a padded day; what does not parse is ``None``.
+    """
+    now = 1_796_400_000.0
+    base = {"pid": 4242, "sessionId": "s-4242", "cwd": "/work/orbit", "status": "waiting"}
+
+    def row(**extra: Any) -> fleet.SessionRow:
+        return fleet._row_from_record({**base, **extra}, slot=1, pinned=False, now=now)
+
+    assert row(statusUpdatedAt=1_796_399_400_000).status_since == 1_796_399_400.0
+    for bad in (True, "1796399400000", 1_796_399_400, 0, -5, float("nan"), float("inf"), 1_796_400_060_000, None):
+        assert row(statusUpdatedAt=bad).status_since is None, bad
+    assert row(updatedAt=1_796_399_400_000).status_since is None, "updatedAt must not stand in for statusUpdatedAt"
+    assert row().status_since is None and row().entrypoint == "" and row().proc_start is None
+    assert row(entrypoint="sdk-cli").entrypoint == "sdk-cli"
+    expected = time.mktime((2026, 12, 1, 9, 3, 23, 0, 0, -1))
+    assert row(procStart="Tue Dec  1 09:03:23 2026").proc_start == expected
+    for bad in ("Tue Dez  1 09:03:23 2026", "yesterday", "Tue Dec 1 09:03 2026", "", 1_796_400_000, True, None):
+        assert row(procStart=bad).proc_start is None, bad
+    # Everything the fleet showed before is untouched by the three new fields.
+    plain = row(statusUpdatedAt=1_796_399_400_000, entrypoint="cli", procStart="Tue Dec  1 09:03:23 2026")
+    assert (plain.pid, plain.cwd, plain.status, plain.slot, plain.pinned, plain.session_id) == (
+        4242, "/work/orbit", "waiting", 1, False, "s-4242",
+    )
+    # And the pass carries them through from a file on disk.
+    with tempfile.TemporaryDirectory() as name:
+        sessions = Path(name) / "sessions"
+        path = _write_session(sessions, os.getpid(), cwd="/tmp/orbit", name="orbit-7c")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        stamp = int((time.time() - 120) * 1000)
+        path.write_text(json.dumps({**record, "statusUpdatedAt": stamp, "entrypoint": "sdk-cli"}), encoding="utf-8")
+        with _sessions_dir(sessions):
+            snapshot = fleet.collect(backup_dir=None, active_slot=1)
+    got = snapshot.sessions[0]
+    assert (got.status_since, got.entrypoint) == (stamp / 1000.0, "sdk-cli"), got
+
+
+def test_a_row_rebuilt_for_a_pin_keeps_the_registry_stamps() -> None:
+    """The pass rebuilds a row when its folder has a pending pin, an owner or a shifted org.
+
+    On the Mac this was built for, every one of 15 live rows went through that rebuild, and the rebuild listed the
+    fields it copied one by one: the three stamps the control room reads (SPEC-CAPACITY 13.2) came out empty for
+    all of them, so no helper was folded and no duration was drawn, while a test that filled them at the first
+    place a row is made stayed green. The row is the registry's record plus what the pass learned, never less.
+    """
+    with tempfile.TemporaryDirectory() as name:
+        root = Path(name)
+        backup = root / "backup"
+        sessions = root / "default" / "sessions"
+        work = root / "work"
+        work.mkdir(parents=True)
+        _write_sequence(backup, {1: ("main@x.io", "org-1"), 3: ("pat@x.io", "org-3")})
+        _write_mappings(backup, {str(work): ("pat@x.io", "org-3")})
+        path = _write_session(sessions, os.getpid(), cwd=str(work), name="orbit-7c", status="waiting")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        stamp = int((time.time() - 900) * 1000)
+        path.write_text(json.dumps({**record, "statusUpdatedAt": stamp, "entrypoint": "sdk-cli"}), encoding="utf-8")
+        with _sessions_dir(sessions):
+            snapshot = fleet.collect(backup_dir=backup, active_slot=1)
+
+    row = snapshot.sessions[0]
+    assert row.mapped_slot == 3, "the fixture must take the rebuild: a pending pin"
+    assert row.status_since == stamp / 1000.0, row.status_since
+    assert row.entrypoint == "sdk-cli", row.entrypoint
+    assert (row.status, row.name, row.slot, row.pinned) == ("waiting", "orbit-7c", 1, False), row
 
 
 def _tests() -> list[tuple[str, Any]]:

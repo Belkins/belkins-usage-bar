@@ -902,8 +902,12 @@ def test_the_worker_hands_every_publish_to_the_notifier_as_a_pair() -> None:
     worker._publish(second)
     worker._publish(third)
 
-    assert published == [second, third]
-    assert seen == [(first, second), (second, third)], (
+    # Each publish carries the control room it built (SPEC-CAPACITY 13.2), so what
+    # reaches the UI is ``second`` and ``third`` with ``control`` filled in: the
+    # same message, field for field, and a copy rather than the same object.
+    assert [snap.cost_error for snap in published] == ["x", "y"], published
+    assert all(snap.control is not None for snap in published), published
+    assert seen == [(first, published[0]), (published[0], published[1])], (
         "the notifier needs the PREVIOUS snapshot; a hook that only sees the "
         "new one cannot detect a transition at all"
     )

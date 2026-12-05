@@ -350,7 +350,7 @@ def test_graceful_empty_fleet_and_no_accounts_handling() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         empty_page = render_dashboard(None, _store(root), (), (), now=NOW)
-        empty_main = empty_page.split("<main>", 1)[1].split("</main>", 1)[0]
+        empty_main = empty_page.split('<main id="main">', 1)[1].split("</main>", 1)[0]
         assert EMPTY_MARKER in empty_main
         assert html_lib.escape(RESET_RADAR_HEADING) not in empty_main
         assert 'id="fleet-reset-radar"' not in empty_main
@@ -362,7 +362,7 @@ def test_graceful_empty_fleet_and_no_accounts_handling() -> None:
         store = _store(root)
         store.merge([DayRollup(day=TODAY, models={"claude-fable-5-2": ModelUsage(input=5_000)})])
         usage_only = render_dashboard(None, store, (), (), now=NOW, pricing=DEFAULT_PRICING)
-        usage_main = usage_only.split("<main>", 1)[1].split("</main>", 1)[0]
+        usage_main = usage_only.split('<main id="main">', 1)[1].split("</main>", 1)[0]
         assert html_lib.escape(RESET_RADAR_HEADING) not in usage_main
         assert 'id="fleet-reset-radar"' not in usage_main
 

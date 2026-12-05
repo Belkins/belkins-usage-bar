@@ -1,16 +1,16 @@
 <div align="center">
 
-# Belkins Usage Bar
+# Belkins Usage Panel
 
 **How much of your AI coding subscriptions have you actually used?**
 
-A macOS menu bar widget for Claude Code and Codex — live quota bars, reset times,
+A macOS menu bar panel & CLI/TUI Mission Control (`bswap`) for Claude Code, Codex, and Google Antigravity — live quota bars, Gemini & Partner model availability, fleet reset radar,
 and what your usage would cost at published API rates. Computed entirely on your
 own machine.
 
 [![tests](https://github.com/Belkins/belkins-usage-bar/actions/workflows/tests.yml/badge.svg)](https://github.com/Belkins/belkins-usage-bar/actions/workflows/tests.yml)
-[![platform](https://img.shields.io/badge/platform-macOS%2013%2B-lightgrey)](#requirements)
-[![python](https://img.shields.io/badge/python-3.12%2B-blue)](#requirements)
+[![platform](https://img.shields.io/badge/platform-macOS%2013%2B-lightgrey)](#60-second-quickstart)
+[![python](https://img.shields.io/badge/python-3.12%2B-blue)](#60-second-quickstart)
 [![license](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 [![no telemetry](https://img.shields.io/badge/telemetry-none-brightgreen)](#privacy)
 
@@ -59,54 +59,91 @@ coming before it lands.
 bars, with real reset times and an *ahead of pace* warning when you're burning
 faster than the window refills. Click any account to switch to it. Optional
 auto-switch moves you off an account before it hits the wall.
-*Account features need [claude-swap](https://github.com/realiti4/claude-swap); everything else works without it.*
+*Account features need [claude-swap](https://github.com/realiti4/claude-swap) (compatible through `v1.3.0`, including non-disruptive scratch-profile `bswap login [slot]`, `settings.local.json` overlays, `40%` 5h threshold floor, expired-window guards, priority tiers, all 4 rotation strategies, Ultra/lapsed plan detection, and corporate proxy/CA forwarding); everything else works without it.*
 
 **Codex** — your weekly subscription quota, read from the local rollout logs.
 Optionally, one live row **per Codex account** — see below.
+
+**Antigravity & Gemini Models** — read-only tracking of local Antigravity App/IDE/CLI versions, 24h local activity, GCP Gemini health, optional CLI statusLine quota buckets, and a plan-aware Gemini + Partner model availability matrix (`AGY` tab, `dashboard.html`, and `bswap agy`).
 
 **Both** — notional per-model cost, computed by scanning your own transcripts,
 and a [notification](#notifications) the moment an account crosses 85 %, hits the
 wall, or comes back — once per transition, macOS and optionally Telegram.
 
-## Install & One-Command Update
+## 60-Second Quickstart
 
-Requires macOS 13+ and either [uv](https://docs.astral.sh/uv/) or Python 3.12+.
+Requires macOS 13+ and [uv](https://docs.astral.sh/uv/) (recommended) or Python 3.12+.
 
 ```bash
+# 1. Install the underlying Claude account runtime with menu-bar extras (recommended)
+uv tool install "claude-swap[menubar]"
+
+# 2. Clone Belkins Usage Panel into ~/.claude/cc-usage-widget and run the installer
 git clone https://github.com/Belkins/belkins-usage-bar.git ~/.claude/cc-usage-widget
 cd ~/.claude/cc-usage-widget
-./install.sh --launch-agent --reload   # creates a local venv, installs bswap CLI & starts LaunchAgent
+./install.sh --launch-agent --reload   # sets up run.sh, ~/.local/bin/{bswap,belkins}, 0600 LaunchAgent & starts panel
+
+# 3. Ensure ~/.local/bin is on your PATH (install.sh prints this if missing)
+export PATH="$HOME/.local/bin:$PATH"
+
+# 4. Day-1 commands (every CLI/TUI change wakes the running panel in <250ms)
+bswap                 # Interactive Mission Control TUI (Fleet, Panel & Policy, Vault, Boss Raid)
+bswap status          # Unified Claude + Codex + Reset Radar + Antigravity + Panel status (--json supported)
+bswap login           # Non-disruptive scratch-profile Claude account sign-in (claude-swap v1.3+)
+bswap resets          # Unified Claude + Codex + Antigravity Fleet Reset Radar (--json supported)
+bswap agy             # Antigravity & Gemini Models availability, 0600 API key & CLI hook
+bswap doctor --fix    # Self-heal LaunchAgent/plist 0600, state perms, temp orphans, policy & rival actors
+bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refresh launchers & reload
 ```
 
-### Updating to the Latest Version
+> **Note:** Do not install `--launch-agent` inside macOS TCC-protected folders (`~/Desktop`, `~/Documents`, `~/Downloads`) — launchd can fail with exit `126`. Use `~/.claude/cc-usage-widget`.
 
-Once installed, anyone can pull the latest update, byte-compile, and reload the menu-bar widget with a single command:
+### Updating & Uninstalling Belkins Usage Panel
+
+Check your installed **Belkins Usage Panel** and runtime versions anytime:
 
 ```bash
-bswap update
-# or: belkins update
+bswap version          # e.g. Belkins Usage Panel v1.4.0 (runtime v1.3.0)
+bswap --version        # or: bswap -V
+bswap version --json   # structured JSON (never prints update notices on stderr)
 ```
 
-You can also trigger **🔄 Update Belkins Usage Bar** directly inside the interactive `bswap` TUI menu.
+Update the app, upgrade the underlying `claude-swap` runtime (resolving `uv`/`pipx` even under launchd's minimal `PATH` and automatically verifying/repairing `rumps` + `AppKit`), byte-compile, refresh `run.sh` / `~/.local/bin/{bswap,belkins}` / `0o600` LaunchAgent plist, clear `update_check.json`, and reload the menu-bar panel with a single command:
 
-Start manually in foreground: `./run.sh`
-Remove everything: `./uninstall.sh`
+```bash
+bswap update                # aliases: bswap upgrade, bswap self-update, belkins update
+bswap update --no-runtime   # skip runtime engine upgrade (alias: --skip-engine)
+bswap update --force        # reset git checkout or download release archive if diverged
+```
 
-## Belkins ⚡ Minimalist Luxury 6-Tab Menu Bar UI, Cyber-Forge & `bswap` CLI
+When a newer release is available, **Belkins Usage Panel** surfaces a single unified update prompt everywhere:
+- **Menu bar (`Hub`, `Settings` & secondary themes)**: a sleek `36pt` **Update Ready · Belkins Usage Panel vX.Y.Z** banner at the top of `Hub` (across all 4 Hub views) with a clickable **`Update ▸`** pill (click text to open release notes), a compact **Version & Update Row** (`Check` / `Update ▸`) and dynamic **`Update vX.Y.Z`** button in `Settings`, plus an `Update ready` footer row across Cards / Apple / Dense / Glance / Classic themes.
+- **CLI & TUI**: a concise Belkins Usage Panel update notice on `stderr` for normal commands (suppressed on `--json`/`-j`/`--raw`/`-h`/`--help`), friendly typo suggestions for mistyped commands (exit `2`, e.g. `bswap upgrage` → ``Did you mean `bswap upgrade` or `bswap update`?``), an update badge in the interactive `bswap` TUI HUD, and **🔄 Update Belkins Usage Panel (app + runtime + restart)** inside the TUI menu.
+- **Preview & opt-out**: preview the update banner and CLI notice locally with zero network or disk I/O via `BELKINS_MOCK_UPDATE_VERSION=1.5.0 bswap version`, or disable automatic update checks via `"update_check_enabled": false` in `settings.json`, **Settings → Engine & Updates**, or `BELKINS_UPDATE_CHECK=0`.
 
-`./install.sh` installs the unified **`bswap`** and **`belkins`** CLI commands into `~/.local/bin` and enables the default **`Belkins ⚡ (Companion & Party)`** Minimalist Luxury theme (adaptive Obsidian Dark `#111622` & Pearl Alabaster Light `#F5F6FA` surfaces, `#FF6B2C` Belkins Flame accents, `#D97757` Claude Terracotta, `#00C49A` Emerald Aqua, and crisp vector SF Symbols):
+- **Start manually in foreground:** `./run.sh`
+- **Remove panel (preserving credentials, `history.sqlite` & backups):** `bswap uninstall` (or `./uninstall.sh`)
+- **Full purge (also deletes credentials, history & backups):** `bswap uninstall --purge-data` (or `./uninstall.sh --purge-data`)
 
-### Interactive 6-Tab Menu Bar Architecture
+## Belkins ⚡ Minimalist Luxury 7-Tab Menu Bar UI, Antigravity `AGY`, Cyber-Forge & `bswap` CLI
+
+`./install.sh` installs the unified **`bswap`** and **`belkins`** CLI commands into `~/.local/bin` and enables the default **`Belkins ⚡ (Companion & Party)`** Minimalist Luxury theme (adaptive Obsidian Dark `#111622` & Pearl Alabaster Light `#F5F6FA` surfaces, `#FF6B2C` Belkins Flame accents, `#D97757` Claude Terracotta, `#00C49A` Emerald Aqua, Sapphire-Blue `#3B82F6` Antigravity accents, and crisp vector SF Symbols):
+
+### Interactive 7-Tab Menu Bar Architecture
 - **`Hub` (Minimalist Party Showcase & Telemetry)**:
+  - **Conditional Update Banner**: When a newer Belkins Usage Panel (or runtime) release is ready, a compact `36pt` **`Update Ready · Belkins Usage Panel vX.Y.Z`** banner appears at the top of `Hub` across all 4 Hub views with a one-click **`Update ▸`** pill (clicking the text opens the release notes). Hidden completely when up to date or disabled.
   - **Belkins Companion Hero & Slim Hero Mode**: Calm, minimalist companion showcase (`Belkins Prime  Lv.89`, `Apex Sovereign · ✦ 12.7K`, and an uninterrupted `178pt` gold XP bar) paired with a glowing hexagonal game medallion — or flip **`Slim Hero`** (`belkins_slim_hero`) in `Settings` to collapse the hero into an ultra-compact `38pt` single-line bar for small laptop screens.
-  - **Claude & Codex Party Cards**: Single-line header (`✦ Claude · 3/9` + `[⚡ Best]` + `[⚡ Auto 85% ▾]`), recessed active account showcase (`● podol` + `45% free` + `5.5pt` stamina gauge + concise window summary), up to 2 ready standby accounts (`● callowayrupert NEXT  100% free`), and a 1-line summary footer (`4 need re-login · +2 more  All ▸`).
+  - **Claude & Codex Party Cards + Antigravity Summary Strip**: Single-line header (`✦ Claude · 3/9` + `[⚡ Best]` + `[⚡ Auto 85% ▾]`), recessed active account showcase (`● podol` + `45% free` + `5.5pt` stamina gauge + concise window summary), up to 2 ready standby accounts (`● callowayrupert NEXT  100% free`), a 1-line summary footer (`4 need re-login · +2 more  All ▸`), and a compact `36pt` Antigravity & Gemini availability strip (shown across all 4 Hub views, clicking straight into `AGY`).
   - **Sleek Telemetry Strip**: Two single-line glass pills at the bottom of the Hub (`⚡ Today  $388` and `✦ 30d  $58.1K`).
-  - **4 Switchable Hub View Styles**: Switch anytime in `Settings` between **`Luxury`** (Minimalist Party Showcase, default), **`Detailed`** (Full Party Roster), **`Bento`** (2-Column Game Deck), and **`Studio`** (Clean Gauge Rings).
+  - **4 Switchable Hub View Styles**: Switch anytime in `Settings` between **`Luxury`** (`luxury`, Minimalist Party Showcase, default), **`Full Party`** (`detailed`, Full Party Roster), **`2×2 Bento`** (`bento`, 2-Column Game Deck), and **`CleanMac`** (`cleanmymac`, Clean Gauge Rings).
 - **`Claude` & `Codex` Full Party Tabs**:
   - **Recessed Active Account Panel**: Shows `● active`, plan badge, `45% free`, and individual `luxury_bar` tracks for `5h`, `7d`, and `Fable` / `Weekly` windows with concise reset times (`↺ 10:20`, `↺ Sat`).
-  - **Single-Line `30pt` Standby Rows & Perishable-Quota Harvester**: Click **any** standby Claude or Codex account row to switch immediately, click **`[⚡ Best]`** to pick the optimal seat (prioritizing same-organization affinity to preserve thinking blocks and harvesting capacity from seats whose weekly reset is < 48 hours away), or click `⏸` / `▶ Enable` to pause/resume a slot.
-  - **Collapsed Re-Login Banner**: Multiple expired slots collapse into a single actionable line (`4 need re-login · main, dmitry, sm +1  [bswap add]`).
-  - **Active Sessions Card & Turn-Boundary Guard (`Claude` tab)**: Displays running Claude Code CLI processes (verified against PID reuse) grouped by workspace name, flags **`⚠ ORG SHIFTED`** sessions with one-click **`[Restore #N]`** and **`[Pin #N]`** remedies, and pairs **`[🛡️ Guard ON]`** with automatic **idle turn-boundary handoff** — holding mid-turn switches while sessions are busy and executing the queued switch as soon as all sessions go idle.
+  - **Single-Line `30pt` Standby Rows, Perishable-Quota Harvester & `claude-swap v1.2/v1.3` Badges**: Click **any** standby Claude or Codex account row to switch immediately, click **`[⚡ Best]`** to pick the optimal seat (prioritizing same-organization affinity to preserve thinking blocks and harvesting capacity from seats whose weekly reset is < 48 hours away), or click `⏸` / `▶ Enable` to pause/resume a slot. Claude rows also surface `P<tier>` priority badges (`bswap priority`), `LAPSED` subscription pills, and `re-login in Xd/Xh` (`<= 7d`) expiry hints (including across secondary Cards, Apple, and Dense themes).
+  - **Per-Slot Clickable Attention Parity & Non-Disruptive `v1.3` Login**: Dedicated `Claude` and `Codex` tabs render per-slot / per-account clickable attention rows (kept compact on `Hub`): clicking a Claude attention row launches non-disruptive scratch-profile **`bswap login <slot>`** via a `0o700` self-deleting launcher when `claude-swap v1.3+` (`claude_swap.signin`) is installed (falling back to `claude login && bswap add` on `< 1.3`), while clicking a Codex attention row triggers a Codex browser login & auto-adopt flow (`codex_new_login`).
+  - **Active Sessions Card & Turn-Boundary Guard (`Claude` tab)**: Displays running Claude Code CLI processes (verified against PID reuse) grouped by workspace name, flags **`⚠ ORG SHIFTED`** sessions (high-contrast AA critical badge) with one-click **`[Restore #N]`** and **`[Pin #N]`** remedies, and pairs **`[🛡️ Guard ON]`** with automatic **idle turn-boundary handoff** — holding mid-turn switches while sessions are busy (up to `90s` hold cap, `91.5%`/`88%` proactive buffer) and executing the queued switch as soon as all sessions go idle.
+- **`AGY` Tab (Antigravity & Gemini Models Availability)**:
+  - **Surfaces, Activity & GCP Health**: Fixed-height status strip showing installed Antigravity App/IDE/CLI versions, 24h local activity, live GCP Gemini operational health, plan tier (`Auto` / `Free` / `Pro` / `Ultra` / `Enterprise`), and probe mode (`Catalog`, `Live API`, `Live API+CLI`, `CLI Live`, or `StatusLine`).
+  - **Quota Buckets & Date-Aware Model Matrix**: Renders live CLI `statusLine` quota gauges when hooked (`bswap agy hook`), a compact model availability table with **`Gemini`** and **`All + Partner`** sub-tabs plus date-aware sunset/retirement pills (`Sunsetting today`, `Retired Nov 30`), and quick actions (`Open App`, `Refresh`, `Copy Key Cmd`, `Copy Hook Cmd`).
 - **`Evo` Tab (Boss Raid Arena, Daily Supply Crate, 8 Cyber-Forms & 14 Trophies)**:
   - **Boss Raid Arena**: Recessed glass inner panel with a `luxury_bar` Boss HP gauge. Click directly in the menu to strike Raid Bosses (`HTTP-429 Golem`, `Context Leviathan`, `Latency Archlich`, `Quota Behemoth`, `Null Singularity`) using your Companion's **ATK & Crit** to loot **SparkCoins (`✦ CR`)** and **Bonus XP**!
   - **Daily Supply Crate (`🎁 Daily Supply Crate · Day N Streak`)**: Claimable once per calendar day directly inside `Evo` (or via `bswap claim`) for `+150..300 ✦ CR` and `+15,000..45,000 XP` scaling with your consecutive daily streak!
@@ -115,44 +152,70 @@ Remove everything: `./uninstall.sh`
 - **`Vault` Tab (12-Item Belkins Spark Vault)**:
   - **`⚔️ Relics & Lab`**: `Cool-Down Cell`, repeatable `Overclock Serum` (`+60K XP & +20 ATK` per serum), `Deal Closer Visor`, `Plasma Token Blade`, `Sovereign Crown`, and `Prismatic Core` (mutates your Companion into its ★ Prismatic gold/violet/cyan palette!).
   - **`🎨 Skins & Bots`**: `Solar Forge Pad`, `Emerald Grove Pad`, `Void Nebula Pad`, `Cyber Halo Aura`, `Mini-Drone Sidekick`, and `Cyber Arcade UI Skin` (reskins all menu cards into a Gold Arcade Console!).
-- **`Settings` Tab (Minimalist Control Studio with `✓` Active State Pills)**:
-  - **Live Menu-Bar Preview Strip**: Shows a real-time preview of your macOS menu-bar status item (`LIVE MENU BAR` + active icon + live rendered title text) and confirms every setting toggle immediately in the header.
-  - **`HUB VIEW` & `SLIM HERO`**: 4-segment picker (`Luxury ✓`, `Detailed`, `Bento`, `Studio`) plus `Slim Hero` toggle (`belkins_slim_hero`).
-  - **`THEME`**: 5-segment picker (`Belkins ⚡ ✓`, `Cards`, `Apple`, `Dense`, `Classic`).
-  - **`HEADER ICON`**: 6-segment picker (`Game` controller default, `Bolt`, `Crown`, `Flame`, `Bars`, `None`).
-  - **`HEADER PRESET` & `HEADER STATS`**: 4 layout presets (`Custom`, `Full Info`, `Companion`, `Compact`) + `4×2` toggle grid (`Alias`, `5h %`, `7d %`, `Codex`, `$ Cost`, `Tokens`, `Lv/Form`, `Boss HP`) with explicit `✓` active indicators and `ON` / `OFF` badges.
-  - **`AUTO-SWITCH`, `ALERTS & POLLING`, `MODULES`, `TOOLS`**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `Codex Live`, `Cost Track`, `Idle Anim`, and auto-dismissing `Update App`, `Web Dashboard`, and `Export CSV` buttons.
+- **`Settings` Tab (Compact 2-Sub-Tab Control Center: `Display` | `Engine & Updates`)**:
+  - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`) + `Slim Hero` toggle (`belkins_slim_hero`), **`THEME`** 5-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller default, `Bolt`, `Crown`, `Flame`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
+  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.4.0` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
 
 ### `bswap` / `belkins` Interactive TUI & CLI Reference
+
+Every mutating `bswap` command delivers a race-free `SIGUSR1` live wake (`.widget_wake.json` + `flock`-verified `widget.lock`) so the running menu bar repaints in **< 250 ms** without polling or restarting.
+
 ```bash
-bswap                       # Launch interactive arrow-key TUI (Switch, Watch, Spark Vault, Boss Raid)
-bswap update                # Pull latest Belkins Usage Bar from GitHub & restart menu-bar agent
+bswap                       # Launch interactive Mission Control TUI (Fleet, Panel & Policy, Vault, Boss Raid; hotkeys c/a/d/p)
+bswap status [--json]       # Unified Claude + Codex + Reset Radar + Antigravity + Panel & Policy status
+bswap bar [status|on|off|restart|reload|refresh|logs|open|check-update]
+                            # Native Belkins Usage Panel LaunchAgent & live <250ms wake controller (no external scripts)
+bswap dashboard [--no-open] [--path <file>]
+                            # Regenerate fresh offline Belkins Usage Panel — Command Center HTML & open in browser
+bswap update [--force] [--no-runtime]
+                            # Pull latest Belkins Usage Panel, upgrade runtime engine, refresh launchers/plist & reload
+bswap version [--json]      # Show Belkins Usage Panel & runtime version (aliases: --version, -V)
 bswap claim                 # Claim your Daily Supply Crate (+150..300 CR & +15K..45K XP)
-bswap status                # Print Companion HUD + Claude & Codex fleet status in terminal
-bswap resets [--json]       # Show unified Claude & Codex Fleet Reset Radar, banked reset credits & advisor
-bswap watch                 # Launch live multi-account Watch monitor in TUI
+bswap resets [--json]       # Unified Claude, Codex & Antigravity Fleet Reset Radar, banked credits & advisor
+bswap agy [status|models|key|hook] [--all] [--plan auto|free|pro|ultra|enterprise] [--live] [--json]
+                            # Inspect Antigravity & Gemini Models availability, configure 0o600 API key, or print CLI statusLine hook
+bswap codex [list|status|switch|login|add|enable|disable|alias|adopt|best|probe|probe-refresh|link]
+                            # First-class Codex fleet manager (atomic switch, browser login & auto-adopt, enable/disable, alias, probe, best, link)
+bswap watch                 # Launch live multi-account Watch monitor in TUI (Claude + Codex + AGY)
 bswap roi [monthly_usd]     # Print 30d notional API value, subscription ROI multiple & cache savings
 bswap shim [on|off|status]  # Install/remove optional shell wrapper routing `claude` -> `bswap claude`
-bswap threshold [5h] [wk]   # View or set 5h and weekly/Fable proactive auto-switch thresholds
+bswap threshold [5h] [wk]   # View or set 5h (40..99 on v1.3+, 50..99 older) & weekly/Fable (50..99) auto-switch thresholds
 bswap model [all|Fable|off] # Configure per-model weekly auto-switch limits (default: `all`)
-bswap strategy <best|consume-first> # Set claude-swap rotation strategy
+bswap strategy [best|weekly-first|consume-first|priority-consume-first]
+                            # View or set claude-swap v1.2+ rotation strategy (honors settings.local.json)
+bswap priority [slot] [0..1000|--unset]
+                            # View or set per-slot drain priority tiers (for `priority-consume-first`, alias: `bswap prio`)
 bswap evo                   # 8-Stage Cyber-Forms, Boss Raid status & 14 Hall of Fame Trophies
 bswap raid [strikes]        # Attack the active Raid Boss for SparkCoins & Bonus XP (e.g. bswap raid 3)
 bswap morph <1..8|auto>     # Morph your active Companion into any unlocked Cyber-Form
 bswap vault                 # Open the 12-item Belkins Spark Vault in terminal (alias: bswap shop)
 bswap buy <item>            # Buy, equip, or inject a relic (e.g. bswap buy serum, blade, core, arcade)
 bswap <slot|alias>          # Switch active Claude account to slot number or alias
-bswap best                  # Switch to the healthiest Fable-safe Claude account (same-org + perishable-quota aware)
-bswap doctor [--fix]        # Diagnose & auto-heal Fable auto-switch policy, seats, latched sessions & LaunchAgent
+bswap login [slot]          # Sign in to a Claude account in an isolated profile without switching active login (v1.3+)
+bswap best [--dry-run]      # Switch to the healthiest Fable-safe Claude account (same-org + perishable-quota aware)
+bswap doctor [--fix] [--json] [--strict]
+                            # Self-heal LaunchAgent/plist 0600, rival actors, 0600 state/key perms, temp orphans, Codex/AGY/Fable policy & runtime
+bswap capacity [sessions|tools|why] [--json]
+                            # How full this Mac is, who holds the memory & how many more Claude Code sessions fit (aliases: cap, machine)
+bswap capacity orphans [--json]
+                            # Developer processes nobody is waiting for any more, each with its token (alias: leftovers)
+bswap worktrees [--json] [--wait SECONDS] [--all]
+                            # Git worktrees by what could be lost first, then which may go to the Trash
+bswap worktrees why <token> # Every rule for the Trash with its outcome for one folder, read now
+bswap worktrees trash <token>
+                            # Move one folder every rule allows to the Trash: says what and why, asks [y/N], no --yes
+bswap capacity stop <token> [--force] [--yes]
+                            # Stop one leftover by its token: says what it is and why, asks [y/N], wakes the panel
 bswap fable-guard [on|off|status] # Inspect or toggle Fable Guard (skip non-Fable Team/Pro seats)
-bswap claude [slot] [args]  # Launch Claude Code pinned to its owning Fable-safe slot (prevents cross-org thinking drops)
+bswap claude [--no-share-history] [slot] [args]
+                            # Launch Claude Code pinned to its owning Fable-safe slot (`--share-history` default; opt out with `--no-share-history`)
 bswap unpin [dir]           # Remove directory-to-slot workspace pin for [dir] (default: cwd)
 bswap sessions              # Inspect active Claude Code sessions, org owners & Preserved-Thinking health
 bswap fix-thinking          # Auto-align active account to session org owners, pin workspaces & tune thresholds
-bswap codex switch <alias>  # Safely switch active Codex account (syncs rotated tokens & backs up untracked)
-bswap codex list            # List tracked Codex accounts and active login
-bswap dashboard             # Open the local Belkins HTML Usage & Companion Dashboard
-bswap bar [restart|status]  # Control the Belkins menu-bar LaunchAgent
+bswap completions [zsh|bash|fish]
+                            # Emit shell completions (e.g. `eval "$(bswap completions zsh)"`)
+bswap uninstall [--purge-data]
+                            # Uninstall LaunchAgent, venv, launchers & caches (preserves credentials/history/backups unless `--purge-data`)
 ```
 
 ## Reading the menu
@@ -166,7 +229,7 @@ The dropdown opens on two cards that answer the questions you open it for:
   counts the slots that need you.
 * **Codex** — the login `~/.codex` is using, its weekly figure (or `⚠ relogin`
   instead of a figure it cannot vouch for), then `best:` (the same account
-  `codex_accounts best` prints), the fleet count, the next reset and any reset
+  `bswap codex best` prints), the fleet count, the next reset and any reset
   credits. A reset credit you can use **now** is the one green line in the menu.
 
 Below them: **Needs attention** (every slot or login waiting on you, with the
@@ -178,7 +241,7 @@ tools. Every reset reads the same way everywhere: `↺ 14:50` today, `↺ Thu
 bars are one submenu away (**All Claude bars ▸**, **All Codex bars ▸**).
 
 **Settings ▸ Theme** (`menu_theme`) picks how the dropdown is drawn:
-**Belkins ⚡ (Companion & Party)** (default: Minimalist Luxury Companion Hero, Claude & Codex Party Showcase with 4 switchable Hub views, Boss Raid Arena, 14-Trophy Hall of Fame, Spark Vault `✦ CR`, and **6 interactive in-menu tabs** — `Hub`, `Claude`, `Codex`, `Evo`, `Vault`, and `Settings`), **Cards** (one rounded panel per provider, the active account large,
+**Belkins ⚡ (Companion & Party)** (default: Minimalist Luxury Companion Hero, Claude & Codex Party Showcase with 4 switchable Hub views, Antigravity & Gemini Models Availability (`AGY`), Boss Raid Arena, 14-Trophy Hall of Fame, Spark Vault `✦ CR`, and **7 interactive in-menu tabs** — `Hub`, `Claude`, `Codex`, `AGY`, `Evo`, `Vault`, and `Settings`), **Cards** (one rounded panel per provider, the active account large,
 the others one line each), **Apple** (the
 language of Control Center: hero lines, section headers, symbols, two-line
 rows), **Dense** (every account on one aligned line; the shortest menu), or the
@@ -221,11 +284,11 @@ Accounts block shows more than the bars:
   reads `⚠ relogin · last seen 3d ago` or `⚠ 403`, and the full remedy is in
   the alert line at the top. A slot whose usage has been refused three times
   or more says why and what to run: `usage forbidden (HTTP 403) since <day> ·
-  <n> failed polls — … log in as <email> and run cswap add, or cswap remove
-  <slot> to stop polling`. A slot held in upstream's `429` backoff with no good
+  <n> failed polls — … log in as <email> and run bswap login <slot> / bswap add,
+  or bswap remove <slot> to stop polling`. A slot held in upstream's `429` backoff with no good
   fetch for a day or more says so too: `usage refused for N days since <day>
   (last error HTTP 429, upstream backoff)`, with `⚠ 429` in the title.
-* **A `cswap disable`d slot is marked `disabled`**, sorts last in **Switch
+* **A `bswap disable`d slot is marked `disabled`**, sorts last in **Switch
   account** with `(disabled)`, and is never counted as room.
 * **Account flips are named.** A running Claude Code session that rewrites
   `~/.claude.json` behind claude-swap's back is a *ghost flip*; three in an
@@ -233,7 +296,7 @@ Accounts block shows more than the bars:
   the remedies. A switch that was reverted before the next pass says so
   (`switch →2 reverted to 1`); when claude-swap's log shows no revert, it is a
   ghost flip (`switch →2 reverted: ~/.claude.json rewritten to …`) and counts
-  toward a login fight. A plain `cswap switch` or a single ghost flip to a
+  toward a login fight. A plain `bswap switch` or a single ghost flip to a
   healthy slot no longer badges the title. The newest switch is shown inline,
   and the rest are under a **Recent switches** submenu.
 * **The title follows the window auto-switch actually decides on.** If that is
@@ -252,45 +315,32 @@ carry no account id, so the figure describes whichever login wrote them — fine
 for one account, useless for several (and two ChatGPT workspaces under one email
 are two accounts).
 
-If you run more than one Codex login, the widget can show **one row per
+If you run more than one Codex login, the panel can show **one row per
 account**, all of them live, with the login the CLI is currently using marked
-`· active`. It is **display only** — the widget never switches your Codex login,
-and never writes to `~/.codex`.
+`· active`. **Passive polling is strictly read-only on `~/.codex`** — the panel
+never writes to `~/.codex/auth.json` unless you explicitly switch via
+`bswap codex switch <alias>` (or click a standby Codex account in the menu) or
+opt in to proactive switching (`codex_autoswitch_enabled`, off by default).
 
-This is the one feature that makes a network request, so it is **off by
-default**. Turning it on takes one login per account:
-
-```bash
-cd ~/.claude/cc-usage-widget                      # your install directory
-
-# 1. Log in once per account, each into its own CODEX_HOME. The directory
-#    must exist first: codex refuses a CODEX_HOME it cannot find.
-#    The browser flow shows a workspace picker — pick a different workspace
-#    each time if two of your accounts share an email.
-mkdir -p -m 700 codex-accounts/new-1 codex-accounts/new-2
-CODEX_HOME=$PWD/codex-accounts/new-1 codex login
-CODEX_HOME=$PWD/codex-accounts/new-2 codex login
-
-# 2. Adopt them. Offline: reads each token's own claims, renames the directory
-#    to the account id, fixes permissions, registers it. No network request.
-#    PY is the interpreter install.sh chose - the one named inside ./run.sh.
-PY=$(sed -n 's/.*exec "\(.*\)" -m cc_usage_widget.*/\1/p' run.sh)
-"$PY" -m cc_usage_widget.codex_accounts adopt
-
-# 3. Name them, then switch the feature on.
-open codex_accounts.json      # set "alias" per account: "work", "personal", …
-```
-
-Then in the menu: **Settings ▸ Codex accounts** — tick the accounts you want,
-and turn on the live quota. Useful checks:
+Live per-account polling makes authenticated quota requests, so it is **off by
+default** (see [Privacy](#privacy) for every public and opt-in network path).
+Turning it on takes one login per account via `bswap codex`:
 
 ```bash
-"$PY" -m cc_usage_widget.codex_accounts list   # registry + which login ~/.codex holds
-"$PY" -m cc_usage_widget.codex_accounts probe work   # one request, raw numbers
+# 1. Log in once per account (opens browser workspace picker & auto-adopts into codex-accounts/)
+bswap codex login             # or: bswap codex add (pick a different workspace per account)
+
+# Or adopt manually created codex-accounts/new-*/auth.json logins offline:
+bswap codex adopt
+
+# 2. Rename, enable/disable, inspect, or probe your tracked Codex accounts
+bswap codex list              # registry + which login ~/.codex currently holds
+bswap codex alias <old> <new> # set a clean alias ("work", "personal", …)
+bswap codex enable <alias>    # or: bswap codex disable <alias>
+bswap codex probe <alias>     # one live usage request, raw numbers
 ```
 
-Each command runs in its own process, so none of them interferes with the
-running widget.
+Then enable **Codex Live** in **Settings → Engine & Updates** (or **Settings ▸ Codex accounts** in classic menus). Every `bswap codex` command runs in its own process and wakes the running panel immediately via `SIGUSR1`.
 
 What to expect:
 
@@ -327,18 +377,17 @@ account you clicked — two of these accounts can share an email, and the adopt
 step files the login under whichever account it really is. The script deletes
 itself when it succeeds.
 
-Closed the Terminal before it finished? The widget adopts any finished
+Closed the Terminal before it finished? The panel adopts any finished
 `new-*/auth.json` on its next poll (after a 30 s settle, so it never moves a
 file `codex login` is still writing). `codex` is looked up on `PATH`, then
 `/usr/local/bin`, `/opt/homebrew/bin`, and the ChatGPT app's own copy — the
 LaunchAgent has no `/usr/local/bin` on its `PATH`. By hand:
 
 ```bash
-"$PY" -m cc_usage_widget.codex_login adopt --replace
+bswap codex adopt --replace
 ```
 
-Plain `adopt` (either module) still refuses an account that is already
-tracked; only `--replace` swaps a login in.
+Plain `bswap codex adopt` still refuses an account that is already tracked; only `--replace` swaps a fresh login into an existing account home.
 
 <!-- The old anchor, kept so links from before 2026-09-25 still land here. -->
 <a id="refreshing-tokens-off-by-default"></a>
@@ -401,7 +450,7 @@ And the grant itself stays narrow:
 To see one refresh happen end to end, on an account you choose:
 
 ```bash
-"$PY" -m cc_usage_widget.codex_accounts probe-refresh gmail
+bswap codex probe-refresh gmail
 ```
 
 That performs **one** refresh on that account, writes the rotated tokens into
@@ -430,6 +479,7 @@ It notifies on:
 | a Codex **reset credit** becoming usable | `Codex reset available · vlad: 1 reset credit usable now — weekly 87%` |
 | **all accounts exhausted** or an **unmanaged login** blocking auto-switch | standing alert verdict (`all accounts exhausted · soonest …` / `… isn't in the pool`) |
 | **Use-It-Or-Lose-It** (`expiring_quota_alert_enabled`, off by default) | a weekly window resetting within 12 h with ≥ 40 % unused capacity |
+| **Belkins Usage Panel update ready** (`update_check_enabled`, once per release; skipped for `BELKINS_MOCK_UPDATE_VERSION` previews) | `Belkins Usage Panel vX.Y.Z ready · New version available · Run bswap update or click Update in Belkins Usage Panel` |
 
 Once per transition, not once per tick: a standing condition notifies once and
 is only re-armed when it stops being true, so an account that sits at 100 % for
@@ -446,16 +496,17 @@ lives in `settings.json` as `notification_threshold_pct` (50–100).
 
 ### Telegram (optional)
 
-Off until you configure it, and it is the only thing here that touches the
-network. The bot token is read from an **environment variable**, never from the
-command line, so it cannot land in your shell history or in `ps`:
+Off until you configure it (one of the four opt-in credentialed network paths
+listed under [Privacy](#privacy)). The bot token is read from an **environment
+variable**, never from the command line, so it cannot land in your shell history
+or in `ps`:
 
 ```bash
 cd ~/.claude/cc-usage-widget                      # your install directory
 export TELEGRAM_BOT_TOKEN='…'                     # from @BotFather
 
-# PY is the interpreter install.sh chose - the one named inside ./run.sh.
-PY=$(sed -n 's/.*exec "\(.*\)" -m cc_usage_widget.*/\1/p' run.sh)
+# PY is the interpreter install.sh chose — extracted safely from ./run.sh
+PY=$(sed -n 's/^PY=//p' run.sh | head -n 1 | sed "s/^['\"]//;s/['\"]$//")
 "$PY" -m cc_usage_widget.notify setup \
     --telegram-token-from-env TELEGRAM_BOT_TOKEN \
     --chat-id 123456789
@@ -514,13 +565,13 @@ now: menu bar full` — so the next start tries the full title again.
 
 ## Run Codex on the best account
 
-With several logins tracked, the widget can tell you which one to start the
-next session on. It is a read of the widget's own sidecar — no network request,
-no switching, and nothing written to `~/.codex`:
+With several logins tracked, `bswap codex best` can tell you which isolated
+`CODEX_HOME` to start the next session on. It reads the local sidecar — no
+network request, no switching, and nothing written to `~/.codex`:
 
 ```bash
-"$PY" -m cc_usage_widget.codex_accounts best          # prints a CODEX_HOME path
-"$PY" -m cc_usage_widget.codex_accounts best --json   # + alias, weekly %, reset
+bswap codex best          # prints a CODEX_HOME path
+bswap codex best --json   # + alias, weekly %, reset
 ```
 
 It picks the enabled account with the lowest weekly usage that still has room,
@@ -529,50 +580,419 @@ every account is capped it picks the one whose window reopens first. When
 nothing is usable it prints one line saying why and **exits 2**.
 
 The per-account homes hold only `auth.json`, so a session started in one sees
-none of your configuration. `link` mirrors it in, and it does so two different
-ways on purpose:
+none of your configuration. `bswap codex link` mirrors it in, and it does so
+two different ways on purpose:
 
 ```bash
-"$PY" -m cc_usage_widget.codex_accounts link
+bswap codex link
 #   copied once:  config.toml, memories        (Codex writes to these)
 #   symlinked:    AGENTS.md, skills, plugins, agents, rules
 ```
 
 **The names Codex writes to are copied, never symlinked.** A symlink at
-`config.toml` would send the next `codex config set` inside that session
-straight through into `~/.codex` — the one thing this widget promises never to
-do — by a write the widget does not make and could not log. Copied, each
-account gets its own model, approval mode and memories, and `~/.codex` stays a
-file this program only ever reads. The copy happens once: a `config.toml` you
-have since edited in an account home is that account's configuration and a
-later `link` leaves it alone. A home still carrying a write-through symlink
-from an earlier version is converted to a copy of the same file.
+`config.toml` would send the next `codex config set` inside an isolated session
+straight through into `~/.codex` — by a write the panel did not make and could
+not log. Copied, each isolated account home gets its own model, approval mode,
+and memories while `~/.codex` remains untouched by passive polling or `link`.
+The copy happens once: a `config.toml` you have since edited in an account home
+is that account's configuration and a later `bswap codex link` leaves it alone.
+A home still carrying a write-through symlink from an earlier version is
+converted to a copy of the same file.
 
 Everything else is linked, only when the name exists under `~/.codex`, never
 overwriting anything already there — so an edit to a skill or a rule reaches
-every account at once. `--unlink` removes exactly the links it made; the copies
-are the home's own files and stay.
+every account at once. `bswap codex link --unlink` removes exactly the links it
+made; the copies are the home's own files and stay.
 
 Then put this in your shell profile:
 
 ```bash
 codexb() {
   local h
-  h=$(python -m cc_usage_widget.codex_accounts best) || return $?
+  h=$(bswap codex best) || return $?
   CODEX_HOME="$h" codex "$@"
 }
 ```
 
-Note on multi-home indexing: **Codex writes under the `CODEX_HOME` you give it**
+Note on multi-home indexing & switching: **Codex writes under the `CODEX_HOME` you give it**
 — sessions, history and logs land in that account's directory, not in `~/.codex`.
-The widget's indexers automatically discover and scan `codex-accounts/*/sessions`
+The panel's indexers automatically discover and scan `codex-accounts/*/sessions`
 (plus `CODEX_HOME` when set) alongside `~/.codex/sessions`, as well as
 `claude-swap` per-account profile directories alongside `~/.claude/projects`, so
-both quota rows and cost rollups stay accurate across every isolated home. You
-can also switch `~/.codex/auth.json` safely via `bswap codex switch <alias>` (or
-opt in to proactive switching via `codex_autoswitch_enabled`), which syncs any
-CLI-rotated token back into `codex-accounts/<id>/auth.json` and backs up
-untracked logins before replacing `~/.codex/auth.json`.
+both quota rows and cost rollups stay accurate across every isolated home. If you
+prefer switching `~/.codex/auth.json` directly instead of per-shell `CODEX_HOME`,
+run `bswap codex switch <alias>` (or opt in to proactive switching via
+`codex_autoswitch_enabled`), which runs under an exclusive lock, syncs any
+CLI-rotated token back into `codex-accounts/<id>/auth.json`, and backs up
+untracked logins before atomically replacing `~/.codex/auth.json`.
+
+## Capacity: how full this Mac is
+
+Capacity answers "can I start another Claude Code session?" with one figure, and
+shows who holds the memory when the answer is no. The idea comes from the Belkins
+CTO's "Claude Code capacity" SwiftBar plugin; the design record is
+`SPEC-CAPACITY.md` in the repository.
+
+```bash
+bswap capacity            # "Start another: ...", headline, machine, sessions, sessions by footprint, AI tools,
+                          #   other heavy apps, busiest, runaways
+bswap capacity sessions   # one row per live session (name, account, spend today, memory, state), then every
+                          #   session by the footprint of its whole process tree
+bswap capacity tools      # AI tools (Claude desktop app, ChatGPT / Codex, Antigravity, Cursor, local models,
+                          #   the container VM) and any other app whose tree holds 1 GB or more
+bswap capacity why        # the headroom figure taken apart, line by line, so you can redo the sum
+bswap capacity --json     # the same as JSON with stable keys (listed in `bswap capacity --help`); sizes in bytes;
+                          #   the last key, "control", is the start-another answer and the session rows
+bswap capacity orphans    # every leftover developer process with its token (alias: leftovers; --json too)
+bswap capacity stop <token> [--force] [--yes]
+                          # stop one leftover by its token, after it says what and why and asks
+```
+
+The headline reads like `+4 · calm · 18.3 GB already in swap; room for 4 more
+sessions of about 550 MB.`: how many more sessions fit, the state, and one
+sentence that says why. The figure is
+
+```
+available = free + purgeable + file-backed pages
+headroom  = floor((available - capacity_reserve_gb) / median session), never below 0
+```
+
+with a reserve of 4 GB by default and the median footprint of the live
+interactive sessions (550 MB when none is running to measure). Inactive pages
+are not counted: most of them can only be freed by compressing or swapping, which
+is how a Mac with gigabytes in swap could still look roomy. Every memory figure is
+the physical *footprint* (Activity Monitor's Memory column), not the `ps` resident
+size, which leaves out compressed and swapped pages. A footprint counts a
+compressed page at its size before compression, so "memory wanted" can be larger
+than your RAM.
+
+In the menu the figure shown is the lowest reading of the last three minutes
+(180 s), so it falls at once and rises only after three minutes of room instead
+of jumping with every gigabyte the system moves. A command has no history:
+`bswap capacity` shows its own reading, which can be higher than the panel's
+figure at the same moment, and `--json` carries both names (`headroom` and
+`headroom_now`, the same number there).
+
+**Can I start another?** The panel joins everything it knows about each live
+session (its account, today's spend, its memory, its state) into one model, and
+gives one answer, in one sentence that every surface prints the same way:
+
+* **yes**: `Start another: yes, room for 4 · main 5h 42%`. The number is always
+  the machine's: sessions of the median size that still fit in memory. Quota is a
+  gate, not a count, and no figure is ever added up across accounts.
+* **tight**: it fits, but something is close: memory pressure is high, only a
+  few more fit, the Mac is running hot or the CPU is saturated, or the default
+  login is full and auto-switch is off (switch first).
+* **no**: memory is critical, the Mac is swapping, there is no free memory for one
+  more, or no account has room (with the time the next one opens).
+* **unknown**: the machine was not read (Capacity off, a failed reading, or a
+  reading older than three of its intervals) or nothing is known about the
+  accounts. Unknown is never shown as yes.
+
+A session row shows five things: the name (or its folder's name), the account it
+is on (`#2`), what it spent today with its agents, the memory of its whole process
+tree, and its state: `waiting` with how long, `working`, `background` (busy for
+more than five minutes, often a background shell), `shell`, `idle`, `at a limit`
+or `out of credits`. Durations move in steps (`<5m`, `5m+`, `15m+`, `30m+`, then
+hours up to 48, then days), so a row does not change every second. A dash (`—`)
+is a figure that was not read: memory when Capacity has no current reading or the
+process did not match, spend when the session has no row in today's store yet (or
+the store is off), a state when the session reported none. A dash is never a zero.
+Sessions stopped at a limit or out of credits sort first, then the waiting ones
+(longest first), then the largest. Helper sessions that another tool
+starts are not rows: they are one line with their count and memory, and their spend
+is not recorded. No session row offers a stop or any other action on a session.
+
+The default Belkins layout has a **Mac** tab, second after the Hub: the answer
+with its figure and state, one line about the machine (a click opens Activity
+Monitor), the largest holders, the session rows (everything else about a session
+is in its tooltip), and the leftovers with their Stop. Glance, Classic and the
+`Mac` submenu of the Apple, Dense and Cards layouts list the same rows under the
+same sentence.
+
+**The figure in the title** is off by default. Turn on *Room for another session
+(+4)* among the title switches and the title ends with `+4` after the Antigravity
+chip: quiet when the answer is yes, in the warning colour when it is tight, in the
+critical colour when it is no, and `mem!` when memory is critical. While the
+machine half is unknown the title shows nothing at all, never an old figure, and
+shortening a long title never cuts or drops it.
+
+From a terminal, `bswap capacity` opens with the same sentence and `bswap capacity
+sessions` prints the rows in columns. The command reads the machine and today's
+spend itself, but not the accounts' quota (only the running panel keeps that
+current), so it answers for the machine alone and says so: `by memory alone, yes, room for N ·
+accounts not read`. The verdict in its JSON stays `unknown`, with the two halves beside it
+(`machine`, `quota`). `bswap capacity --json` gains one key at the end, `control`
+(schema `bswap.control/1`): the verdict, the number, the reasons and the sentence,
+and one entry per session; every key it had before is unchanged. In `bswap doctor
+--json` a session that reported no status now has an empty status instead of
+`idle`.
+
+**Leftovers.** A leftover is a developer process (a runtime such as `node` or
+`python3`, a build or test tool) whose starter is gone, so
+launchd is now its parent, and that nobody is waiting for any more: the `vitest`
+worker of a session you closed, a dev server in a folder you deleted. Each row
+says what it is (a label such as `node vitest`), how much its whole tree holds,
+and why the panel thinks so, in one of four classes:
+
+* **left behind** (`proven`): the running panel saw it inside a Claude Code
+  session's process tree on one pass and that session's root gone on the next;
+  the row reads `left by <session>, which ended HH:MM`.
+* **likely left behind** (`likely`): started from an interactive session, at
+  least 10 minutes old, and its folder has been deleted (`folder deleted`), or it
+  runs inside an agent worktree or a trashed folder.
+* **big**: started from an interactive session or of unknown origin, and its
+  tree holds 1 GB or more. It is flagged at once, with no age wait.
+* **detached** (`listed`): anything else that passes the checks below; the row
+  reads `detached from <session>, <age>` when the panel saw it leave a session
+  that was still running (detached on purpose, so never *left behind*),
+  `detached, <age>` when it was started from an interactive session, and
+  `origin unknown` otherwise. Only this class is left out of the alerts: it
+  appears in the full list and in `bswap capacity orphans`.
+
+Some processes have launchd as their parent on purpose, and these are never
+offered, whatever their size: another user's process, the system itself, this
+panel and anything it started or that started it, a live Claude Code session, a
+launchd job, a process that still holds a terminal, a shared helper built to
+outlive its starter (a Gradle or Kotlin daemon, Bazel and Buck servers,
+`watchman`, `sccache`, `tmux`, `screen`, `caffeinate`, `ollama`, the container
+runtimes), an app's own main program, anything whose parent is still
+running, and any tree with something still in use under it (a live Claude Code
+session, a process on a terminal, a shared helper): a Force stop ends the whole
+tree, so such a tree is not offered at all. A fact that could not be read (a folder the panel may not look into, an
+origin with no answer) counts as unknown, and unknown is never evidence for
+stopping anything.
+
+**Stop** asks the process to quit (`SIGTERM` to that one process) and forces
+nothing; a runtime closes its own children. If it is still running five seconds
+later the row offers **Force stop**, a second, separately confirmed action that
+ends it and its children at once (`SIGKILL`, the children first): unsaved work in
+them is lost. Every stop is asked first, and the process is read again at the
+moment of the signal and refused if it is not the same process (a process number
+alone can belong to another program by then) or no longer a leftover. A stop
+that is refused or fails after you said yes is told once in the menu's problem
+lines, with the label and the reason. The panel logs every stop with the label,
+the evidence and the outcome, and one more line with the label alone when a stop
+was sent (as it does when you answer no), never an argument list or a path.
+
+From a terminal, `bswap capacity orphans` lists every leftover with a token
+(`<pid>.<start>`), and `bswap capacity stop <token>` reads it again, prints what
+it is and why, asks `[y/N]`, and wakes the panel after a stop; `--force` is the
+force stop, and `--yes` skips the question (required when there is no terminal to
+ask on). A bare process number is refused. A single reading cannot know that a
+leftover came from a session that has ended, so the command never calls one
+*left behind*: it shows the class it can see.
+
+**`bswap doctor`** has a fifth section, *Machine*, and a `machine` key in
+`--json`: the headline, memory wanted against RAM, swap, the largest holder, and
+the panel's own footprint (or "not running"), and how many leftovers there are
+with their total size. It adds a doctor issue for three things a single sample
+can show: critical memory pressure, a panel above `capacity_self_cap_mb` (1,024 MB
+by default), and a leftover whose tree holds 1 GB or more (smaller ones are only
+counted on the line). The softer states (few left,
+swapping, running hot, CPU saturated) are shown, never counted as issues: a busy
+Mac lives in them for hours. A runaway is not something one sample can see (it
+takes minutes of history), so the running panel is what watches for one and
+notifies; `bswap capacity` says so in its Runaways section and prints
+`"runaways": null` in JSON, never "none". The Mission Control TUI has a
+**`[M] Capacity · this Mac…`** entry built from the same kind of pass, with a
+refresh action and the leftovers with their tokens (to read: stopping is
+`bswap capacity stop`), and its Doctor submenu counts the same issues.
+
+**In the menu.** The default Belkins layout gains one strip on the Hub:
+`Mac +4 · <the two largest holders>` and the state in a pill, with every other
+figure in its tooltip and a click that opens Activity Monitor. The Apple, Dense
+and Cards layouts gain one row in their tail, `Mac  +4 · calm ▸`, whose submenu
+is the whole list (machine, sessions, AI tools, other heavy apps, the busiest
+processes); they draw a block of their own only while something needs you (a
+state other than calm, a runaway, a failed reading), because those menus are
+already about as tall as a 14-inch screen. Glance and Classic list the section
+in text. An alarm is never left to a tooltip: on the strip a runaway takes the
+holders' place and the pill reads `runaway`.
+
+A leftover that asks for attention (left behind, likely left behind, big) is an
+alarm too. On the default layout it takes the alarm's place on the strip
+(`Mac +4 · node vitest · left behind`) and the pill becomes the action: `Stop`,
+`Stop 3` when several are left behind, `stopping…` with nothing to click, then
+`Force stop` if it is still running. A click on the pill asks first; a click
+anywhere else on the strip still opens Activity Monitor. A runaway that is still
+growing, and critical memory pressure, keep the strip; the leftovers are then in
+its tooltip. In Apple, Dense and Cards the block that appears lists up to two
+alarms, a leftover's row ending in what a click does (`3.2 GB · Stop`), and the
+tail row's submenu has a `Leftovers` group with every leftover, the detached ones
+too, and `Stop all left behind` when there are several; Glance and Classic have
+the same group. A detached one is not offered on the default layout's strip: stop
+it from another layout's list or with `bswap capacity stop`. Every Stop opens a
+sheet that says what it is, how much it holds, why the panel lists it (and, for a
+big or a detached one, that the panel cannot tell whether anything still needs
+it), and what the button does.
+
+**In the panel itself**, the engine (`capacity.py` over the in-process process
+table of `procs.py`) does the accounting, and a worker job samples every
+`capacity_interval_seconds` (10 by default). Every publish rebuilds the whole
+menu, and on a working Mac some figure moves on nearly every pass, so the job
+publishes at once only what is urgent (a reading gained or lost, a change of
+state, an alarm); a change of figures alone is drawn with the next repaint the
+panel makes anyway, or after five minutes if there is none.
+
+**Notifications** are sent for four things: memory pressure turning critical, a
+runaway process (one that grew by a gigabyte inside a minute and is still
+running five minutes later, one pinned at 80% CPU or more after its parent is
+gone, or one leaking slowly for two hours), a leftover that
+asks for attention and holds 1 GB or more (once per process), and the panel
+itself going over its own memory cap. The softer states (few left, swapping, running hot, CPU
+saturated) notify only with `capacity_notify_soft_states`, and
+`capacity_notifications_enabled` switches all of them off.
+
+**The panel watches itself.** When its own footprint stays above
+`capacity_self_cap_mb` (1,024 MB by default) it saves its state and restarts
+through launchd, at most once in six hours of uptime; a second trip inside six
+hours shows a problem line instead and restarts when the six hours are up.
+
+**What it reads, and what it never keeps.** The CLI samples once, in its own
+process, through `libproc` and `sysctl` (two passes about half a second apart, so
+CPU shares are measured), plus one `ps` call for the heavy processes of other users,
+which `libproc` cannot read; no call to the running
+panel; the one file it reads is the panel's own `attribution.json`, for today's
+spend per session. For each of your processes it reads the parent, the start time,
+the footprint and CPU time, the executable path and the argument list (to
+recognise the tool), and the working directory (to name a session by its
+folder). What it prints is a *label* (the runtime and the script it runs, such as
+`node vitest`; inline code shows as `python3 -c`, and the value of an option is
+never shown) and a *place* (the folder's own name). No argument list, no full
+path and no environment value is printed, logged, written to JSON or stored, and
+Capacity writes no file. The one command that acts is `bswap capacity stop`: it
+signals only the process you confirmed and then wakes the panel through its usual
+wake file. Nothing else can make the panel signal a process: the wake file
+carries no stop, and the menu's Stop reaches the worker only after its sheet was
+answered yes. The one environment value read is a launchd-parented process's
+`XPC_SERVICE_NAME`, to tell a launchd job (and which tool owns it) from a process
+that a session started.
+
+**Switching it off.** Set `"capacity_enabled": false` in `settings.json`. The
+panel stops sampling and the doctor's Machine section says "Switched off";
+`bswap capacity` still samples once when you run it, and notes that the setting
+is off.
+
+## Worktrees: what could be lost, and what may go
+
+Agents make git worktrees and leave them behind. Some hold the only copy of work;
+a few are finished and only take space. The panel lists them by what holds them,
+and moves the finished ones to the Trash one at a time, only after you said yes.
+The design record is section 14 of `SPEC-CAPACITY.md`.
+
+```bash
+bswap worktrees               # every worktree found: what could be lost first, then what may go, then the rest
+bswap worktrees --all         # read to the end, with a progress line on stderr (it can take minutes)
+bswap worktrees --wait SECONDS  # read for that long, then print what it has
+bswap worktrees --json        # schema bswap.worktrees/1: counts by state and one row per worktree
+bswap worktrees why <token>   # every rule for the Trash with its outcome for that folder, read now
+bswap worktrees trash <token> # move that one folder to the Trash, after saying what and why and asking
+```
+
+**Where it looks.** In the folders of live sessions and of every process of
+yours (each leads to its repository), in Codex's `~/.codex/worktrees/`, and in one
+folder you may name with the `worktree_root` setting (walked four levels deep, at
+most once an hour). It also reads the Claude desktop app's own list of worktrees,
+for the folders the app keeps. With no `worktree_root` it sees only what a live
+session, a running process or Codex's folder leads to: on the Mac this was built
+on, 147 worktrees of the 301 that a root at the Desktop found. Worktrees are found from git's own files, not from one app's
+list. The view says how many repositories hold a worktree, of how many it searched
+(`in 24 of 84 repositories`), and from which sources; a
+repository none of them leads to is not counted, and the view does not call its
+count complete. Reading status and history for every worktree took 84 s on a busy
+Mac, so a plain `bswap worktrees` reads for a bounded time, prints what it has and
+says plainly when the read is partial and how to read the rest (`--all`, or a
+longer `--wait`).
+
+**The states.** Each worktree gets the first that holds:
+
+| State | What the row says | What it means |
+|---|---|---|
+| in use | `a session works here` / `a process works here` | someone works inside it now |
+| kept by the app | `the app keeps it for a session` | the desktop app holds it for a session |
+| locked | `locked` | someone locked it on purpose |
+| recent | `changed 34 min ago` | something in it changed in the last 120 minutes |
+| changes | `3 uncommitted or untracked` | files that no commit holds |
+| only here | `2 commits on no branch: only this folder holds them` | commits no branch, tag or remote has: the folder's registration is all that keeps them |
+| unmerged | `5 commits not in main` | commits the default branch lacks (as of the last fetch) |
+| merged | `clean, merged into main (as of the last fetch)` | nothing in it that main lacks |
+| gone | `git still lists it; the folder is gone` | git's record outlived the folder |
+| unknown | `could not be read` | a read failed or timed out; never taken for clean |
+
+Beside the state each row says who made it, from where it lives and never
+guessed: `Claude Code` (under `<repo>/.claude/worktrees/`), `Codex` (under
+`~/.codex/worktrees/`), `the app`, or `you, or unknown` (which covers
+`<repo>/.worktrees/`, the place for hand-made worktrees). A merge done by a
+squashed pull request cannot be seen without asking the host, and no network call
+is made, so such work reads "unmerged" and is kept.
+
+**Why it leads with what could be lost.** On the Mac this was built on, disk was
+not short, and most worktrees held commits their default branch lacked. So the
+view opens with `only here`, then `changes`, then `unmerged`, each with its count
+and its oldest age; then what may go to the Trash; then the rest by state.
+
+**The ten rules for the Trash.** A folder is offered only when all of them hold,
+read again immediately before the move; a read that fails means it is not offered.
+
+1. A registered worktree, not the main checkout: a real folder (not a link) whose
+   `.git` points back to its own record.
+2. Made by Claude Code (under `<repo>/.claude/worktrees/`). Nothing else.
+3. Not locked, and not kept by the app: a folder the desktop app lists at all is
+   kept (its pool for new sessions sits beside Claude Code's own folders), its list
+   is read again at that moment, and if it cannot be understood nothing is offered.
+4. `git status` is clean, untracked files included, and no tracked file is flagged
+   to hide its edits from it (assume-unchanged, skip-worktree; so a sparse checkout
+   is never offered).
+5. Its commit is already in the default branch, as last fetched.
+6. Every ignored file is a cache that can be rebuilt (`node_modules`, `.next`,
+   `.turbo`, `coverage`, `playwright-report`, `test-results`, `.pnpm-store`,
+   `.DS_Store`, `*.tsbuildinfo`, `next-env.d.ts`, `__pycache__`). Anything else
+   could be a secret or work.
+7. Nothing nested in it: no other worktree, repository or mounted disk.
+8. No process of yours and no live session works inside it, read last, right
+   before the verdict. If the panel cannot read its own working folder, or does not
+   find itself in the process list, nothing is offered at all.
+9. Nothing in it, or in git's record of it, changed in the last 120 minutes.
+10. It is on the same disk as the Trash it would go to.
+
+`bswap worktrees why <token>` prints each rule with its outcome for one folder:
+held, did not hold, or could not be read.
+
+**What the move does, and does not do.** One folder at a time goes to the Trash
+of its own disk. Nothing is deleted, no branch is touched, and git's record of the
+worktree is left alone, so a folder put back where it was works again at once.
+That has two costs, and the question says both: the branch stays reserved (it
+cannot be checked out elsewhere) until git's record is pruned, and putting the
+folder back stops working once anything prunes that record (`git worktree prune`,
+or a tool that runs it). While the panel runs, it remembers where the Trash put
+each folder and offers Put back (across a change of its worktree settings too),
+after checking that the Trash still holds that very folder and that its old place
+is free. `bswap worktrees trash` does not remember: to
+restore a folder it moved, drag it out of the Trash back into its repository's
+`.claude/worktrees` folder. The command asks `[y/N]` on a terminal and has no
+`--yes`; with no terminal it moves nothing. It exits 0 only when the folder moved.
+
+**In the panel.** The Mac tab has a `Sessions | Worktrees` bar. The Worktrees side
+shows the same groups, what could be lost first; a folder that may go has a Move
+button that asks first, and one the panel moved has Put back. When a complete read
+offers nothing, it says so and why.
+
+**Sizes.** On APFS, `du` overstates what removing a worktree frees, because
+cloned files share their blocks. The size shown is the sum of the private size of
+the offered folders' files, worded `at least X in these folders, released when you
+empty the Trash, possibly less`; a walk that did not finish says `(partial)`.
+
+**Privacy.** A worktree is named by its repository's folder name, its own folder
+name and a token (`wt:` and a short hash). No path, no branch name, no lock text
+and no file name reaches a row, a log line, JSON or a file.
+
+**The doctor.** `bswap doctor` adds one line under the Machine section: how many
+worktrees it found, in how many repositories, and where to read the rest (`bswap
+worktrees`). It reads no worktree's state, so the doctor stays quick. It is never an
+issue, so `--strict` does not go red for it. Set `"worktrees_enabled": false` in
+`settings.json` to switch the line and the panel's view off; `bswap worktrees`
+still looks once when you run it, and notes that the setting is off.
 
 ## What it costs your machine
 
@@ -590,10 +1010,15 @@ modification time, and only the bytes appended since last time are parsed.
 
 ## Privacy
 
-**Everything stays on your machine.** The widget has no telemetry, no analytics,
-and no update check, and by default it makes no network calls at all.
+**Everything stays on your machine.** The widget has no telemetry and no analytics.
+There are two optional, public, zero-auth outbound metadata checks (both send zero credentials, tokens, emails, or paths and can be switched off completely):
 
-There are four opt-in network paths, and you have to switch them on. The
+1. **Belkins Usage Panel release check** (default: `"update_check_enabled": true`): performs a public, unauthenticated `GET` to GitHub Releases (`https://api.github.com/repos/Belkins/belkins-usage-bar/releases/latest`) — plus read-only inspection of `~/.claude-swap-backup/cache/update_check.json` with public PyPI metadata fallback (`https://pypi.org/pypi/claude-swap/json`) when `claude-swap` is installed — cached in `0o600` `update_check.json` with a **6-hour TTL** (30-minute backoff on failure). Disable completely with `"update_check_enabled": false` in `settings.json` or `BELKINS_UPDATE_CHECK=0` (preview locally with zero network I/O using `BELKINS_MOCK_UPDATE_VERSION=1.5.0`).
+2. **Google Cloud Service Health feed** (default: `"antigravity_enabled": true`): performs a public, zero-auth read of `https://status.cloud.google.com/incidents.json` for Gemini/Vertex operational status in the `AGY` tab. Disable completely with `AGY: OFF` (`"antigravity_enabled": false`).
+
+Turning off both (`"update_check_enabled": false` or `BELKINS_UPDATE_CHECK=0`, plus `"antigravity_enabled": false`) leaves **zero** default outbound network calls.
+
+There are four opt-in credentialed network paths, and each runs only when you configure or enable it. The
 first is [Telegram notifications](#telegram-optional), which POST one line of
 text — the same line Notification Center shows — to your own bot (and, only if
 you also enable `telegram_commands_enabled`, poll `getUpdates` restricted to
@@ -603,14 +1028,18 @@ reads `https://chatgpt.com/backend-api/wham/usage` — your own account, with yo
 own login, for your own quota numbers. The third is
 [token refresh](#refreshing-tokens), which POSTs one OAuth
 refresh grant to `https://auth.openai.com/oauth/token` for a login of yours that
-is about to expire. Nothing is sent anywhere else, nothing is
-uploaded, and the request contains no transcript content. Your Codex access
-token is read from its file, used in that one request's `Authorization` header,
-and dropped: it is never logged, never written to any file the widget creates,
+is about to expire. The fourth is the optional live Gemini Developer API model probe
+(`https://generativelanguage.googleapis.com/v1beta/models`), which runs only when
+`GEMINI_API_KEY` / `GOOGLE_API_KEY` or `0o600` `gemini_api_key.json` (`bswap agy key set`) is
+configured and passes the key strictly in the `x-goog-api-key` header (never in query strings,
+logs, or snapshots). Nothing is sent anywhere else, nothing is
+uploaded, and no request contains transcript content. Your Codex access
+token and Gemini API key are read from their `0o600` files, used only in their request header,
+and dropped: they are never logged, never written to any file the widget creates,
 and never shown in the menu. A credential file that other users can read is
-refused rather than used. There is a test that plants a canary token, runs a
-full poll cycle and asserts the canary reaches no file, no log line and no menu
-label — and a companion test proving that check can actually fail.
+refused rather than used. There are canary tests in `tests/test_privacy.py` that plant canary tokens/keys, run
+full poll cycles and assert no canary reaches any file, log line, or menu
+label — paired with companion tests proving each check can actually fail.
 
 Your transcripts contain your source code and possibly your secrets. Records are
 parsed as JSON — so content passes through memory, as it must for any parser —
@@ -619,7 +1048,11 @@ No prompt, completion, file content or tool output is ever stored, aggregated,
 transmitted, or written to any file — there is a test that plants a canary secret in a
 fixture and asserts it appears in none of the files the widget writes.
 
-State files are created `0600` in the install directory:
+[Capacity](#capacity-how-full-this-mac-is) reads your processes' argument lists
+and working directories in memory to recognise tools and name sessions; it shows
+only a label and a folder's own name, and writes no file.
+
+State files are created `0600` in the install directory (with `logs/` and `codex-accounts/` at `0700`, and `~/Library/LaunchAgents/com.cc-usage-widget.plist` at `0600`):
 
 | File | Contains |
 |---|---|
@@ -627,16 +1060,28 @@ State files are created `0600` in the install directory:
 | `scan_state.json`, `codex_scan_state.json` | absolute path, size, offset per transcript |
 | `codex_scan_state_quota.json` | your most recent Codex subscription quota |
 | `scan_state_dedup.json` | request IDs seen today, for de-duplication |
+| `attribution.json` | per-day, per-project notional cost & token attribution (worktrees collapsed) |
+| `audit_state.json` | daily self-audit drift ledger & last repair timestamp |
+| `belkins_shop.json` | Belkins Companion XP, SparkCoins, Cyber-Form, Boss Raid & Vault save state |
+| `.bswap_last_switch.json` | timestamp/slot of the last explicit `bswap` switch (suppresses false ghost-flip alerts) |
+| `.widget_wake.json` | `0o600` monotonic `seq` + scope names for `<250ms` `SIGUSR1` CLI-to-panel wakes — zero PII |
+| `widget.lock` | `0o600` `flock`-held single-instance lock carrying the live panel PID |
 | `codex_accounts.json` | *(live Codex quota only)* account ids, your aliases, order — no token |
+| `.codex_accounts.json.lock` | *(live Codex quota only)* `0o600` `flock` sidecar serializing Codex registry updates & switches |
 | `codex_quota_snapshots.json` | *(live Codex quota only)* the last quota reading per account — no token |
-| `codex-accounts/<id>/auth.json` | *(live Codex quota only)* one Codex login, written by `codex login` — and by the widget when [token refresh](#refreshing-tokens) rotates it (on by default; Settings → Refresh Codex logins automatically turns it off) |
-| `notify.json` | *(Telegram notifications only)* your bot token and chat id — the one credential the widget writes |
+| `codex-accounts/<id>/auth.json` | *(live Codex quota only)* one Codex login (`0o600`), written by `codex login` — and by the panel when [token refresh](#refreshing-tokens) rotates it (on by default; Settings → Refresh Codex logins automatically turns it off) |
+| `notify.json` | *(Telegram notifications only)* your bot token and chat id (`0o600`) |
 | `notify_state.json` | which transitions have already been announced — no figures, no names but your own aliases |
-| `history.sqlite` | the long-term copy of `rollups.json` — same counters, kept past the window |
-| `dashboard.html` | *(dashboard only)* the page **Open dashboard** last rendered — the same counters, as charts |
-| `backup-state-<ts>/` | a copy of the two files above, taken before a **Rebuild cost index** |
-| `settings.json` | your preferences |
-| `logs/widget.log` | only if you use `--launch-agent`; trimmed to its newest half once a day past 5 MB, and a warning that repeats within an hour is written once, then as `(repeated N times since HH:MM)` |
+| `history.sqlite` | the long-term copy of `rollups.json` — same counters + 90-day bounded 15m `quota_samples_ring` (with legacy `quota_samples` read fallback), kept past the window |
+| `dashboard.html` | *(Command Center)* the offline HTML page **Open Command Center** / `bswap dashboard` last rendered |
+| `backup-state-<ts>/` | a copy of the state files above, taken before a **Rebuild cost index** |
+| `antigravity_snapshot.json` | *(Antigravity tab)* cached read-only Antigravity surfaces, GCP health & model availability — no secrets or emails |
+| `antigravity_statusline.json` | *(optional CLI hook)* sanitized quota bucket snapshot written by the `bswap agy hook` statusLine command |
+| `gemini_api_key.json` | *(optional live Gemini probe)* `0o600` Gemini Developer API key written via `bswap agy key set` — sent only via `x-goog-api-key` header, never logged |
+| `update_check.json` | *(optional update checker)* `0o600` cached public release version metadata (6h TTL / 30m failure backoff) — no secrets, tokens, emails, or paths |
+| `shims/` | *(optional `bswap shim on`)* shell wrapper routing `claude` through `bswap claude` |
+| `settings.json` | your preferences (`0o600`, auto-reloaded on external CLI edits) |
+| `logs/widget.log` | *(inside `0o700` `logs/`)* only if you use `--launch-agent`; trimmed to its newest half once a day past 5 MB, and a warning that repeats within an hour is written once, then as `(repeated N times since HH:MM)` |
 
 If [claude-swap](https://github.com/realiti4/claude-swap) is installed, *it*
 talks to Anthropic to read your own account quotas. That is its network activity,
@@ -656,9 +1101,9 @@ guessed — if you see an unpriced model, please
 published rate.
 
 Priced today (Anthropic's table re-verified 2026-09-09, with Opus 5.5 and
-Fable 5.1 read 2026-09-23, and Fable 5.2 added 2026-11-11; OpenAI's re-read 2026-09-25): Anthropic's Fable 5.2, Fable 5.1, Fable 5, Mythos 5, Opus 5, Opus 5.5, Opus 4.8, Sonnet 5,
-Sonnet 4.6 and Haiku 4.5; OpenAI's `gpt-6-astra` (the current Codex flagship),
-`gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol` / `-terra` / `-luna`, `gpt-5.5`,
+Fable 5.1 read 2026-09-23, and Fable 5.2 added 2026-11-11; OpenAI's updated through `gpt-6.2-astra` / `gpt-6.2-sol`): Anthropic's Fable 5.2, Fable 5.1, Fable 5, Mythos 5, Opus 5, Opus 5.5, Opus 4.8, Sonnet 5,
+Sonnet 4.6 and Haiku 4.5; OpenAI's `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`,
+`gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol` / `-terra` / `-luna`, `gpt-5.5`,
 `gpt-5.4` and `gpt-5.4-mini`, with cache writes at OpenAI's published "Cache
 writes" rate where it prints one. `codex-auto-review` has no published rate
 and stays at `$0` by design; any other unpriced model with heavy use in a day
@@ -704,19 +1149,22 @@ file is then never opened or created, and the Cost section goes back to exactly
 what it drew before this feature existed — no export items, and no line about a
 mirror you deliberately turned off.
 
-## The dashboard
+## The Command Center dashboard
 
-**Cost → Open dashboard** writes one HTML file to the install directory
-(`dashboard.html`, `0600`) and opens it in your browser. It is regenerated on
-every open, so it is a snapshot of what the stores held at that moment, with the
-timestamp printed at the top.
+**Open Command Center** (or `bswap dashboard [--no-open] [--path <file>]`)
+atomically writes one offline HTML file (`dashboard.html`, `0o600`, titled
+**Belkins Usage Panel — Command Center**) and opens it in your browser. It is
+regenerated fresh on every open — including on-the-fly from the CLI — with the
+timestamp printed at the top and a sticky section jump bar (`<nav class="toc">`).
 
 It answers the questions a menu cannot: how the last 30 and 90 days compare,
 your **Subscription ROI** multiple against flat-rate seat spend (`monthly_subscription_usd`),
 **Prompt-cache efficiency** (cache hit ratio and notional dollar savings vs uncached input),
 how tokens and notional dollars split by vendor, by model, and **by project** (with 7d/30d/90d
 live repricing and automatic git worktree collapsing), how each vendor's model mix moved day
-by day, which windows each account is currently sitting in, and how much volume is unpriced.
+by day, which windows each account is currently sitting in, a **7-day Fleet Reset Timeline**,
+an **Antigravity & Gemini Models** availability section with date-aware sunset/retirement badges
+(`Sunsetting today` / `Retired`), and how much volume is unpriced.
 
 Workflow swarms count toward the session that ran them. When one ran today, the
 menu's Cost section adds `today's top workflow runs` (`wf_<id> · <project>`,
@@ -731,7 +1179,9 @@ Everything about the file is deliberate:
   network of any kind. It is a record of your spend, so it does not announce
   itself to anyone, and it will still render years from now with no library
   available.
-* **Light and dark**, following the browser via `prefers-color-scheme`.
+* **Light, dark, print & accessible.** Follows `prefers-color-scheme` with WCAG
+  AA contrast, includes `@media print` styling for clean PDF export, and adds
+  `role="img"` / `aria-label` descriptions to every SVG chart and meter.
 * **Every number is a measurement.** Compact figures (`1.2M`) sit beside their
   exact integers so the page reconciles against the menu, unpriced models are
   named with their token magnitude and never given a dollar amount, and an empty
@@ -739,10 +1189,11 @@ Everything about the file is deliberate:
 * **Days inside the 30-day window come from the live store; older days come from
   `history.sqlite`.** Where both hold a day the live store wins, because a
   rebuild or an audit repair lands there first.
-* **What is not measured is not drawn.** `history.sqlite` records append-only
-  15-minute `quota_samples` (by vendor + alias, never tokens or emails), so the
-  "hours at the wall" panel reports measured 7-day wall time once samples exist
-  and honestly states when no history has been recorded yet instead of
+* **What is not measured is not drawn.** `history.sqlite` records a 90-day
+  bounded 15-minute `quota_samples_ring` (with read fallback to legacy
+  `quota_samples`, keyed by vendor + sanitized alias, never tokens or emails),
+  so the "hours at the wall" panel reports measured 7-day wall time once samples
+  exist and honestly states when no history has been recorded yet instead of
   estimating one.
 
 To switch it off, set `"dashboard_enabled": false` in `settings.json`: the menu

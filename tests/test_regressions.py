@@ -7564,7 +7564,6 @@ def test_seven_day_only_claude_accounts_render_in_title_and_room_count() -> None
         app._worker.stop(timeout=2.0)
 
 
-
 # ---------------------------------------------------------------------------
 # 2026-12-04 - the title-fit probe left the whole window list behind per call
 # ---------------------------------------------------------------------------
@@ -7654,6 +7653,7 @@ def test_window_list_result_carries_one_reference_fewer_than_a_bare_binding() ->
         ours.retainCount(),
         control.retainCount(),
     )
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

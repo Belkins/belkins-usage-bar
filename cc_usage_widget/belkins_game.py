@@ -641,15 +641,40 @@ def _shop_save_path() -> Any:
     import os
     from pathlib import Path
 
+    from . import contracts
+
     override = os.environ.get("BELKINS_SHOP_PATH")
     if override:
         return Path(override)
-    return Path.home() / ".claude" / "cc-usage-widget" / "belkins_shop.json"
+    return Path(contracts.WIDGET_HOME) / "belkins_shop.json"
 
 
-_GAME_SAVE_CACHE: dict[str, dict[str, Any]] = {}
+_GAME_SAVE_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
 _GAME_SAVE_REV: int = 0
-_COMPANION_CACHE: dict[tuple[int, int, str], Any] = {}
+_COMPANION_CACHE: dict[tuple[int, int, str, tuple[int, int, int]], Any] = {}
+
+
+def _shop_stat_key(path: Any) -> tuple[int, int, int]:
+    """Return ``(st_ino, st_mtime_ns, st_size)`` for *path*, or ``(0, 0, 0)`` if absent."""
+    import os
+
+    try:
+        st = os.stat(path)
+        return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0, 0)
+
+
+def _store_game_save_cache(
+    path_key: str,
+    stat_key: tuple[int, int, int],
+    state: dict[str, Any],
+) -> None:
+    """Replace any cached entry for *path_key* with the current stat-keyed snapshot."""
+    stale = [k for k in _GAME_SAVE_CACHE if k[0] == path_key]
+    for k in stale:
+        del _GAME_SAVE_CACHE[k]
+    _GAME_SAVE_CACHE[(path_key, *stat_key)] = _clone_game_save(state)
 
 
 def _clone_game_save(st: dict[str, Any]) -> dict[str, Any]:
@@ -670,15 +695,19 @@ def _clone_game_save(st: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_game_save() -> dict[str, Any]:
-    """Return full persistent game state from ``belkins_shop.json`` (cached in memory for zero-I/O menu rebuilds)."""
+    """Return full persistent game state from ``belkins_shop.json`` (stat-validated cache)."""
     import json
 
+    global _GAME_SAVE_REV
     path = _shop_save_path()
-    key = str(path)
-    cached = _GAME_SAVE_CACHE.get(key)
+    path_key = str(path)
+    stat_key = _shop_stat_key(path)
+    cache_key = (path_key, *stat_key)
+    cached = _GAME_SAVE_CACHE.get(cache_key)
     if cached is not None:
         return _clone_game_save(cached)
 
+    had_prior = any(k[0] == path_key for k in _GAME_SAVE_CACHE)
     default: dict[str, Any] = {
         "owned": set(),
         "equipped": set(),
@@ -694,7 +723,7 @@ def load_game_save() -> dict[str, Any]:
         "last_daily_claim": "",
     }
     try:
-        if path.is_file():
+        if stat_key != (0, 0, 0) and path.is_file():
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 valid = {it.slug for it in SHOP_CATALOG}
@@ -714,20 +743,29 @@ def load_game_save() -> dict[str, Any]:
                     "streak_days": max(0, int(data.get("streak_days", 0) or 0)),
                     "last_daily_claim": str(data.get("last_daily_claim", "") or ""),
                 }
-                _GAME_SAVE_CACHE[key] = _clone_game_save(parsed)
+                _store_game_save_cache(path_key, stat_key, parsed)
+                if had_prior:
+                    _GAME_SAVE_REV += 1
+                    _COMPANION_CACHE.clear()
                 return parsed
     except Exception:
         pass
-    _GAME_SAVE_CACHE[key] = _clone_game_save(default)
+    _store_game_save_cache(path_key, stat_key, default)
+    if had_prior:
+        _GAME_SAVE_REV += 1
+        _COMPANION_CACHE.clear()
     return default
 
 
 def save_game_state(state: dict[str, Any]) -> bool:
-    """Persist full game state atomically to ``belkins_shop.json``."""
+    """Persist full game state atomically to ``belkins_shop.json`` at mode ``0o600``."""
     import json
+    import os as _os
+    import tempfile as _tempfile
+    from pathlib import Path as _Path
 
-    path = _shop_save_path()
-    key = str(path)
+    path = _Path(_shop_save_path())
+    path_key = str(path)
     owned = set(state.get("owned") or ())
     equipped = set(state.get("equipped") or ()) & owned
     clean = {
@@ -745,28 +783,47 @@ def save_game_state(state: dict[str, Any]) -> bool:
         "last_daily_claim": str(state.get("last_daily_claim", "") or ""),
     }
     global _GAME_SAVE_REV
-    _GAME_SAVE_CACHE[key] = _clone_game_save(clean)
-    _GAME_SAVE_REV += 1
-    _COMPANION_CACHE.clear()
+    tmp_path: _Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
         payload = {
             **clean,
             "owned": sorted(owned),
             "equipped": sorted(equipped),
         }
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        fd, tmp_name = _tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        tmp_path = _Path(tmp_name)
         try:
-            import os as _os
-
-            _os.chmod(tmp, 0o600)
+            _os.fchmod(fd, 0o600)
         except OSError:
             pass
-        tmp.replace(path)
+        with _os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            _os.fsync(handle.fileno())
+        try:
+            _os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        _os.replace(tmp_path, path)
+        tmp_path = None
+        _store_game_save_cache(path_key, _shop_stat_key(path), clean)
+        _GAME_SAVE_REV += 1
+        _COMPANION_CACHE.clear()
         return True
     except Exception:
         return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def load_shop_save() -> tuple[set[str], set[str]]:
@@ -1433,7 +1490,8 @@ def compute_companion(
 
 def companion_from_snapshot(snapshot: Any) -> CompanionState:
     """Build :class:`CompanionState` purely from a :class:`UiSnapshot` (cached per snapshot & save revision)."""
-    cache_key = (id(snapshot), _GAME_SAVE_REV, str(_shop_save_path()))
+    save_path = _shop_save_path()
+    cache_key = (id(snapshot), _GAME_SAVE_REV, str(save_path), _shop_stat_key(save_path))
     cached = _COMPANION_CACHE.get(cache_key)
     if cached is not None:
         return cached

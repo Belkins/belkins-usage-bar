@@ -1,4 +1,4 @@
-"""Belkins Swap (`bswap` / `belkins`) — Interactive TUI & Unified CLI for Belkins AI Squad, Cyber-Forge, Boss Raids & Spark Vault.
+"""Belkins Usage Panel (`bswap` / `belkins`) — Interactive TUI & Unified CLI for Belkins AI Squad, Cyber-Forge, Boss Raids & Spark Vault.
 
 Replaces raw ``cswap`` commands with a Belkins-branded interactive TUI and CLI that:
 - Launches an interactive arrow-key selector TUI (`bswap` with no args) with live Companion HUD, Account Switcher, Spark Vault, Boss Raid Arena, Cyber-Form Morphing, and Hall of Fame Trophies
@@ -10,11 +10,18 @@ Replaces raw ``cswap`` commands with a Belkins-branded interactive TUI and CLI t
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import difflib
+import errno
+import fcntl
+import getpass
 import inspect
+import io
 import json
 import math
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -22,18 +29,48 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from . import belkins_game
-from .contracts import CODEX_FETCH_EXPIRE_SECONDS, VENDOR_CLAUDE, VENDOR_CODEX, AccountRow
+from . import belkins_game, updater, wake
+from .contracts import (
+    APP_BRAND,
+    CODEX_ACCOUNTS_DIR,
+    CODEX_ACCOUNTS_REGISTRY_PATH,
+    CODEX_FETCH_EXPIRE_SECONDS,
+    CODEX_QUOTA_SNAPSHOTS_PATH,
+    VENDOR_CLAUDE,
+    VENDOR_CODEX,
+    WIDGET_HOME,
+    WIDGET_VERSION,
+    AccountRow,
+    spawn_run,
+)
 from .pricing import DEFAULT_PRICING
 from .rollup import DailyRollupStore
 
-WIDGET_DIR = Path(__file__).resolve().parents[1]
+_INSTALL_DIR = Path(__file__).resolve().parents[1]
+WIDGET_DIR = _INSTALL_DIR
+_LAUNCH_AGENT_LABEL = "com.cc-usage-widget"
+_RIVAL_LAUNCH_AGENT_LABEL = "com.claude-swap.menubar"
+_FORWARDED_ENV_KEYS: tuple[str, ...] = (
+    "https_proxy",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "HTTP_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "XDG_DATA_HOME",
+)
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -45,20 +82,347 @@ CYAN = "\033[38;2;77;184;255m"
 RED = "\033[38;2;245;84;84m"
 PURPLE = "\033[38;2;192;132;252m"
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_UPSTREAM_UPDATE_NOTICE_RE = re.compile(
+    r"^\s*A newer version of (?:claude-swap|Belkins Swap \(bswap\)) is available\b.*"
+    r"Run `(?:cswap|bswap|uv tool|pipx)\b[^`]*`.*$",
+    re.IGNORECASE,
+)
+_REBRAND_CLAUDE_SWAP_RE = re.compile(r"(?<![\w.@/-])claude-swap(?![\w.@/-])")
+_REBRAND_CSWAP_RE = re.compile(r"(?<![\w.@/-])cswap(?![\w.@/-])")
+
+_TTY_PASSTHROUGH_COMMANDS: frozenset[str] = frozenset({"tui", "watch", "run"})
+_PROMPT_INTERACTIVE_COMMANDS: frozenset[str] = frozenset(
+    {"add", "login", "add-token", "remove", "rm", "purge"}
+)
+_PROMPT_INTERACTIVE_FLAGS: frozenset[str] = frozenset(
+    {"--add", "--login", "--add-token", "--remove", "--purge"}
+)
+_UPDATE_NOTICE_SKIP_COMMANDS: frozenset[str] = frozenset(
+    {
+        "update",
+        "upgrade",
+        "self-update",
+        "uninstall",
+        "completions",
+        "completion",
+        "tui",
+        "watch",
+        "run",
+        "purge",
+        "--help",
+        "-h",
+        "help",
+        "--purge",
+        "--upgrade",
+    }
+)
+_ALL_KNOWN_COMMANDS: tuple[str, ...] = tuple(
+    sorted(
+        {
+            # Belkins Usage Panel native commands & aliases
+            "tui",
+            "watch",
+            "status",
+            "resets",
+            "schedule",
+            "calendar",
+            "unlocks",
+            "agy",
+            "antigravity",
+            "gemini",
+            "best",
+            "doctor",
+            "diag",
+            "diagnose",
+            "health",
+            "capacity",
+            "cap",
+            "machine",
+            "worktrees",
+            "fable-guard",
+            "fable_guard",
+            "fableguard",
+            "fable",
+            "switch",
+            "help",
+            "version",
+            "evo",
+            "dex",
+            "trophies",
+            "companion",
+            "badges",
+            "pokedex",
+            "forms",
+            "claim",
+            "daily",
+            "crate",
+            "drop",
+            "raid",
+            "attack",
+            "strike",
+            "boss",
+            "battle",
+            "morph",
+            "evolve",
+            "stage",
+            "vault",
+            "shop",
+            "mart",
+            "store",
+            "armory",
+            "buy",
+            "equip",
+            "unequip",
+            "feed",
+            "inject",
+            "use",
+            "dashboard",
+            "dash",
+            "bar",
+            "widget",
+            "menubar",
+            "update",
+            "upgrade",
+            "self-update",
+            "uninstall",
+            "completions",
+            "completion",
+            "codex",
+            "claude",
+            "isolate",
+            "locked",
+            "shim",
+            "shims",
+            "roi",
+            "value",
+            "savings",
+            "threshold",
+            "thresh",
+            "model",
+            "models",
+            "strategy",
+            "strat",
+            "priority",
+            "prio",
+            "unpin",
+            "unmap",
+            "sessions",
+            "session",
+            "thinking",
+            "fix-thinking",
+            "sync-org",
+            "restore-org",
+            # Upstream claude-swap (v1.3+) subcommands & aliases
+            "list",
+            "ls",
+            "add",
+            "login",
+            "add-token",
+            "remove",
+            "rm",
+            "disable",
+            "enable",
+            "run",
+            "map",
+            "alias",
+            "swap",
+            "move",
+            "auto",
+            "config",
+            "unclaimed",
+            "export",
+            "import",
+            "import-usage",
+            "purge",
+        }
+    )
+)
+
+
+def _data_home() -> Path:
+    """Resolve the active panel state directory (honoring ``WIDGET_HOME`` and test overrides)."""
+    if WIDGET_DIR != _INSTALL_DIR:
+        return WIDGET_DIR
+    env_home = (os.environ.get("CC_USAGE_WIDGET_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path(WIDGET_HOME)
+
+
+def _launch_agents_dir() -> Path:
+    """Resolve ``~/Library/LaunchAgents`` (test seam)."""
+    return Path.home() / "Library" / "LaunchAgents"
+
+
+def _local_bin_dir() -> Path:
+    """Resolve ``~/.local/bin`` (test seam)."""
+    return Path.home() / ".local" / "bin"
+
+
+def _codex_accounts_dir() -> Path:
+    """Resolve tracked Codex account homes directory (test- and env-aware)."""
+    override = (os.environ.get("CC_USAGE_WIDGET_CODEX_ACCOUNTS_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if WIDGET_DIR != _INSTALL_DIR:
+        return WIDGET_DIR / "codex-accounts"
+    env_home = (os.environ.get("CC_USAGE_WIDGET_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "codex-accounts"
+    return Path(CODEX_ACCOUNTS_DIR)
+
+
+def _codex_registry_path() -> Path:
+    """Resolve ``codex_accounts.json`` (test- and env-aware)."""
+    override = (os.environ.get("CC_USAGE_WIDGET_CODEX_ACCOUNTS_REGISTRY") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if WIDGET_DIR != _INSTALL_DIR:
+        return WIDGET_DIR / "codex_accounts.json"
+    env_home = (os.environ.get("CC_USAGE_WIDGET_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "codex_accounts.json"
+    return Path(CODEX_ACCOUNTS_REGISTRY_PATH)
+
+
+def _codex_snapshots_path() -> Path:
+    """Resolve ``codex_quota_snapshots.json`` (test- and env-aware)."""
+    override = (os.environ.get("CC_USAGE_WIDGET_CODEX_QUOTA_SNAPSHOTS") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if WIDGET_DIR != _INSTALL_DIR:
+        return WIDGET_DIR / "codex_quota_snapshots.json"
+    env_home = (os.environ.get("CC_USAGE_WIDGET_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "codex_quota_snapshots.json"
+    return Path(CODEX_QUOTA_SNAPSHOTS_PATH)
+
+
+def _widget_log_path() -> Path:
+    """Resolve ``logs/widget.log`` under active data home (fallback ``WIDGET_DIR``)."""
+    primary = _data_home() / "logs" / "widget.log"
+    if primary.is_file() or _data_home() == WIDGET_DIR:
+        return primary
+    alt = WIDGET_DIR / "logs" / "widget.log"
+    return alt if alt.is_file() else primary
+
+
+def _update_cache_path() -> Path | None:
+    """Resolve ``update_check.json`` path (``None`` lets ``updater`` honor env override)."""
+    cache_env = (os.environ.get("CC_USAGE_WIDGET_UPDATE_CHECK") or "").strip()
+    if cache_env:
+        return Path(cache_env).expanduser()
+    return _data_home() / "update_check.json"
+
+
+def _tool_search_dirs() -> tuple[Path, ...]:
+    """Candidate executable directories checked when launchd supplies a minimal ``PATH``."""
+    home = Path.home()
+    return (
+        home / ".local" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        home / ".cargo" / "bin",
+    )
+
+
+def _resolve_tool_bin(name: str) -> str | None:
+    """Resolve *name* (``uv``, ``pipx``, etc.) across ``PATH`` and standard macOS locations."""
+    found = shutil.which(name)
+    if found:
+        return name
+    for directory in _tool_search_dirs():
+        try:
+            cand = directory / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _notify_panel_wake(scopes: Iterable[str] | str, *, force: bool = False) -> bool:
+    """Signal the running ``Belkins Usage Panel`` to refresh *scopes* in <250ms.
+
+    Never raises. Skips when ``CC_USAGE_WIDGET_NO_REVEAL=1`` unless *force* is
+    True or ``BELKINS_FORCE_WAKE=1`` is set (explicit live-wake verification).
+    """
+    if (
+        not force
+        and os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") == "1"
+        and os.environ.get("BELKINS_FORCE_WAKE") != "1"
+    ):
+        return False
+    try:
+        return bool(wake.notify_widget_wake(scopes, widget_home=_data_home()))
+    except Exception:
+        return False
+
+
+def _allow_home_launcher_ops() -> bool:
+    """Return True when inspecting/updating LaunchAgents & ``~/.local/bin`` is safe.
+
+    Always True in normal interactive/launchd runs (``CC_USAGE_WIDGET_NO_REVEAL != '1'``),
+    or in tests that redirect ``_launch_agents_dir()`` / ``_local_bin_dir()`` away from
+    the real user home directory.
+    """
+    if os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") != "1":
+        return True
+    real_agents = Path.home() / "Library" / "LaunchAgents"
+    real_bin = Path.home() / ".local" / "bin"
+    return _launch_agents_dir() != real_agents or _local_bin_dir() != real_bin
+
 
 def _find_cswap() -> Path | None:
-    local = Path.home() / ".local" / "bin" / "cswap"
+    local = _local_bin_dir() / "cswap"
     if local.is_file():
         return local
     which = shutil.which("cswap")
-    return Path(which) if which else None
+    if which:
+        return Path(which)
+    for directory in _tool_search_dirs():
+        cand = directory / "cswap"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def sanitize_cswap_output(text: str, *, is_json: bool = False) -> str:
+    """Strip leaked upstream update banners and safely rebrand cswap/claude-swap copy.
+
+    When *is_json* is True, returns *text* completely untouched so JSON payloads
+    are never corrupted. Rebranding uses email/path-safe boundaries so emails
+    (``foo-cswap@bar.com``), URLs, and ``.claude-swap-backup`` paths stay intact.
+    """
+    if not text or is_json:
+        return text
+
+    kept: list[str] = []
+    skip_next_blank = False
+    for line in text.splitlines(keepends=True):
+        plain = _ANSI_RE.sub("", line).strip()
+        if _UPSTREAM_UPDATE_NOTICE_RE.match(plain):
+            # Upstream prints `\n{muted(msg)}` — drop the preceding separator blank too.
+            if kept and not _ANSI_RE.sub("", kept[-1]).strip():
+                kept.pop()
+            skip_next_blank = True
+            continue
+        if skip_next_blank and not plain:
+            skip_next_blank = False
+            continue
+        skip_next_blank = False
+        kept.append(line)
+
+    out = "".join(kept)
+    out = _REBRAND_CLAUDE_SWAP_RE.sub(APP_BRAND, out)
+    out = _REBRAND_CSWAP_RE.sub("bswap", out)
+    return out
 
 
 def _rebrand_text(text: str) -> str:
-    """Replace cswap/claude-swap branding with Belkins bswap branding."""
-    out = re.sub(r"\bclaude-swap\b", "Belkins Swap (bswap)", text)
-    out = re.sub(r"\bcswap\b", "bswap", out)
-    return out
+    """Replace cswap/claude-swap branding with Belkins Usage Panel branding safely."""
+    return sanitize_cswap_output(text, is_json=False)
 
 
 def _fmt_tokens(n: int) -> str:
@@ -73,7 +437,7 @@ def _fmt_tokens(n: int) -> str:
 
 def _load_companion_state() -> belkins_game.CompanionState:
     """Compute live CompanionState from rollups.json, game save, and account state files."""
-    rollups_path = WIDGET_DIR / "rollups.json"
+    rollups_path = _data_home() / "rollups.json"
     tokens_30d = 0
     tokens_today = 0
     usd_30d = 0.0
@@ -165,8 +529,8 @@ def _load_companion_state() -> belkins_game.CompanionState:
         active_codex_id = ""
 
     codex_rows: list[AccountRow] = []
-    codex_reg_path = WIDGET_DIR / "codex_accounts.json"
-    codex_snap_path = WIDGET_DIR / "codex_quota_snapshots.json"
+    codex_reg_path = _codex_registry_path()
+    codex_snap_path = _codex_snapshots_path()
     if codex_reg_path.is_file():
         try:
             reg_data = json.loads(codex_reg_path.read_text(encoding="utf-8"))
@@ -292,10 +656,10 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
     from rich.text import Text
     from textual.app import ComposeResult
     from textual.binding import Binding
-    from textual.widgets import Footer, ListView, Static
+    from textual.widgets import Footer, ListItem, ListView, Static
 
     class BelkinsHudPanel(Static):
-        """Top HUD inside the interactive TUI showing Companion, SparkCoins & Boss Raid HP."""
+        """Top HUD inside the interactive TUI showing Companion, SparkCoins, Boss HP & Update status."""
 
         def render(self) -> Text:
             palette = Palette.from_theme(self.app.current_theme)
@@ -310,7 +674,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             shiny = "★ " if "shiny_core" in comp.equipped_items else ""
 
             t = Text()
-            t.append("⚡ BELKINS CYBER-FORGE", style="bold #FF5C26")
+            t.append("⚡ BELKINS MISSION CONTROL", style="bold #FF5C26")
             t.append("  │  ", style=palette.muted)
             t.append(f"{shiny}#{st.stage} {st.name} ", style="bold")
             t.append(f"Lv.{comp.level}", style="bold #FAC22E")
@@ -322,6 +686,10 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             if eq_icons:
                 t.append("  │  ", style=palette.muted)
                 t.append(f"Relics: {eq_icons}", style="bold")
+            upd = _read_cached_update_info()
+            if upd is not None and getattr(upd, "update_available", False) and getattr(upd, "latest_version", None):
+                t.append("  │  ", style=palette.muted)
+                t.append(f"⬆ v{upd.latest_version} ready", style="bold #38D97A")
 
             t.append("\n")
             xp_w = 12
@@ -344,7 +712,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             return t
 
     class BelkinsResetRadarPanel(Static):
-        """Compact Reset Radar & Banked Credits HUD strip for the interactive TUI Watch view."""
+        """Compact Reset Radar, Codex & Antigravity HUD strip for the interactive TUI Watch view."""
 
         def render(self) -> Text:
             palette = Palette.from_theme(self.app.current_theme)
@@ -358,6 +726,44 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             rec = radar.recommendation
             nxt = _next_fleet_unlock(radar)
 
+            codex_active_lbl = ""
+            try:
+                cx_rows = _collect_codex_quota_rows()
+                cx_act = next((r for r in cx_rows if r.is_active), None)
+                if cx_act is not None:
+                    codex_active_lbl = f" (● {_sanitize_alias(cx_act.alias, vendor=VENDOR_CODEX, slot=cx_act.slot)})"
+            except Exception:
+                codex_active_lbl = ""
+
+            agy_summary_txt = ""
+            agy_style = "bold #4DB8FF"
+            try:
+                agy_snap = _load_antigravity_snapshot(live=False, respect_disabled=True, probe_gcp=False)
+                if agy_snap is not None and str(getattr(agy_snap, "probe_mode", "")) != "disabled":
+                    models = tuple(getattr(agy_snap, "models", ()) or ())
+                    g4 = [m for m in models if getattr(m, "family", "") == "gemini-4"]
+                    targets = g4 if g4 else [m for m in models if getattr(m, "family", "") != "partner"]
+                    if targets:
+                        ready_n = sum(1 for m in targets if getattr(m, "status", "") == "ready")
+                        ok_n = sum(1 for m in targets if getattr(m, "status", "") in {"ready", "plan_ok"})
+                        cap_n = sum(1 for m in targets if getattr(m, "status", "") == "capped")
+                        if cap_n:
+                            agy_summary_txt = f"✦ AGY {cap_n}/{len(targets)} capped"
+                            agy_style = "bold #F55454"
+                        elif ready_n:
+                            agy_summary_txt = f"✦ AGY G4 {ready_n}/{len(targets)} ready"
+                            agy_style = "bold #38D97A"
+                        else:
+                            agy_summary_txt = f"✦ AGY G4 {ok_n}/{len(targets)} ok"
+                        sh_st = str(getattr(getattr(agy_snap, "service_health", None), "status", "") or "")
+                        if sh_st == "operational":
+                            agy_summary_txt += " · GCP ok"
+                        elif sh_st in {"degraded", "outage"}:
+                            agy_summary_txt += f" · GCP {sh_st}"
+                            agy_style = "bold #FAC22E" if sh_st == "degraded" else "bold #F55454"
+            except Exception:
+                agy_summary_txt = ""
+
             t = Text()
             t.append("🔭 RESET RADAR", style="bold #4DB8FF")
             t.append("  │  ", style=palette.muted)
@@ -367,7 +773,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             )
             t.append("  │  ", style=palette.muted)
             t.append(
-                f"◈ Codex {cap.codex_free_seats:.1f}/{cap.codex_total_seats}",
+                f"◈ Codex {cap.codex_free_seats:.1f}/{cap.codex_total_seats}{codex_active_lbl}",
                 style="bold #38D97A" if cap.codex_free_seats > 0 else "bold #FAC22E",
             )
             t.append("  │  ", style=palette.muted)
@@ -385,6 +791,10 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                 t.append(f"↺ Credits {cred.live_available}× live{extra}", style="bold #FAC22E")
             else:
                 t.append("↺ Credits 0", style=palette.muted)
+
+            if agy_summary_txt:
+                t.append("  │  ", style=palette.muted)
+                t.append(agy_summary_txt, style=agy_style)
 
             t.append("  │  ", style=palette.muted)
             if nxt is not None:
@@ -420,7 +830,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             return t
 
     class BelkinsWatchScreen(WatchScreen):
-        """Live multi-account Watch screen enhanced with the unified Reset Radar strip."""
+        """Live multi-account Watch screen enhanced with unified Reset Radar, Codex & AGY strip."""
 
         def compose(self) -> ComposeResult:
             yield BelkinsResetRadarPanel(id="belkins-reset-radar")
@@ -435,16 +845,68 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             except Exception:
                 pass
 
+    class BelkinsAccountsPanel(AccountsPanel):
+        """AccountsPanel wrapper that rebrands leaked `cswap` commands to `bswap` while preserving Rich styles."""
+
+        def render(self) -> Text:
+            rendered = super().render()
+            plain = rendered.plain
+            # Same-length 5-char substitution preserves every Rich style span offset verbatim.
+            rebranded = _REBRAND_CSWAP_RE.sub("bswap", plain)
+            if rebranded == plain:
+                return rendered
+            out = Text(rebranded, style=rendered.style)
+            for span in rendered.spans:
+                out.stylize(span.style, span.start, span.end)
+            return out
+
+    class BelkinsSectionHeader(ListItem):
+        """Non-selectable visual section divider skipped automatically by ListView cursor movement."""
+
+        def __init__(self, title: str, *, first: bool = False) -> None:
+            cls = "menu-section-header menu-section-first" if first else "menu-section-header"
+            super().__init__(Static(title, markup=False, classes=cls), disabled=True)
+            self.action_id = ""
+
+    class BelkinsMenuItem(MenuItem):
+        """Cleanly aligned menu row with optional muted `[key]` shortcut prefix."""
+
+        def __init__(self, label: str, action_id: str, *, muted: bool = False) -> None:
+            key_match = re.match(r"^(\[[^\]]+\])\s+(.*)$", label)
+            if key_match and not muted:
+                key_tok, rest = key_match.group(1), key_match.group(2)
+                styled = Text()
+                styled.append(f"{key_tok:<4} ", style="bold #FF5C26")
+                styled.append(rest)
+                ListItem.__init__(self, Static(styled))
+                self.action_id = action_id
+                return
+            if label.startswith("     ") and not muted:
+                styled = Text()
+                styled.append("     ")
+                styled.append(label[5:])
+                ListItem.__init__(self, Static(styled))
+                self.action_id = action_id
+                return
+            super().__init__(label, action_id, muted=muted)
+
     class BelkinsDashboardScreen(DashboardScreen):
-        """Interactive arrow-key dashboard combining Claude Swap + Belkins Cyber-Forge."""
+        """Clean, scannable Belkins Usage Panel TUI with grouped sections and aligned hotkeys."""
 
         BINDINGS = [
-            Binding("s", "open_switch", "Switch accounts"),
+            Binding("s", "open_switch", "Switch"),
             Binding("w", "app.open_watch", "Watch"),
+            Binding("c", "open_codex", "Codex"),
+            Binding("a", "open_agy", "AGY"),
             Binding("u", "open_resets", "Resets"),
-            Binding("v", "open_vault", "Spark Vault"),
-            Binding("r", "open_raid", "Boss Raid"),
-            Binding("m", "open_morph", "Morph Form"),
+            Binding("d", "open_doctor", "Doctor"),
+            Binding("M", "open_capacity", "Capacity", show=False),
+            Binding("p", "open_panel", "Panel", show=False),
+            Binding("o", "open_dashboard", "Command Center", show=False),
+            Binding("U", "run_update", "Update", show=False),
+            Binding("v", "open_cyber_forge", "Cyber-Forge", show=False),
+            Binding("r", "open_raid", "Raid", show=False),
+            Binding("m", "open_morph", "Morph", show=False),
             Binding("escape,left", "menu_back", "Back", show=False),
             Binding("q", "app.quit", "Quit"),
             Binding("g", "app.open_auto", "Auto view", show=False),
@@ -455,7 +917,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
 
         def compose(self) -> ComposeResult:
             yield BelkinsHudPanel(id="belkins-hud")
-            yield AccountsPanel(id="accounts-panel")
+            yield BelkinsAccountsPanel(id="accounts-panel")
             yield Static("", id="menu-title")
             yield ListView(id="menu")
             yield Footer()
@@ -466,6 +928,46 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             except Exception:
                 pass
 
+        @staticmethod
+        def _is_section_id(action_id: str) -> bool:
+            return action_id.startswith("__section__:")
+
+        @classmethod
+        def _build_menu_widgets(cls, entries: MenuEntries) -> list[ListItem]:
+            widgets: list[ListItem] = []
+            seen_section = False
+            for label, action_id in entries:
+                if cls._is_section_id(action_id):
+                    widgets.append(BelkinsSectionHeader(label, first=not seen_section))
+                    seen_section = True
+                else:
+                    widgets.append(BelkinsMenuItem(label, action_id, muted=(action_id == "back")))
+            return widgets
+
+        @classmethod
+        def _first_selectable_index(cls, entries: MenuEntries, preferred: int = 0) -> int | None:
+            selectable = [i for i, (_lbl, aid) in enumerate(entries) if not cls._is_section_id(aid)]
+            if not selectable:
+                return None
+            if preferred in selectable:
+                return preferred
+            for i in selectable:
+                if i >= preferred:
+                    return i
+            return selectable[-1]
+
+        async def _render_menu(self) -> None:
+            _title, entries = self._menu_stack[-1]
+            if len(self._menu_stack) == 1:
+                crumb = "↑↓ navigate  ·  Enter select  ·  hotkey jumps"
+            else:
+                crumb = " › ".join(t for t, _ in self._menu_stack)
+            self.query_one("#menu-title", Static).update(crumb)
+            menu = self.query_one("#menu", ListView)
+            await menu.clear()
+            await menu.extend(self._build_menu_widgets(entries))
+            menu.index = self._first_selectable_index(entries, 0)
+
         async def _refresh_current_menu(self, entries: MenuEntries) -> None:
             if not self._menu_stack:
                 return
@@ -474,31 +976,214 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             menu = self.query_one("#menu", ListView)
             prev_idx = menu.index if menu.index is not None else 0
             await menu.clear()
-            await menu.extend(
-                MenuItem(label, action_id, muted=(action_id == "back"))
-                for label, action_id in entries
-            )
-            menu.index = min(prev_idx, max(0, len(entries) - 1))
+            await menu.extend(self._build_menu_widgets(entries))
+            menu.index = self._first_selectable_index(entries, prev_idx)
             self._refresh_hud()
 
         def _root_entries(self) -> MenuEntries:
+            upd_label = "Update Belkins Usage Panel"
+            try:
+                upd = _read_cached_update_info()
+                if upd is not None and getattr(upd, "update_available", False) and getattr(upd, "latest_version", None):
+                    upd_label = f"Update Belkins Usage Panel (v{upd.latest_version} ready)"
+            except Exception:
+                pass
+
+            forge_label = "Cyber-Forge (Vault · Raid · Morph · Trophies)…"
+            try:
+                comp = _load_companion_state()
+                if not getattr(comp, "daily_claimed", True):
+                    forge_label = "Cyber-Forge (Daily crate ready · Vault · Raid · Morph)…"
+            except Exception:
+                pass
+
             return [
-                ("Switch account…", "switch"),
-                ("Watch accounts", "watch"),
-                ("🔭 Reset Radar & Banked Credits…", "belkins-resets"),
-                ("🎁 Claim Daily Supply Crate (+150 CR & +15K XP)", "belkins-claim"),
-                ("⚡ Belkins Spark Vault (Buy / Equip Relics)…", "belkins-vault"),
-                ("⚔️ Boss Raid Arena (Strike Raid Boss)…", "belkins-raid"),
-                ("🧬 Morph Companion Form (8 Cyber-Forms)…", "belkins-morph"),
-                ("🏆 Hall of Fame (14 Trophies)…", "belkins-trophies"),
-                ("🌐 Open Belkins HTML Dashboard", "belkins-dashboard"),
-                ("🔄 Update Belkins Usage Bar (git pull + restart)", "belkins-update"),
-                ("Auto-switch view", "auto"),
-                ("Add account…", "add-menu"),
-                ("Disable / enable account…", "disable-menu"),
-                ("Remove account…", "remove-menu"),
-                ("Theme…", "theme-menu"),
-                ("Quit", "quit"),
+                ("FLEET", "__section__:fleet"),
+                ("[s] Switch account…", "switch"),
+                ("[w] Watch accounts", "watch"),
+                ("[c] Codex accounts…", "belkins-codex"),
+                ("[a] Antigravity & Gemini models…", "belkins-agy"),
+                ("[u] Reset Radar & credits…", "belkins-resets"),
+                ("[g] Auto-switch view", "auto"),
+                ("PANEL & TOOLS", "__section__:panel"),
+                ("[d] Doctor & Fable Guard…", "belkins-doctor"),
+                ("[M] Capacity · this Mac…", "belkins-capacity"),
+                ("[p] Menu-bar panel control…", "belkins-panel"),
+                ("[o] Open Command Center (HTML)", "belkins-dashboard"),
+                (f"[U] {upd_label}", "belkins-update"),
+                (f"[v] {forge_label}", "belkins-cyber-forge"),
+                ("ACCOUNTS", "__section__:accounts"),
+                ("     Add account…", "add-menu"),
+                ("     Disable / enable account…", "disable-menu"),
+                ("     Remove account…", "remove-menu"),
+                ("     Theme…", "theme-menu"),
+                ("[q] Quit", "quit"),
+            ]
+
+        def _cyber_forge_entries(self) -> MenuEntries:
+            return [
+                ("Claim Daily Supply Crate (+150 CR & +15K XP)", "belkins-claim"),
+                ("Belkins Spark Vault (Buy / Equip Relics)…", "belkins-vault"),
+                ("Boss Raid Arena (Strike Raid Boss)…", "belkins-raid"),
+                ("Morph Companion Form (8 Cyber-Forms)…", "belkins-morph"),
+                ("Hall of Fame (14 Trophies)…", "belkins-trophies"),
+                _BACK,
+            ]
+
+        def _codex_entries(self) -> MenuEntries:
+            from . import codex_accounts as cx_mod
+
+            entries: MenuEntries = []
+            now_ts = _now_ts()
+            rows_by_idx = _collect_codex_quota_rows(now=now_ts)
+            reg_entries = []
+            try:
+                reg_entries = list(cx_mod.Registry(_codex_registry_path()).entries())
+            except Exception:
+                reg_entries = []
+
+            enabled_rows_iter = iter(rows_by_idx)
+            for reg_e in reg_entries:
+                row = next(enabled_rows_iter, None) if reg_e.enabled else None
+                alias = _sanitize_alias(reg_e.alias, vendor=VENDOR_CODEX, slot=-1, account_id=reg_e.account_id)
+                if not reg_e.enabled:
+                    entries.append(
+                        (
+                            f"  [DISABLED]  {alias:<18} ({reg_e.account_id[:8]}) — Enter to enable",
+                            f"codex-enable:{reg_e.account_id}",
+                        )
+                    )
+                    continue
+                is_act = bool(row.is_active) if row is not None else False
+                mark = "● ACTIVE" if is_act else "  switch"
+                sd_s = f"7d {row.seven_day_pct:.0f}%" if (row is not None and row.seven_day_pct is not None) else "7d —"
+                note = _scrub_emails(str(getattr(row, "attention_note", "") or "")) if row is not None else ""
+                note_s = f"  ⚠ {note}" if note else ""
+                cred_a = getattr(row, "reset_credits_available", None) if row is not None else None
+                cred_s = f"  ↺ {cred_a}×" if isinstance(cred_a, int) and cred_a > 0 else ""
+                entries.append(
+                    (
+                        f"{mark:<10}  {alias:<18} ({reg_e.account_id[:8]})  {sd_s:<8}{cred_s}{note_s}",
+                        f"codex-switch:{reg_e.account_id}",
+                    )
+                )
+            if not entries:
+                entries.append(("No tracked Codex accounts yet — choose Login / Add below.", "codex-refresh"))
+            entries.append(("ACTIONS", "__section__:codex-actions"))
+            entries.append(("Login / Add Codex account (browser flow)…", "codex-login"))
+            entries.append(("Adopt pending Codex logins (new-*/auth.json)", "codex-adopt"))
+            entries.append(("Refresh Codex accounts", "codex-refresh"))
+            entries.append(_BACK)
+            return entries
+
+        def _agy_entries(self) -> MenuEntries:
+            entries: MenuEntries = []
+            try:
+                snap = _load_antigravity_snapshot(live=False, respect_disabled=False, probe_gcp=False)
+            except Exception:
+                snap = None
+            key_h = _inspect_agy_key_health()
+            key_s = f"configured ({key_h['source']})" if key_h["configured"] else "not set (`bswap agy key set`)"
+            if snap is None:
+                entries.append((f"Antigravity snapshot unavailable · Key: {key_s}", "agy-refresh"))
+            else:
+                probe_lbl = _AGY_PROBE_LABELS.get(str(snap.probe_mode), str(snap.probe_mode))
+                sh_st = str(getattr(snap.service_health, "status", "unknown") or "unknown").title()
+                entries.append(
+                    (
+                        f"Plan: {str(snap.plan_tier).title()}  │  Probe: {probe_lbl}  │  GCP: {sh_st}  │  Key: {key_s}",
+                        "agy-refresh",
+                    )
+                )
+                for b in getattr(snap, "quota_buckets", ()) or ():
+                    pct_s = f"{b.used_pct:.0f}% used" if b.used_pct is not None else "—"
+                    rst_s = f" (resets {b.reset_label})" if b.reset_label else ""
+                    entries.append((f"  Quota · {b.label:<16}  {pct_s}{rst_s}", "agy-refresh"))
+                for m in list(getattr(snap, "models", ()) or ())[:10]:
+                    if getattr(m, "family", "") == "partner":
+                        continue
+                    lbl = str(getattr(m, "status_label", "") or getattr(m, "status", ""))
+                    entries.append(
+                        (
+                            f"  {m.display_name:<24} [{lbl:<14}]  {_format_agy_model_meta(m)}",
+                            "agy-refresh",
+                        )
+                    )
+            entries.append(("ACTIONS", "__section__:agy-actions"))
+            entries.append(("Force live probe (Gemini API + GCP Health)", "agy-live-probe"))
+            entries.append(_BACK)
+            return entries
+
+        def _doctor_entries(self) -> MenuEntries:
+            bdir = _backup_dir()
+            fg = _fable_guard_enabled()
+            policy, policy_warnings = _read_autoswitch_policy(bdir)
+            bad_f, bad_d = _scan_state_permissions(_data_home(), _codex_accounts_dir())
+            stale_credit, stale_reason = _read_stale_credit_reason(_claude_config_path())
+            # The same three Machine checks as `bswap doctor` (`_capacity_issues`), so the two counters agree.
+            # Quick: this runs on the TUI's event loop at every Doctor keypress, and needs no CPU share.
+            cap_view = _capacity_machine_view(quick=True)
+            machine_cnt = len(cap_view["issues"])
+            issue_cnt = (
+                len(policy_warnings)
+                + (0 if fg else 1)
+                + (1 if stale_credit else 0)
+                + (1 if (bad_f or bad_d) else 0)
+                + machine_cnt
+            )
+            fg_label = "ON (Protected)" if fg else "OFF (Unprotected)"
+            entries: MenuEntries = [
+                (
+                    f"Fable Guard: {fg_label}  — Enter to toggle",
+                    "doctor-toggle-fable",
+                ),
+                (
+                    f"Policy: {policy.get('strategy', 'best')} @ {policy.get('threshold', 90):.0f}% "
+                    f"(weekly {policy.get('weeklyThreshold') or 'unset'} · model={policy.get('model') or 'unset'})",
+                    "doctor-refresh",
+                ),
+                (
+                    f"Health Summary: {issue_cnt} finding(s)"
+                    + (f" · stale credit={stale_reason}" if stale_credit else "")
+                    + (f" · {len(bad_f)} perm issue(s)" if bad_f else "")
+                    + (f" · {machine_cnt} machine" if machine_cnt else ""),
+                    "doctor-refresh",
+                ),
+                (
+                    f"Machine: {_capacity_headline(cap_view['snap']) if cap_view['enabled'] else 'switched off'}"
+                    "  — Enter for Capacity",
+                    "belkins-capacity",
+                ),
+                ("ACTIONS", "__section__:doctor-actions"),
+                ("Run `bswap doctor --fix` (auto-heal policy, perms, plist & credits)", "doctor-run-fix"),
+                ("Wake menu-bar panel now (<250ms live refresh)", "panel-wake"),
+                _BACK,
+            ]
+            return entries
+
+        def _capacity_entries(self) -> MenuEntries:
+            entries: MenuEntries = list(_capacity_menu_entries(_capacity_machine_view(with_room=True)))
+            entries.append(_BACK)
+            return entries
+
+        def _panel_entries(self) -> MenuEntries:
+            rt = _probe_panel_runtime()
+            pid_s = f" (PID {rt['pid']})" if rt["pid"] else ""
+            upd_s = f" · v{rt['latest_version']} ready" if rt["update_available"] and rt["latest_version"] else " · up to date"
+            return [
+                (
+                    f"{APP_BRAND}: {rt['status'].upper()}{pid_s} · v{rt['version']}{upd_s}",
+                    "panel-refresh-view",
+                ),
+                ("ACTIONS", "__section__:panel-actions"),
+                ("Refresh / wake panel (<250ms, no restart)", "panel-wake"),
+                ("Restart panel (kickstart -k)", "panel-restart"),
+                ("Reload LaunchAgent plist (bootout + bootstrap)", "panel-reload"),
+                ("Check for updates now", "panel-check-update"),
+                ("Open Command Center (HTML)", "belkins-dashboard"),
+                ("Start panel LaunchAgent", "panel-start"),
+                ("Stop panel LaunchAgent", "panel-stop"),
+                _BACK,
             ]
 
         def _resets_entries(self) -> MenuEntries:
@@ -507,24 +1192,24 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             cred = radar.credits
             entries: MenuEntries = [
                 (
-                    f"✦ Claude Fable {cap.claude_fable_free_seats:.1f}/{cap.claude_fable_total_seats} free  │  "
-                    f"◈ Codex {cap.codex_free_seats:.1f}/{cap.codex_total_seats} free  │  "
-                    f"↺ Credits {cred.live_available}× live ({cred.total_usable}× usable)",
+                    f"Claude Fable {cap.claude_fable_free_seats:.1f}/{cap.claude_fable_total_seats} free  │  "
+                    f"Codex {cap.codex_free_seats:.1f}/{cap.codex_total_seats} free  │  "
+                    f"Credits {cred.live_available}× live ({cred.total_usable}× usable)",
                     "resets-refresh",
                 ),
             ]
             if radar.recommendation is not None:
                 entries.append(
                     (
-                        f"💡 {_scrub_emails(str(radar.recommendation.headline or ''))}",
+                        f"Advisor: {_scrub_emails(str(radar.recommendation.headline or ''))}",
                         "resets-advisor",
                     )
                 )
             for idx, ev in enumerate(radar.events[:12]):
                 badge = (
-                    "🔓 UNLOCK  "
+                    "UNLOCK  "
                     if ev.kind == "unlock"
-                    else ("⏳ EXPIRING" if ev.kind == "perishable" else "↺ RESET   ")
+                    else ("EXPIRING" if ev.kind == "perishable" else "RESET   ")
                 )
                 pct_s = f"{ev.used_pct:3.0f}%" if ev.used_pct is not None else " — "
                 entries.append(
@@ -543,18 +1228,18 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             entries: MenuEntries = []
             for idx, it in enumerate(comp.shop_items, start=1):
                 if it.slug == "rare_candy":
-                    status = f"[INJECT · 🪙 {it.price} (×{it.count})]"
+                    status = f"[INJECT · {it.price} CR (×{it.count})]"
                 elif it.equipped:
-                    status = "[EQUIPPED ✓ · Enter to unequip]"
+                    status = "[EQUIPPED · Enter to unequip]"
                 elif it.owned:
                     status = "[OWNED · Enter to equip]"
                 elif comp.coins_available >= it.price:
-                    status = f"[BUY · 🪙 {it.price}]"
+                    status = f"[BUY · {it.price} CR]"
                 else:
-                    status = f"[🔒 Need 🪙 {it.price} · Have 🪙 {comp.coins_available}]"
+                    status = f"[Need {it.price} CR · Have {comp.coins_available}]"
                 entries.append(
                     (
-                        f"{idx:>2}. {it.icon} {it.name:<20} {status:<32}  {it.description}",
+                        f"{idx:>2}. {it.name:<20} {status:<30}  {it.description}",
                         f"vault-item:{it.slug}",
                     )
                 )
@@ -566,19 +1251,19 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             boss = comp.boss
             return [
                 (
-                    f"⚔️ Strike {boss.spec.icon} {boss.spec.name} Lv.{boss.level} (1× Attack · {boss.player_atk} ATK · {boss.hp_current:,}/{boss.hp_max:,} HP)",
+                    f"Strike {boss.spec.name} Lv.{boss.level} (1× Attack · {boss.player_atk} ATK · {boss.hp_current:,}/{boss.hp_max:,} HP)",
                     "raid-strike:1",
                 ),
                 (
-                    f"🔥 Combo Strike (3× Attacks · Bounty: +{boss.spec.coin_reward} 🪙 & +{boss.spec.xp_reward:,} XP on slay)",
+                    f"Combo Strike (3× Attacks · Bounty: +{boss.spec.coin_reward} CR & +{boss.spec.xp_reward:,} XP on slay)",
                     "raid-strike:3",
                 ),
                 (
-                    "⚡ All-Out Blitz (5× Attacks)",
+                    "All-Out Blitz (5× Attacks)",
                     "raid-strike:5",
                 ),
                 (
-                    "💥 Hyper Barrage (10× Attacks)",
+                    "Hyper Barrage (10× Attacks)",
                     "raid-strike:10",
                 ),
                 _BACK,
@@ -588,7 +1273,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             comp = _load_companion_state()
             auto_mark = "● ACTIVE" if comp.selected_stage == 0 else "  select"
             entries: MenuEntries = [
-                (f"{auto_mark:<10}  ⚡ AUTO (Highest Unlocked Stage for Lv.{comp.level})", "morph-stage:0")
+                (f"{auto_mark:<10}  AUTO (Highest unlocked stage for Lv.{comp.level})", "morph-stage:0")
             ]
             for st in belkins_game.EVOLUTION_LINE:
                 is_cur = st.stage == comp.stage.stage and comp.selected_stage == st.stage
@@ -596,9 +1281,9 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                 if is_cur:
                     mark = "● ACTIVE"
                 elif unlocked:
-                    mark = "✓ UNLOCKED"
+                    mark = "✓ READY"
                 else:
-                    mark = f"🔒 Lv.{st.min_level}"
+                    mark = f"  Lv.{st.min_level}"
                 entries.append(
                     (
                         f"{mark:<10}  #{st.stage} {st.name:<15} ({st.passive:<22} · ATK {st.base_atk:>3}) — {st.lore}",
@@ -612,39 +1297,210 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             comp = _load_companion_state()
             entries: MenuEntries = []
             for idx, b in enumerate(comp.badges, start=1):
-                mark = "✓ UNLOCKED" if b.unlocked else "🔒 LOCKED "
+                mark = "✓ UNLOCKED" if b.unlocked else "· LOCKED  "
                 entries.append(
                     (
-                        f"{mark}  {b.icon} {b.name:<20} ({b.progress_text}) — {b.description}",
+                        f"{mark}  {b.name:<20} ({b.progress_text}) — {b.description}",
                         f"trophy-info:{idx - 1}",
                     )
                 )
             entries.append(_BACK)
             return entries
 
+        async def action_open_codex(self) -> None:
+            while len(self._menu_stack) > 1:
+                self._menu_stack.pop()
+            await self._push_menu("codex accounts", self._codex_entries())
+
+        async def action_open_agy(self) -> None:
+            while len(self._menu_stack) > 1:
+                self._menu_stack.pop()
+            await self._push_menu("antigravity & gemini", self._agy_entries())
+
+        async def action_open_doctor(self) -> None:
+            while len(self._menu_stack) > 1:
+                self._menu_stack.pop()
+            await self._push_menu("doctor & fable guard", self._doctor_entries())
+
+        async def action_open_capacity(self) -> None:
+            while len(self._menu_stack) > 1:
+                self._menu_stack.pop()
+            await self._push_menu("capacity", self._capacity_entries())
+
+        async def action_open_panel(self) -> None:
+            while len(self._menu_stack) > 1:
+                self._menu_stack.pop()
+            await self._push_menu("panel control", self._panel_entries())
+
         async def action_open_resets(self) -> None:
             while len(self._menu_stack) > 1:
                 self._menu_stack.pop()
-            await self._push_menu("🔭 reset radar", self._resets_entries())
+            await self._push_menu("reset radar", self._resets_entries())
+
+        async def action_open_dashboard(self) -> None:
+            await self._dispatch("belkins-dashboard")
+
+        async def action_run_update(self) -> None:
+            await self._dispatch("belkins-update")
+
+        async def action_open_cyber_forge(self) -> None:
+            while len(self._menu_stack) > 1:
+                self._menu_stack.pop()
+            await self._push_menu("cyber-forge", self._cyber_forge_entries())
 
         async def action_open_vault(self) -> None:
             while len(self._menu_stack) > 1:
                 self._menu_stack.pop()
-            await self._push_menu("⚡ spark vault", self._vault_entries())
+            await self._push_menu("spark vault", self._vault_entries())
 
         async def action_open_raid(self) -> None:
             while len(self._menu_stack) > 1:
                 self._menu_stack.pop()
-            await self._push_menu("⚔️ boss raid arena", self._raid_entries())
+            await self._push_menu("boss raid arena", self._raid_entries())
 
         async def action_open_morph(self) -> None:
             while len(self._menu_stack) > 1:
                 self._menu_stack.pop()
-            await self._push_menu("🧬 morph cyber-form", self._morph_entries())
+            await self._push_menu("morph cyber-form", self._morph_entries())
 
         async def _dispatch(self, action_id: str) -> None:
+            if not action_id or self._is_section_id(action_id):
+                return
+            if action_id == "belkins-cyber-forge":
+                await self._push_menu("cyber-forge", self._cyber_forge_entries())
+                return
+            if action_id == "belkins-codex":
+                await self._push_menu("codex accounts", self._codex_entries())
+                return
+            if action_id == "codex-refresh":
+                await self._refresh_current_menu(self._codex_entries())
+                self.app.notify("Codex accounts refreshed")
+                return
+            if action_id.startswith("codex-switch:"):
+                acc_id = action_id.split(":", 1)[1]
+                from . import codex_accounts as cx_mod
+
+                ok, msg = cx_mod.safe_switch_codex_auth(
+                    acc_id,
+                    accounts_dir=_codex_accounts_dir(),
+                    auth_path=_codex_auth_path(),
+                )
+                if ok:
+                    _notify_panel_wake(("codex",))
+                self.app.notify(
+                    f"Switched Codex account ({acc_id[:8]})" if ok else f"Switch failed: {msg}",
+                    severity="information" if ok else "warning",
+                )
+                await self._refresh_current_menu(self._codex_entries())
+                return
+            if action_id.startswith("codex-enable:"):
+                acc_id = action_id.split(":", 1)[1]
+                from . import codex_accounts as cx_mod
+
+                ok, msg = cx_mod.set_codex_enabled(acc_id, True, registry_path=_codex_registry_path())
+                if ok:
+                    _notify_panel_wake(("codex",))
+                self.app.notify(msg, severity="information" if ok else "warning")
+                await self._refresh_current_menu(self._codex_entries())
+                return
+            if action_id == "codex-login":
+                rc = _cmd_codex(["login", "--terminal"])
+                self.app.notify(
+                    "Opened Terminal for Codex login" if rc == 0 else "Could not start Codex login",
+                    severity="information" if rc == 0 else "warning",
+                )
+                return
+            if action_id == "codex-adopt":
+                rc = _cmd_codex(["adopt", "--replace"])
+                if rc == 0:
+                    _notify_panel_wake(("codex",))
+                self.app.notify(
+                    "Checked & adopted pending Codex logins" if rc == 0 else "No pending logins adopted",
+                    severity="information" if rc == 0 else "warning",
+                )
+                await self._refresh_current_menu(self._codex_entries())
+                return
+
+            if action_id == "belkins-agy":
+                await self._push_menu("antigravity & gemini", self._agy_entries())
+                return
+            if action_id == "agy-refresh":
+                await self._refresh_current_menu(self._agy_entries())
+                self.app.notify("Antigravity view refreshed")
+                return
+            if action_id == "agy-live-probe":
+                try:
+                    _load_antigravity_snapshot(live=True, respect_disabled=False, probe_gcp=True)
+                    _notify_panel_wake(("antigravity",))
+                    self.app.notify("Antigravity live probe completed")
+                except Exception as exc:
+                    self.app.notify(f"Live probe failed: {exc}", severity="warning")
+                await self._refresh_current_menu(self._agy_entries())
+                return
+
+            if action_id == "belkins-doctor":
+                await self._push_menu("doctor & fable guard", self._doctor_entries())
+                return
+            if action_id == "doctor-refresh":
+                await self._refresh_current_menu(self._doctor_entries())
+                return
+            if action_id == "doctor-toggle-fable":
+                store = _widget_settings_store()
+                new_val = not bool(store.get("belkins_fable_guard", True))
+                store.set("belkins_fable_guard", new_val)
+                _notify_panel_wake(("settings", "accounts"))
+                self.app.notify(f"Fable Guard {'ENABLED' if new_val else 'DISABLED'}")
+                await self._refresh_current_menu(self._doctor_entries())
+                return
+            if action_id == "doctor-run-fix":
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = _cmd_doctor(["--fix"])
+                self.app.notify(
+                    "Doctor --fix completed & woke panel" if rc == 0 else "Doctor --fix reported issues",
+                    severity="information" if rc == 0 else "warning",
+                )
+                await self._refresh_current_menu(self._doctor_entries())
+                return
+
+            if action_id == "belkins-panel":
+                await self._push_menu("panel control", self._panel_entries())
+                return
+            if action_id == "panel-refresh-view":
+                await self._refresh_current_menu(self._panel_entries())
+                return
+            if action_id == "panel-wake":
+                woke = _notify_panel_wake(("all",))
+                self.app.notify("Sent <250ms wake to panel" if woke else "Wrote wake signal (panel stopped)")
+                await self._refresh_current_menu(self._panel_entries() if self._menu_stack and "panel" in self._menu_stack[-1][0] else self._doctor_entries())
+                return
+            if action_id in {"panel-restart", "panel-reload", "panel-start", "panel-stop", "panel-check-update"}:
+                bar_sub = {
+                    "panel-restart": "restart",
+                    "panel-reload": "reload",
+                    "panel-start": "on",
+                    "panel-stop": "off",
+                    "panel-check-update": "check-update",
+                }[action_id]
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = _cmd_bar([bar_sub])
+                self.app.notify(
+                    f"Panel `{bar_sub}` succeeded" if rc == 0 else f"Panel `{bar_sub}` failed",
+                    severity="information" if rc == 0 else "warning",
+                )
+                await self._refresh_current_menu(self._panel_entries())
+                return
+
+            if action_id == "belkins-capacity":
+                await self._push_menu("capacity", self._capacity_entries())
+                return
+            if action_id == "capacity-refresh":
+                await self._refresh_current_menu(self._capacity_entries())
+                self.app.notify("Capacity refreshed")
+                return
             if action_id == "belkins-resets":
-                await self._push_menu("🔭 reset radar", self._resets_entries())
+                await self._push_menu("reset radar", self._resets_entries())
                 return
             if action_id == "resets-refresh":
                 await self._refresh_current_menu(self._resets_entries())
@@ -663,17 +1519,19 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                 await self._refresh_current_menu(self._resets_entries())
                 return
             if action_id == "belkins-vault":
-                await self._push_menu("⚡ spark vault", self._vault_entries())
+                await self._push_menu("spark vault", self._vault_entries())
                 return
             if action_id.startswith("vault-item:"):
                 slug = action_id.split(":", 1)[1]
                 comp = _load_companion_state()
                 ok, msg = belkins_game.toggle_or_buy_shop_item(slug, comp.coins_earned)
+                if ok:
+                    _notify_panel_wake(("game",))
                 self.app.notify(msg, severity="information" if ok else "warning")
                 await self._refresh_current_menu(self._vault_entries())
                 return
             if action_id == "belkins-raid":
-                await self._push_menu("⚔️ boss raid arena", self._raid_entries())
+                await self._push_menu("boss raid arena", self._raid_entries())
                 return
             if action_id.startswith("raid-strike:"):
                 strikes = int(action_id.split(":", 1)[1])
@@ -681,61 +1539,86 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                 for _ in range(strikes):
                     comp = _load_companion_state()
                     _ok, last_msg = belkins_game.strike_raid_boss(comp)
+                _notify_panel_wake(("game",))
                 prefix = f"[{strikes}× Strike] " if strikes > 1 else ""
                 self.app.notify(f"{prefix}{last_msg}")
                 await self._refresh_current_menu(self._raid_entries())
                 return
             if action_id == "belkins-morph":
-                await self._push_menu("🧬 morph cyber-form", self._morph_entries())
+                await self._push_menu("morph cyber-form", self._morph_entries())
                 return
             if action_id.startswith("morph-stage:"):
                 st_num = int(action_id.split(":", 1)[1])
                 comp = _load_companion_state()
                 ok, msg = belkins_game.select_companion_stage(st_num, comp.level)
+                if ok:
+                    _notify_panel_wake(("game",))
                 self.app.notify(msg, severity="information" if ok else "warning")
                 await self._refresh_current_menu(self._morph_entries())
                 return
             if action_id == "belkins-trophies":
-                await self._push_menu("🏆 hall of fame", self._trophy_entries())
+                await self._push_menu("hall of fame", self._trophy_entries())
                 return
             if action_id.startswith("trophy-info:"):
                 idx = int(action_id.split(":", 1)[1])
                 comp = _load_companion_state()
                 if 0 <= idx < len(comp.badges):
                     b = comp.badges[idx]
-                    state_txt = "UNLOCKED (+250 🪙)" if b.unlocked else f"Progress: {b.progress_text}"
-                    self.app.notify(f"{b.icon} {b.name}: {b.description} [{state_txt}]")
+                    state_txt = "UNLOCKED (+250 CR)" if b.unlocked else f"Progress: {b.progress_text}"
+                    self.app.notify(f"{b.name}: {b.description} [{state_txt}]")
                 return
             if action_id == "belkins-dashboard":
-                _cmd_dashboard()
-                self.app.notify("Opened Belkins HTML Dashboard in browser")
+                _cmd_dashboard([])
+                self.app.notify(f"Opened {APP_BRAND} — Command Center in browser")
                 return
             if action_id == "belkins-claim":
                 ok, msg = belkins_game.claim_daily_supply_drop()
+                if ok:
+                    _notify_panel_wake(("game",))
                 self._refresh_hud()
                 self.app.notify(msg, severity="information" if ok else "warning")
                 return
             if action_id == "belkins-update":
                 rc = _cmd_update([])
                 self.app.notify(
-                    "Belkins Usage Bar updated & restarted!" if rc == 0 else "Update failed — run `bswap update` in terminal",
+                    f"{APP_BRAND} updated & restarted!"
+                    if rc == 0
+                    else "Update failed — run `bswap update` in terminal",
                     severity="information" if rc == 0 else "warning",
                 )
                 return
 
             await super()._dispatch(action_id)
+            if (
+                action_id in {"switch", "add-menu", "disable-menu", "remove-menu"}
+                or action_id.startswith(("switch:", "enable:", "disable:", "remove:", "add:"))
+            ):
+                _notify_panel_wake(("accounts",))
 
     class BelkinsTuiApp(CswapApp):
-        """Belkins Swap interactive Textual application."""
+        """Belkins Usage Panel interactive Textual application."""
 
-        TITLE = "Belkins Swap (bswap)"
+        TITLE = "Belkins Usage Panel (bswap)"
         CSS_PATH = Path(inspect.getfile(cswap_app_mod)).with_name("cswap.tcss")
         CSS = """
         #belkins-hud, #belkins-reset-radar {
             height: auto;
-            padding: 1 3;
+            padding: 0 3;
             background: $background;
             border-bottom: solid $panel;
+        }
+        #menu ListItem:disabled {
+            background: transparent;
+            border-left: thick $background;
+            opacity: 1.0;
+        }
+        #menu .menu-section-header {
+            color: $secondary;
+            text-style: bold;
+            padding-top: 1;
+        }
+        #menu .menu-section-first {
+            padding-top: 0;
         }
         """
 
@@ -826,6 +1709,7 @@ def _cmd_raid(args: list[str]) -> int:
         comp = _load_companion_state()
         _ok, msg = belkins_game.strike_raid_boss(comp)
         print(f"  {BOLD}[Strike {i + 1}/{strikes}]{RESET} {msg}")
+    _notify_panel_wake(("game",))
     print()
     _print_banner()
     return 0
@@ -834,7 +1718,9 @@ def _cmd_raid(args: list[str]) -> int:
 def _cmd_morph(args: list[str]) -> int:
     comp = _load_companion_state()
     if not args or args[0].lower() in {"auto", "0", "reset"}:
-        _ok, msg = belkins_game.select_companion_stage(0, comp.level)
+        ok, msg = belkins_game.select_companion_stage(0, comp.level)
+        if ok:
+            _notify_panel_wake(("game",))
         print(f"{GREEN}✓ {msg}{RESET}\n")
         _print_banner()
         return 0
@@ -848,6 +1734,8 @@ def _cmd_morph(args: list[str]) -> int:
                 st_num = s.stage
                 break
     ok, msg = belkins_game.select_companion_stage(st_num, comp.level)
+    if ok:
+        _notify_panel_wake(("game",))
     print(f"{GREEN if ok else RED}{'✓' if ok else '✗'} {msg}{RESET}\n")
     _print_banner()
     return 0 if ok else 1
@@ -900,6 +1788,8 @@ def _cmd_shop(args: list[str]) -> int:
             print(f"Available items: {', '.join(it.slug for it in belkins_game.SHOP_CATALOG)}")
             return 1
         ok, msg = belkins_game.toggle_or_buy_shop_item(slug, comp.coins_earned)
+        if ok:
+            _notify_panel_wake(("game",))
         color = GREEN if ok else RED
         print(f"{color}{'✓' if ok else '✗'} {msg}{RESET}\n")
         comp = _load_companion_state()
@@ -942,46 +1832,1152 @@ def _cmd_shop(args: list[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Self-Contained Panel LaunchAgent, Launcher & Runtime Helpers
+# ---------------------------------------------------------------------------
+
+_sleep = time.sleep
+
+
+def _atomic_write_text_mode(path: Path, content: str, mode: int) -> None:
+    """Atomically write UTF-8 text to *path* with explicit permissions *mode*."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_plist(path: Path, payload: Mapping[str, Any], mode: int = 0o600) -> None:
+    """Atomically write XML plist *payload* to *path* at mode ``0o600``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            plistlib.dump(dict(payload), handle, fmt=plistlib.FMT_XML, sort_keys=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _is_tcc_protected_path(path: Path) -> bool:
+    """Return True if *path* lives inside macOS TCC-guarded Desktop/Documents/Downloads."""
+    try:
+        resolved = path.expanduser().resolve()
+        home = Path.home().resolve()
+    except OSError:
+        resolved = path.expanduser()
+        home = Path.home()
+    for folder in ("Desktop", "Documents", "Downloads"):
+        tcc_root = home / folder
+        if resolved == tcc_root or tcc_root in resolved.parents:
+            return True
+    return False
+
+
+def _preferred_panel_python(widget_dir: Path) -> str:
+    """Choose the best Python interpreter for ``run.sh`` and ``~/.local/bin/bswap``."""
+    uv_py = _uv_tool_python()
+    if uv_py is not None and uv_py.is_file():
+        return str(uv_py)
+    local_venv_py = widget_dir / ".venv" / "bin" / "python"
+    if local_venv_py.is_file():
+        return str(local_venv_py)
+    return sys.executable
+
+
+def _build_run_sh_content(widget_dir: Path, python_bin: str) -> str:
+    """Render the self-healing ``run.sh`` launcher matching ``install.sh``."""
+    here_q = shlex.quote(str(widget_dir))
+    py_q = shlex.quote(str(python_bin))
+    here_comment = str(widget_dir).replace("\n", " ")
+    return "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            f"# Launch {APP_BRAND} (foreground; Ctrl-C or menu Quit to stop).",
+            f"# {APP_BRAND} install: {here_comment}",
+            f"WIDGET_DIR={here_q}",
+            f"PY={py_q}",
+            'if [ ! -x "$PY" ]; then',
+            '  UV_BIN=""',
+            "  if command -v uv >/dev/null 2>&1; then",
+            '    UV_BIN="$(command -v uv)"',
+            "  else",
+            '    for _cand in "$HOME/.local/bin/uv" "/opt/homebrew/bin/uv" "/usr/local/bin/uv" "$HOME/.cargo/bin/uv"; do',
+            '      if [ -x "$_cand" ]; then',
+            '        UV_BIN="$_cand"',
+            "        break",
+            "      fi",
+            "    done",
+            "  fi",
+            '  TOOLS_DIR=""',
+            '  if [ -n "$UV_BIN" ]; then',
+            '    TOOLS_DIR="$("$UV_BIN" tool dir 2>/dev/null || true)"',
+            "  fi",
+            '  if [ -z "$TOOLS_DIR" ]; then',
+            '    TOOLS_DIR="${UV_TOOL_DIR:-$HOME/.local/share/uv/tools}"',
+            "  fi",
+            '  if [ -n "$TOOLS_DIR" ] && [ -x "$TOOLS_DIR/claude-swap/bin/python" ]; then',
+            '    PY="$TOOLS_DIR/claude-swap/bin/python"',
+            '    echo "[run.sh] interpreter moved — re-resolved to $PY" >&2',
+            "  else",
+            '    echo "[run.sh] FATAL: python not found at $PY (venv removed or moved?). Re-run: $WIDGET_DIR/install.sh" >&2',
+            "    exit 1",
+            "  fi",
+            "fi",
+            'cd "$WIDGET_DIR" && exec "$PY" -m cc_usage_widget "$@"',
+            "",
+        ]
+    )
+
+
+def _build_bswap_launcher_content(widget_dir: Path, python_bin: str) -> str:
+    """Render ``~/.local/bin/bswap`` matching ``install.sh`` (safe quoting + ``uv tool dir`` fallback)."""
+    here_q = shlex.quote(str(widget_dir))
+    py_q = shlex.quote(str(python_bin))
+    here_comment = str(widget_dir).replace("\n", " ")
+    return "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            f"# {APP_BRAND} CLI launcher (`bswap`).",
+            f"# {APP_BRAND} install: {here_comment}",
+            "set -euo pipefail",
+            f"WIDGET_DIR={here_q}",
+            f"PY={py_q}",
+            'if [ ! -x "$PY" ]; then',
+            '  UV_BIN=""',
+            "  if command -v uv >/dev/null 2>&1; then",
+            '    UV_BIN="$(command -v uv)"',
+            "  else",
+            '    for _cand in "$HOME/.local/bin/uv" "/opt/homebrew/bin/uv" "/usr/local/bin/uv" "$HOME/.cargo/bin/uv"; do',
+            '      if [ -x "$_cand" ]; then',
+            '        UV_BIN="$_cand"',
+            "        break",
+            "      fi",
+            "    done",
+            "  fi",
+            '  TOOLS_DIR=""',
+            '  if [ -n "$UV_BIN" ]; then',
+            '    TOOLS_DIR="$("$UV_BIN" tool dir 2>/dev/null || true)"',
+            "  fi",
+            '  if [ -z "$TOOLS_DIR" ]; then',
+            '    TOOLS_DIR="${UV_TOOL_DIR:-$HOME/.local/share/uv/tools}"',
+            "  fi",
+            '  if [ -n "$TOOLS_DIR" ] && [ -x "$TOOLS_DIR/claude-swap/bin/python" ]; then',
+            '    PY="$TOOLS_DIR/claude-swap/bin/python"',
+            "  else",
+            '    PY="python3"',
+            "  fi",
+            "fi",
+            'export PYTHONSAFEPATH=1',
+            'export PYTHONPATH="$WIDGET_DIR${PYTHONPATH:+:$PYTHONPATH}"',
+            'exec "$PY" -m cc_usage_widget.bswap_cli "$@"',
+            "",
+        ]
+    )
+
+
+def _build_belkins_launcher_content() -> str:
+    """Render ``~/.local/bin/belkins`` alias launcher matching ``install.sh``."""
+    return "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            f"# {APP_BRAND} CLI launcher (`belkins` alias for `bswap`).",
+            'exec "$HOME/.local/bin/bswap" "$@"',
+            "",
+        ]
+    )
+
+
+def _build_panel_plist_dict(
+    widget_dir: Path,
+    *,
+    env_source: Mapping[str, str] | None = None,
+    existing: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct the canonical ``com.cc-usage-widget`` LaunchAgent dictionary."""
+    env_map = os.environ if env_source is None else env_source
+    data: dict[str, Any] = {
+        "Label": _LAUNCH_AGENT_LABEL,
+        "ProgramArguments": [str(widget_dir / "run.sh")],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ProcessType": "Interactive",
+        "ExitTimeOut": 20,
+        "ThrottleInterval": 60,
+        "StandardOutPath": str(widget_dir / "logs" / "widget.log"),
+        "StandardErrorPath": str(widget_dir / "logs" / "widget.log"),
+    }
+    forwarded: dict[str, str] = {}
+    if isinstance(existing, Mapping) and isinstance(existing.get("EnvironmentVariables"), Mapping):
+        for k in _FORWARDED_ENV_KEYS:
+            if k in existing["EnvironmentVariables"]:
+                forwarded[k] = str(existing["EnvironmentVariables"][k])
+    for k in _FORWARDED_ENV_KEYS:
+        if k in env_map:
+            forwarded[k] = str(env_map[k])
+    if forwarded:
+        data["EnvironmentVariables"] = forwarded
+    return data
+
+
+def _inspect_panel_plist(
+    plist_path: Path,
+    widget_dir: Path,
+    *,
+    tls_cert_standing: bool = False,
+) -> dict[str, Any]:
+    """Inspect ``com.cc-usage-widget.plist`` for permissions, drift, and TCC/env issues."""
+    info: dict[str, Any] = {
+        "path": str(plist_path),
+        "exists": False,
+        "is_symlink": False,
+        "mode": None,
+        "bad_mode": False,
+        "parse_error": False,
+        "exit_timeout": None,
+        "throttle_interval": None,
+        "program_arg": None,
+        "dead_program": False,
+        "tcc_path": False,
+        "missing_forwarded_env": [],
+        "tls_missing_ca": False,
+        "drifted": False,
+        "issues": [],
+        "data": None,
+    }
+    try:
+        st = plist_path.lstat()
+    except OSError:
+        return info
+    info["exists"] = True
+    if stat.S_ISLNK(st.st_mode):
+        info["is_symlink"] = True
+        info["issues"].append(f"{plist_path.name} is a symlink (refusing to modify symlinked LaunchAgent)")
+        return info
+    mode = stat.S_IMODE(st.st_mode)
+    info["mode"] = mode
+    if mode != 0o600:
+        info["bad_mode"] = True
+        info["drifted"] = True
+        info["issues"].append(
+            f"LaunchAgent plist permissions are {oct(mode)} (expected 0o600)"
+        )
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+    except Exception:
+        info["parse_error"] = True
+        info["drifted"] = True
+        info["issues"].append("LaunchAgent plist is malformed / unreadable XML")
+        return info
+    if not isinstance(data, Mapping):
+        info["parse_error"] = True
+        info["drifted"] = True
+        info["issues"].append("LaunchAgent plist root is not a dictionary")
+        return info
+    info["data"] = dict(data)
+
+    exit_to = data.get("ExitTimeOut")
+    info["exit_timeout"] = exit_to if isinstance(exit_to, int) else None
+    if not isinstance(exit_to, int) or exit_to < 20:
+        info["drifted"] = True
+        info["issues"].append(f"LaunchAgent ExitTimeOut={exit_to!r} (< 20s risks SIGKILL mid-flush)")
+
+    throttle = data.get("ThrottleInterval")
+    info["throttle_interval"] = throttle if isinstance(throttle, int) else None
+    if not isinstance(throttle, int) or throttle < 60:
+        info["drifted"] = True
+        info["issues"].append(f"LaunchAgent ThrottleInterval={throttle!r} (< 60s)")
+
+    prog_args = data.get("ProgramArguments")
+    prog0 = str(prog_args[0]) if isinstance(prog_args, list) and prog_args else ""
+    info["program_arg"] = prog0 or None
+    if not prog0 or not Path(prog0).is_file():
+        info["dead_program"] = True
+        info["drifted"] = True
+        info["issues"].append(f"LaunchAgent ProgramArguments target missing: {prog0 or '<unset>'}")
+    else:
+        if _is_tcc_protected_path(Path(prog0)):
+            info["tcc_path"] = True
+            info["issues"].append(
+                f"LaunchAgent runs from macOS TCC-protected folder ({prog0}) — move install to ~/.claude/cc-usage-widget"
+            )
+
+    env_vars = data.get("EnvironmentVariables")
+    plist_env = dict(env_vars) if isinstance(env_vars, Mapping) else {}
+    missing_env = [
+        k for k in _FORWARDED_ENV_KEYS if k in os.environ and plist_env.get(k) != os.environ[k]
+    ]
+    if missing_env:
+        info["missing_forwarded_env"] = missing_env
+        info["drifted"] = True
+        info["issues"].append(
+            f"LaunchAgent missing forwarded environment variable(s): {', '.join(missing_env)}"
+        )
+    if tls_cert_standing and not any(
+        plist_env.get(k) for k in ("SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "https_proxy")
+    ):
+        info["tls_missing_ca"] = True
+        info["issues"].append(
+            "Standing tls-cert error while LaunchAgent plist has no SSL_CERT_FILE / SSL_CERT_DIR / HTTPS_PROXY forwarded"
+        )
+    return info
+
+
+def _inspect_launchers(widget_dir: Path) -> dict[str, Any]:
+    """Inspect ``~/.local/bin/{bswap,belkins}`` and ``PATH`` hygiene."""
+    bin_dir = _local_bin_dir()
+    bswap_bin = bin_dir / "bswap"
+    belkins_bin = bin_dir / "belkins"
+    stale_bswap = False
+    stale_belkins = False
+    reasons: list[str] = []
+
+    if bswap_bin.is_file() and not bswap_bin.is_symlink():
+        try:
+            txt = bswap_bin.read_text(encoding="utf-8", errors="replace")
+            if (
+                "sys.path.insert" in txt
+                or "cc_usage_widget.bswap_cli" not in txt
+                or "tool dir" not in txt
+                or "PYTHONSAFEPATH=1" not in txt
+            ):
+                stale_bswap = True
+                reasons.append(f"stale {bswap_bin} launcher (missing PYTHONSAFEPATH / PYTHONPATH / uv tool dir fallback)")
+        except OSError:
+            stale_bswap = True
+            reasons.append(f"unreadable {bswap_bin}")
+    elif not bswap_bin.exists():
+        stale_bswap = True
+        reasons.append(f"{bswap_bin} missing")
+
+    if belkins_bin.is_file() and not belkins_bin.is_symlink():
+        try:
+            txt = belkins_bin.read_text(encoding="utf-8", errors="replace")
+            if "bswap" not in txt:
+                stale_belkins = True
+                reasons.append(f"stale {belkins_bin} alias launcher")
+        except OSError:
+            stale_belkins = True
+            reasons.append(f"unreadable {belkins_bin}")
+    elif not belkins_bin.exists():
+        stale_belkins = True
+        reasons.append(f"{belkins_bin} missing")
+
+    path_entries = [p for p in (os.environ.get("PATH") or "").split(":") if p]
+    bin_resolved = str(bin_dir)
+    in_path = any(
+        os.path.normpath(os.path.expanduser(p)) == os.path.normpath(bin_resolved)
+        for p in path_entries
+    )
+    return {
+        "bin_dir": str(bin_dir),
+        "bswap_exists": bswap_bin.is_file(),
+        "belkins_exists": belkins_bin.is_file(),
+        "stale_bswap": stale_bswap,
+        "stale_belkins": stale_belkins,
+        "in_path": in_path,
+        "reasons": reasons,
+    }
+
+
+def _refresh_launchers_and_plist(
+    widget_dir: Path,
+    *,
+    refresh_run_sh: bool = True,
+    refresh_cli: bool = True,
+    refresh_plist_if_drifted: bool = True,
+    create_plist_if_missing: bool = False,
+) -> dict[str, bool]:
+    """Refresh ``run.sh``, ``~/.local/bin/{bswap,belkins}``, and ``com.cc-usage-widget.plist``."""
+    out = {
+        "run_sh_updated": False,
+        "launchers_updated": False,
+        "plist_updated": False,
+    }
+    py_bin = _preferred_panel_python(widget_dir)
+
+    if refresh_run_sh:
+        run_sh = widget_dir / "run.sh"
+        desired_run = _build_run_sh_content(widget_dir, py_bin)
+        try:
+            current_run = run_sh.read_text(encoding="utf-8", errors="replace") if run_sh.is_file() else ""
+            if current_run != desired_run or not os.access(run_sh, os.X_OK):
+                _atomic_write_text_mode(run_sh, desired_run, 0o755)
+                out["run_sh_updated"] = True
+        except OSError:
+            pass
+
+    logs_dir = widget_dir / "logs"
+    if logs_dir.is_dir() and not logs_dir.is_symlink():
+        try:
+            if stat.S_IMODE(logs_dir.stat().st_mode) & 0o077:
+                os.chmod(logs_dir, 0o700)
+        except OSError:
+            pass
+
+    if refresh_cli:
+        bin_dir = _local_bin_dir()
+        bswap_bin = bin_dir / "bswap"
+        belkins_bin = bin_dir / "belkins"
+        desired_bswap = _build_bswap_launcher_content(widget_dir, py_bin)
+        desired_belkins = _build_belkins_launcher_content()
+        try:
+            if not bswap_bin.is_symlink():
+                cur_b = bswap_bin.read_text(encoding="utf-8", errors="replace") if bswap_bin.is_file() else ""
+                if cur_b != desired_bswap or not os.access(bswap_bin, os.X_OK):
+                    _atomic_write_text_mode(bswap_bin, desired_bswap, 0o755)
+                    out["launchers_updated"] = True
+            if not belkins_bin.is_symlink():
+                cur_k = belkins_bin.read_text(encoding="utf-8", errors="replace") if belkins_bin.is_file() else ""
+                if cur_k != desired_belkins or not os.access(belkins_bin, os.X_OK):
+                    _atomic_write_text_mode(belkins_bin, desired_belkins, 0o755)
+                    out["launchers_updated"] = True
+        except OSError:
+            pass
+
+    if refresh_plist_if_drifted or create_plist_if_missing:
+        plist_path = _launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist"
+        plist_info = _inspect_panel_plist(plist_path, widget_dir)
+        should_write = False
+        if plist_info["is_symlink"]:
+            should_write = False
+        elif not plist_info["exists"]:
+            should_write = bool(create_plist_if_missing)
+        elif refresh_plist_if_drifted and (plist_info["drifted"] or plist_info["bad_mode"]):
+            should_write = True
+        if should_write:
+            try:
+                logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    os.chmod(logs_dir, 0o700)
+                except OSError:
+                    pass
+                new_plist = _build_panel_plist_dict(
+                    widget_dir, existing=plist_info.get("data")
+                )
+                _atomic_write_plist(plist_path, new_plist, mode=0o600)
+                out["plist_updated"] = True
+            except OSError:
+                pass
+    return out
+
+
+def _probe_lock_pid(widget_home: Path | None = None) -> tuple[int | None, bool]:
+    """Probe ``widget.lock`` via non-blocking ``flock`` -> ``(live_pid, stale_lock)``.
+
+    Never holds the lock across return; never kills or modifies ``widget.lock``.
+    """
+    lock_path = (_data_home() if widget_home is None else Path(widget_home)) / "widget.lock"
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), open_flags)
+    except OSError:
+        return None, False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None, False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                return None, False
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
+            tok = raw.splitlines()[0].strip() if raw else ""
+            try:
+                pid = int(tok)
+                return (pid if pid > 1 else None), False
+            except ValueError:
+                return None, False
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return None, True
+    except OSError:
+        return None, False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_cached_update_info() -> Any | None:
+    """Read cached ``UpdateInfo`` (or mock env) with zero network traffic."""
+    try:
+        mock_ver = (os.environ.get("BELKINS_MOCK_UPDATE_VERSION") or "").strip()
+        if mock_ver:
+            return updater.check_for_updates(enabled=True, cache_path=_update_cache_path())
+        cache_p = _update_cache_path()
+        if cache_p is not None and cache_p.is_file():
+            raw = json.loads(cache_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, Mapping) and raw.get("ok") and raw.get("latest_version"):
+                latest = updater.normalize_version(str(raw["latest_version"]))
+                cur = updater.normalize_version(WIDGET_VERSION)
+                if latest and cur:
+                    is_newer = updater.is_newer_version(latest, cur)
+                    return SimpleNamespace(
+                        update_available=is_newer,
+                        latest_version=latest,
+                        current_version=cur,
+                        release_url=str(raw.get("release_url") or ""),
+                    )
+    except Exception:
+        return None
+    return None
+
+
+def _launchd_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _launchagent_print(label: str = _LAUNCH_AGENT_LABEL) -> tuple[bool, int | None, str]:
+    """Run ``launchctl print gui/<uid>/<label>`` -> ``(loaded, pid, state_text)``."""
+    if sys.platform != "darwin" and not os.environ.get("BELKINS_TEST_LAUNCHCTL"):
+        return False, None, "non-macOS"
+    try:
+        proc = subprocess.run(
+            ["launchctl", "print", f"{_launchd_domain()}/{label}"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+    except Exception:
+        return False, None, "unavailable"
+    if getattr(proc, "returncode", 1) != 0:
+        return False, None, "stopped"
+    out = str(getattr(proc, "stdout", "") or "")
+    pid_m = re.search(r"\bpid\s*=\s*(\d+)", out)
+    state_m = re.search(r"\bstate\s*=\s*([A-Za-z0-9_-]+)", out)
+    pid = int(pid_m.group(1)) if pid_m else None
+    state = state_m.group(1) if state_m else ("running" if pid else "loaded")
+    return True, pid, state
+
+
+def _launchagent_stop(label: str = _LAUNCH_AGENT_LABEL, *, wait_s: float = 4.0) -> tuple[bool, str]:
+    """Boot out *label* and wait cleanly for teardown."""
+    domain = _launchd_domain()
+    try:
+        proc = subprocess.run(
+            ["launchctl", "bootout", f"{domain}/{label}"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while time.monotonic() < deadline:
+        loaded, _pid, _st = _launchagent_print(label)
+        if not loaded:
+            return True, "stopped"
+        _sleep(0.25)
+    loaded, _pid, _st = _launchagent_print(label)
+    if not loaded:
+        return True, "stopped"
+    if getattr(proc, "returncode", 1) == 0:
+        return True, "bootout sent"
+    err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+    return False, err or "still tearing down"
+
+
+def _launchagent_start(
+    plist_path: Path,
+    *,
+    label: str = _LAUNCH_AGENT_LABEL,
+    wait_s: float = 3.0,
+) -> tuple[bool, int | None, str]:
+    """Bootstrap *plist_path* (with retry), kickstart, and wait briefly for PID."""
+    domain = _launchd_domain()
+    if not plist_path.is_file():
+        return False, None, f"LaunchAgent plist missing at {plist_path}"
+    loaded, pid, _st = _launchagent_print(label)
+    if not loaded:
+        last_err = ""
+        for attempt in range(4):
+            try:
+                proc = subprocess.run(
+                    ["launchctl", "bootstrap", domain, str(plist_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+            except Exception as exc:
+                last_err = str(exc)
+                break
+            if getattr(proc, "returncode", 1) == 0:
+                loaded = True
+                break
+            loaded, pid, _st = _launchagent_print(label)
+            if loaded:
+                break
+            last_err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            if attempt < 3:
+                _sleep(0.35)
+        if not loaded:
+            return False, None, last_err or f"could not bootstrap {plist_path}"
+
+    try:
+        subprocess.run(
+            ["launchctl", "kickstart", f"{domain}/{label}"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while True:
+        loaded, pid, state = _launchagent_print(label)
+        if pid is None:
+            pid, _stale = _probe_lock_pid()
+        if pid is not None or time.monotonic() >= deadline:
+            return loaded or (pid is not None), pid, state
+        _sleep(0.25)
+
+
+def _launchagent_reload(
+    plist_path: Path,
+    *,
+    label: str = _LAUNCH_AGENT_LABEL,
+) -> tuple[bool, int | None, str]:
+    """Full LaunchAgent plist reload: ``bootout`` -> wait teardown -> ``bootstrap`` -> ``kickstart``."""
+    loaded, _pid, _st = _launchagent_print(label)
+    if loaded:
+        _ok, _msg = _launchagent_stop(label, wait_s=4.0)
+    return _launchagent_start(plist_path, label=label, wait_s=3.0)
+
+
+def _probe_panel_runtime(*, allow_launchctl: bool | None = None) -> dict[str, Any]:
+    """Gather unified runtime status of ``Belkins Usage Panel`` (never raises)."""
+    home = _data_home()
+    plist_path = _launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist"
+    plist_info = _inspect_panel_plist(plist_path, WIDGET_DIR)
+    lock_pid, lock_stale = _probe_lock_pid(home)
+
+    use_launchctl = (
+        allow_launchctl
+        if allow_launchctl is not None
+        else (os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") != "1" or _allow_home_launcher_ops())
+    )
+    la_loaded = False
+    la_pid: int | None = None
+    la_state = "skipped"
+    if use_launchctl:
+        la_loaded, la_pid, la_state = _launchagent_print(_LAUNCH_AGENT_LABEL)
+
+    pid = la_pid or lock_pid
+    running = bool(pid is not None or (la_loaded and la_state in {"running", "active", "loaded"}))
+    if running:
+        status_word = "running"
+    elif la_state in {"skipped", "non-macOS"} and not plist_info["exists"]:
+        status_word = "stopped"
+    else:
+        status_word = "stopped"
+
+    upd_info = _read_cached_update_info()
+    upd_avail = bool(getattr(upd_info, "update_available", False)) if upd_info is not None else False
+    upd_latest = getattr(upd_info, "latest_version", None) if upd_avail else None
+
+    return {
+        "brand": APP_BRAND,
+        "label": _LAUNCH_AGENT_LABEL,
+        "version": WIDGET_VERSION,
+        "runtime_version": updater.normalize_version(_installed_claude_swap_version()),
+        "running": running,
+        "status": status_word,
+        "pid": pid,
+        "lock_pid": lock_pid,
+        "lock_stale": lock_stale,
+        "launchagent_loaded": la_loaded,
+        "launchagent_state": la_state,
+        "plist_path": str(plist_path),
+        "plist_exists": plist_info["exists"],
+        "plist_mode": oct(plist_info["mode"]) if plist_info["mode"] is not None else None,
+        "plist_drifted": bool(plist_info["drifted"]),
+        "plist_issues": list(plist_info["issues"]),
+        "update_available": upd_avail,
+        "latest_version": upd_latest,
+        "fable_guard": _fable_guard_enabled(),
+        "log_path": str(_widget_log_path()),
+        "widget_home": str(home),
+    }
+
+
+def _bar_help_text() -> str:
+    return (
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap bar <subcommand>{RESET}  "
+        f"{DIM}(aliases: widget, menubar){RESET}\n"
+        f"  {ORANGE}status [--json]{RESET}     Live PID, LaunchAgent state, plist 0600 check, version, update & fleet summary\n"
+        f"  {ORANGE}on | start{RESET}          Load & start the {APP_BRAND} LaunchAgent\n"
+        f"  {ORANGE}off | stop{RESET}          Stop & unload the LaunchAgent cleanly\n"
+        f"  {ORANGE}restart{RESET}             Kickstart running panel (falls back to `on` if unloaded)\n"
+        f"  {ORANGE}reload{RESET}              Full bootout + wait + bootstrap to apply plist changes\n"
+        f"  {ORANGE}refresh{RESET}             Instant <250ms live wake across all panel scopes (no restart)\n"
+        f"  {ORANGE}logs [-n 50] [-f]{RESET}   Show or follow {_widget_log_path()}\n"
+        f"  {ORANGE}open{RESET}                Build fresh HTML Command Center & open in browser\n"
+        f"  {ORANGE}check-update{RESET}        Check GitHub releases for newer {APP_BRAND} & wake panel"
+    )
+
+
 def _cmd_bar(args: list[str]) -> int:
-    action = args[0] if args else "status"
-    uid = str(os.getuid())
-    if action == "restart":
-        res = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/com.cc-usage-widget"])
-        if res.returncode == 0:
-            print(f"{GREEN}✓ Belkins Usage Bar restarted.{RESET}")
-        return res.returncode
-    if action == "logs":
-        log_path = WIDGET_DIR / "logs" / "widget.log"
-        return subprocess.run(["tail", "-n", "40", str(log_path)]).returncode
-    usagebar_bin = Path.home() / ".local" / "bin" / "usagebar"
-    if usagebar_bin.is_file():
-        return subprocess.run([str(usagebar_bin), action, *args[1:]]).returncode
-    print(f"{RED}usagebar script not found at {usagebar_bin}{RESET}", file=sys.stderr)
-    return 1
+    """Self-contained native controller for ``Belkins Usage Panel`` (zero external ``usagebar`` dependency)."""
+    action = args[0].strip().lower() if args else "status"
+    rest = args[1:] if args else []
 
-
-def _cmd_dashboard() -> int:
-    dash_path = WIDGET_DIR / "dashboard.html"
-    if dash_path.is_file():
-        subprocess.run(["open", str(dash_path)])
-        print(f"{GREEN}✓ Opened Belkins Companion & Usage Dashboard:{RESET} {dash_path}")
+    if action in {"-h", "--help", "help"}:
+        print(_bar_help_text())
         return 0
-    print(f"{RED}Dashboard file not found at {dash_path}. Click 'Open Usage Dashboard' in the menu bar first.{RESET}")
-    return 1
+
+    if action in {"status", "info"}:
+        as_json = any(a in {"--json", "-j"} for a in rest)
+        rt = _probe_panel_runtime(allow_launchctl=True)
+        policy, _ = _read_autoswitch_policy(_backup_dir())
+        claude_rows, _sent = _collect_claude_radar_rows()
+        codex_rows = _collect_codex_quota_rows()
+        active_claude = next((r for r in claude_rows if r.is_active), None)
+        active_codex = next((r for r in codex_rows if r.is_active), None)
+        agy_snap = None
+        try:
+            agy_snap = _load_antigravity_snapshot(live=False, respect_disabled=True, probe_gcp=False)
+        except Exception:
+            agy_snap = None
+
+        summary = {
+            **rt,
+            "policy": {
+                "fable_guard": bool(rt["fable_guard"]),
+                "autoswitch_enabled": bool(policy.get("enabled", False)),
+                "strategy": str(policy.get("strategy") or "best"),
+                "threshold": policy.get("threshold"),
+                "weekly_threshold": policy.get("weeklyThreshold"),
+            },
+            "fleet": {
+                "claude_total": len(claude_rows),
+                "claude_active": (
+                    {"slot": active_claude.slot, "alias": _sanitize_alias(active_claude.alias, vendor=VENDOR_CLAUDE, slot=active_claude.slot)}
+                    if active_claude is not None
+                    else None
+                ),
+                "codex_total": len(codex_rows),
+                "codex_active": (
+                    _sanitize_alias(active_codex.alias, vendor=VENDOR_CODEX, slot=active_codex.slot)
+                    if active_codex is not None
+                    else None
+                ),
+                "antigravity_mode": getattr(agy_snap, "probe_mode", "disabled") if agy_snap is not None else "disabled",
+            },
+        }
+        if as_json:
+            print(json.dumps(summary, indent=2))
+            return 0
+
+        st_color = GREEN if rt["running"] else GOLD
+        pid_part = f" (PID {rt['pid']})" if rt["pid"] else ""
+        rt_ver = f" · runtime v{rt['runtime_version']}" if rt["runtime_version"] else ""
+        upd_txt = (
+            f"{GREEN}v{rt['latest_version']} available (`bswap update`){RESET}"
+            if rt["update_available"] and rt["latest_version"]
+            else f"{DIM}up to date{RESET}"
+        )
+        fg_txt = f"{GREEN}ON{RESET}" if rt["fable_guard"] else f"{RED}OFF{RESET}"
+        plist_txt = (
+            f"{GREEN}OK ({rt['plist_mode']}){RESET}"
+            if rt["plist_exists"] and not rt["plist_drifted"]
+            else (
+                f"{GOLD}DRIFTED ({'; '.join(rt['plist_issues'])}){RESET}"
+                if rt["plist_exists"]
+                else f"{DIM}not installed{RESET}"
+            )
+        )
+        print(f"{BOLD}{ORANGE}━━━ 🖥️  {APP_BRAND.upper()} STATUS ━━━{RESET}")
+        print(f"  {BOLD}Panel:{RESET}       {st_color}{rt['status'].upper()}{pid_part}{RESET}  {DIM}│{RESET}  v{rt['version']}{rt_ver}")
+        print(f"  {BOLD}LaunchAgent:{RESET} {rt['label']} [{rt['launchagent_state']}]  {DIM}│{RESET}  Plist: {plist_txt}")
+        print(f"  {BOLD}Updates:{RESET}     {upd_txt}")
+        print(
+            f"  {BOLD}Policy:{RESET}      Fable Guard {fg_txt}  {DIM}│{RESET}  "
+            f"Strategy: {CYAN}{policy.get('strategy') or 'best'}{RESET} @ {policy.get('threshold', 90):.0f}%"
+        )
+        c_lbl = (
+            f"#{active_claude.slot} {_sanitize_alias(active_claude.alias, vendor=VENDOR_CLAUDE, slot=active_claude.slot)}"
+            if active_claude is not None
+            else "none"
+        )
+        x_lbl = (
+            _sanitize_alias(active_codex.alias, vendor=VENDOR_CODEX, slot=active_codex.slot)
+            if active_codex is not None
+            else "none"
+        )
+        a_lbl = getattr(agy_snap, "probe_mode", "disabled") if agy_snap is not None else "disabled"
+        print(
+            f"  {BOLD}Fleet:{RESET}       ✦ Claude {c_lbl} ({len(claude_rows)})  {DIM}│{RESET}  "
+            f"◈ Codex {x_lbl} ({len(codex_rows)})  {DIM}│{RESET}  ✦ AGY {a_lbl}"
+        )
+        print(f"  {BOLD}Log:{RESET}         {DIM}{rt['log_path']}{RESET}")
+        return 0
+
+    plist_path = _launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist"
+    domain = _launchd_domain()
+
+    if action in {"on", "start"}:
+        if not plist_path.is_file():
+            _refresh_launchers_and_plist(
+                WIDGET_DIR,
+                refresh_run_sh=True,
+                refresh_cli=False,
+                refresh_plist_if_drifted=True,
+                create_plist_if_missing=True,
+            )
+        ok, pid, msg = _launchagent_start(plist_path)
+        if ok:
+            pid_s = f" (PID {pid})" if pid else ""
+            print(f"{GREEN}✓ {APP_BRAND} started{pid_s}.{RESET}")
+            return 0
+        print(f"{RED}✗ Could not start {APP_BRAND}: {msg}{RESET}", file=sys.stderr)
+        return 1
+
+    if action in {"off", "stop"}:
+        ok, msg = _launchagent_stop(_LAUNCH_AGENT_LABEL)
+        if ok:
+            print(f"{GREEN}✓ {APP_BRAND} stopped.{RESET}")
+            return 0
+        print(f"{RED}✗ Could not stop {APP_BRAND}: {msg}{RESET}", file=sys.stderr)
+        return 1
+
+    if action == "restart":
+        try:
+            res = subprocess.run(
+                ["launchctl", "kickstart", "-k", f"{domain}/{_LAUNCH_AGENT_LABEL}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        except Exception as exc:
+            res = SimpleNamespace(returncode=1, stderr=str(exc), stdout="")
+        if getattr(res, "returncode", 1) == 0:
+            print(f"{GREEN}✓ {APP_BRAND} restarted.{RESET}")
+            return 0
+        # Agent not loaded — fall back cleanly to `on` (bootstrap + kickstart).
+        if not plist_path.is_file():
+            _refresh_launchers_and_plist(
+                WIDGET_DIR,
+                refresh_run_sh=True,
+                refresh_cli=False,
+                refresh_plist_if_drifted=True,
+                create_plist_if_missing=True,
+            )
+        ok, pid, msg = _launchagent_start(plist_path)
+        if ok:
+            pid_s = f" (PID {pid})" if pid else ""
+            print(f"{GREEN}✓ {APP_BRAND} started{pid_s}.{RESET}")
+            return 0
+        print(f"{RED}✗ Could not restart {APP_BRAND}: {msg}{RESET}", file=sys.stderr)
+        return 1
+
+    if action == "reload":
+        _refresh_launchers_and_plist(
+            WIDGET_DIR,
+            refresh_run_sh=True,
+            refresh_cli=False,
+            refresh_plist_if_drifted=True,
+            create_plist_if_missing=True,
+        )
+        ok, pid, msg = _launchagent_reload(plist_path)
+        if ok:
+            pid_s = f" (PID {pid})" if pid else ""
+            print(f"{GREEN}✓ {APP_BRAND} LaunchAgent reloaded{pid_s}.{RESET}")
+            return 0
+        print(f"{RED}✗ Could not reload {APP_BRAND}: {msg}{RESET}", file=sys.stderr)
+        return 1
+
+    if action in {"refresh", "wake"}:
+        # Safe to execute in isolated test dirs and production; guard against signaling
+        # the real user's panel only if CC_USAGE_WIDGET_NO_REVEAL=1 AND unisolated home.
+        allow_force = (
+            _data_home() != Path(WIDGET_HOME)
+            or os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") != "1"
+            or os.environ.get("BELKINS_FORCE_WAKE") == "1"
+        )
+        woke = _notify_panel_wake(("all",), force=allow_force)
+        if woke:
+            print(f"{GREEN}✓ Sent live refresh wake to {APP_BRAND} (<250ms).{RESET}")
+        else:
+            print(f"{CYAN}· Wrote refresh wake signal (panel not currently running).{RESET}")
+        return 0
+
+    if action == "logs":
+        lines_n = 50
+        follow = False
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok in {"-f", "--follow"}:
+                follow = True
+                idx += 1
+            elif tok in {"-n", "--lines"}:
+                if idx + 1 >= len(rest) or not rest[idx + 1].isdigit():
+                    print(f"{RED}✗ {tok} requires a positive integer.{RESET}", file=sys.stderr)
+                    return 2
+                lines_n = max(1, min(10_000, int(rest[idx + 1])))
+                idx += 2
+            elif tok.startswith("-n") and tok[2:].isdigit():
+                lines_n = max(1, min(10_000, int(tok[2:])))
+                idx += 1
+            elif tok.isdigit():
+                lines_n = max(1, min(10_000, int(tok)))
+                idx += 1
+            else:
+                print(f"{RED}✗ Unknown option for `bswap bar logs`: {tok!r}{RESET}", file=sys.stderr)
+                return 2
+        log_path = _widget_log_path()
+        if not log_path.is_file():
+            print(f"{GOLD}No panel log file found yet at {log_path}.{RESET}", file=sys.stderr)
+            return 1
+        if follow:
+            return subprocess.run(["tail", "-n", str(lines_n), "-f", str(log_path)]).returncode
+        try:
+            content = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for ln in content[-lines_n:]:
+                print(ln)
+            return 0
+        except OSError as exc:
+            print(f"{RED}✗ Could not read {log_path}: {exc}{RESET}", file=sys.stderr)
+            return 1
+
+    if action in {"open", "dashboard"}:
+        return _cmd_dashboard(rest)
+
+    if action in {"check-update", "check_update", "updates"}:
+        cache_p = _update_cache_path()
+        try:
+            info = updater.check_for_updates(force=True, enabled=True, cache_path=cache_p)
+        except Exception as exc:
+            print(f"{RED}✗ Update check failed: {exc}{RESET}", file=sys.stderr)
+            return 1
+        allow_force = (
+            _data_home() != Path(WIDGET_HOME)
+            or os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") != "1"
+            or os.environ.get("BELKINS_FORCE_WAKE") == "1"
+        )
+        _notify_panel_wake(("update",), force=allow_force)
+        if getattr(info, "update_available", False) and getattr(info, "latest_version", None):
+            print(
+                f"{GREEN}⬆ Update available: {APP_BRAND} v{info.latest_version} "
+                f"(current v{WIDGET_VERSION}) — run `bswap update`.{RESET}"
+            )
+        elif getattr(info, "ok", False):
+            print(f"{GREEN}✓ {APP_BRAND} v{WIDGET_VERSION} is up to date.{RESET}")
+        else:
+            err = getattr(info, "error", None) or "offline or unreachable"
+            print(f"{GOLD}! Could not check for updates ({err}).{RESET}")
+        return 0
+
+    print(
+        f"{RED}✗ Unknown `bswap bar` subcommand: {action!r}{RESET}\n{_bar_help_text()}",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _cmd_dashboard(args: list[str] | None = None) -> int:
+    """Regenerate fresh ``Belkins Usage Panel — Command Center`` HTML on-the-fly and open it."""
+    argv = list(args or ())
+    no_open = False
+    out_path: Path | None = None
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in {"-h", "--help", "help"}:
+            print(
+                f"{BOLD}Usage:{RESET} {ORANGE}bswap dashboard [--no-open] [--path <file>]{RESET}\n"
+                f"  {DIM}Regenerates fresh {APP_BRAND} Command Center HTML from local stores before opening.{RESET}"
+            )
+            return 0
+        if tok in {"--no-open", "--build-only", "-n"}:
+            no_open = True
+            idx += 1
+        elif tok in {"--path", "--out", "-o"}:
+            if idx + 1 >= len(argv):
+                print(f"{RED}✗ {tok} requires a file path.{RESET}", file=sys.stderr)
+                return 2
+            out_path = Path(argv[idx + 1]).expanduser()
+            idx += 2
+        elif tok.startswith("--path="):
+            out_path = Path(tok.split("=", 1)[1]).expanduser()
+            idx += 1
+        else:
+            print(
+                f"{RED}✗ Unknown option for `bswap dashboard`: {tok!r}. "
+                f"Usage: bswap dashboard [--no-open] [--path <file>]{RESET}",
+                file=sys.stderr,
+            )
+            return 2
+
+    from . import dashboard as dash_mod
+    from . import history as history_mod
+
+    home = _data_home()
+    target = out_path if out_path is not None else (home / "dashboard.html")
+    now_ts = _now_ts()
+
+    rollups_path = home / "rollups.json"
+    rollups = DailyRollupStore(path=rollups_path, keep_days=30)
+    if rollups_path.is_file():
+        try:
+            rollups.load()
+        except Exception:
+            pass
+
+    hist_path = history_mod.history_path_for(rollups_path)
+    hist = history_mod.open_history(hist_path) if hist_path.is_file() else None
+
+    claude_rows, sentinels = _collect_claude_radar_rows()
+    codex_rows = _collect_codex_quota_rows(now=now_ts)
+    fable_guard = _fable_guard_enabled()
+    radar = None
+    try:
+        radar = _build_fleet_reset_radar(
+            claude_rows,
+            codex_rows,
+            account_notes=sentinels,
+            now=now_ts,
+            fable_guard=fable_guard,
+        )
+    except Exception:
+        radar = None
+    agy_snap = None
+    try:
+        agy_snap = _load_antigravity_snapshot(live=False, respect_disabled=True, probe_gcp=False)
+    except Exception:
+        agy_snap = None
+
+    sub_usd = 0.0
+    try:
+        sub_usd = float(_widget_settings_store().get("monthly_subscription_usd", 0) or 0)
+    except Exception:
+        sub_usd = 0.0
+
+    try:
+        written = dash_mod.build_dashboard(
+            hist,
+            rollups,
+            codex_rows,
+            claude_rows,
+            now=now_ts,
+            pricing=DEFAULT_PRICING,
+            path=target,
+            monthly_subscription_usd=sub_usd,
+            account_notes=sentinels,
+            fable_guard=fable_guard,
+            reset_radar=radar,
+            antigravity=agy_snap,
+        )
+    except Exception as exc:
+        print(f"{RED}✗ Could not build {APP_BRAND} Command Center: {exc}{RESET}", file=sys.stderr)
+        return 1
+
+    if no_open:
+        print(f"{GREEN}✓ Generated {APP_BRAND} — Command Center:{RESET} {written}")
+        return 0
+
+    if os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") != "1":
+        subprocess.run(["open", str(written)], check=False)
+    print(f"{GREEN}✓ Opened {APP_BRAND} — Command Center:{RESET} {written}")
+    return 0
+
+
+def _codex_help_text() -> str:
+    return (
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap codex <subcommand>{RESET}  "
+        f"{DIM}({APP_BRAND} Codex Fleet Manager){RESET}\n"
+        f"  {ORANGE}list | status{RESET}           List tracked Codex accounts & credential status\n"
+        f"  {ORANGE}switch <alias|id|slot>{RESET}  Switch active ~/.codex/auth.json atomically\n"
+        f"  {ORANGE}login [alias|id]{RESET}        Launch browser Codex login & auto-adopt (alias: `add`)\n"
+        f"    {DIM}--no-open / --terminal  Write 0700 .command script only, or launch in Terminal.app{RESET}\n"
+        f"  {ORANGE}adopt [--replace]{RESET}       Adopt pending codex-accounts/new-*/auth.json logins\n"
+        f"  {ORANGE}enable <alias|id>{RESET}       Enable a tracked Codex account\n"
+        f"  {ORANGE}disable <alias|id>{RESET}      Disable a tracked Codex account\n"
+        f"  {ORANGE}alias <old> <new>{RESET}       Rename a tracked Codex account's alias\n"
+        f"  {ORANGE}best [--json]{RESET}           Print healthiest Codex CODEX_HOME for rotation\n"
+        f"  {ORANGE}probe <alias|id>{RESET}        Run a live Codex usage probe for one account\n"
+        f"  {ORANGE}probe-refresh <a|id>{RESET}    Force OAuth refresh + live Codex usage probe\n"
+        f"  {ORANGE}link [--unlink]{RESET}         Link/unlink Codex account homes"
+    )
 
 
 def _cmd_codex(args: list[str]) -> int:
-    if not args or args[0] == "status":
-        args = ["list", *args[1:]]
-    elif args[0] == "switch":
-        if len(args) < 2:
-            print(f"{RED}Usage: bswap codex switch <alias|account-id>{RESET}", file=sys.stderr)
-            return 2
-        target = args[1].strip().lower()
-        from .codex_accounts import Registry, safe_switch_codex_auth
-        from .contracts import CODEX_ACCOUNTS_DIR, CODEX_ACCOUNTS_REGISTRY_PATH, CODEX_AUTH_PATH
+    """First-class Codex account manager with branded help, login, enable/disable, alias & live wake."""
+    from . import codex_accounts as cx_mod
+    from . import codex_login as cx_login
 
-        registry = Registry(CODEX_ACCOUNTS_REGISTRY_PATH)
+    if args and args[0].strip().lower() in {"-h", "--help", "help"}:
+        print(_codex_help_text())
+        return 0
+
+    accounts_dir = _codex_accounts_dir()
+    registry_path = _codex_registry_path()
+    snapshots_path = _codex_snapshots_path()
+    auth_path = _codex_auth_path()
+    settings_path = _data_home() / "settings.json"
+
+    if not args or args[0].strip().lower() == "status":
+        args = ["list", *args[1:]]
+
+    sub = args[0].strip().lower()
+    rest = args[1:]
+
+    if sub == "switch":
+        if not rest:
+            print(f"{RED}Usage: bswap codex switch <alias|account-id|slot>{RESET}", file=sys.stderr)
+            return 2
+        target = rest[0].strip().lower()
+        registry = cx_mod.Registry(registry_path)
         entries = registry.entries()
         match = None
         for idx, entry in enumerate(entries):
@@ -996,108 +2992,494 @@ def _cmd_codex(args: list[str]) -> int:
                 match = entry
                 break
         if match is None:
-            print(f"{RED}✗ No tracked Codex account matching {args[1]!r}{RESET}", file=sys.stderr)
+            print(f"{RED}✗ No tracked Codex account matching {rest[0]!r}{RESET}", file=sys.stderr)
             return 1
-        ok, msg = safe_switch_codex_auth(
+        ok, msg = cx_mod.safe_switch_codex_auth(
             match.account_id,
-            accounts_dir=CODEX_ACCOUNTS_DIR,
-            auth_path=CODEX_AUTH_PATH,
+            accounts_dir=accounts_dir,
+            auth_path=auth_path,
         )
         if not ok:
             print(f"{RED}✗ Failed to switch Codex account: {msg}{RESET}", file=sys.stderr)
             return 1
-        label = match.alias or match.account_id[:8]
+        _notify_panel_wake(("codex",))
+        label = _sanitize_alias(match.alias, vendor=VENDOR_CODEX, slot=-1, account_id=match.account_id)
         print(f"{GREEN}✓ Switched active Codex account to {BOLD}{label}{RESET}{GREEN} ({match.account_id[:8]}){RESET}")
         return 0
 
-    cmd = [sys.executable, "-m", "cc_usage_widget.codex_accounts", *args]
-    return subprocess.run(cmd, cwd=str(WIDGET_DIR)).returncode
+    if sub in {"enable", "disable"}:
+        if not rest or rest[0] in {"-h", "--help"}:
+            print(f"{RED}Usage: bswap codex {sub} <alias|account-id>{RESET}", file=sys.stderr)
+            return 2
+        ok, msg = cx_mod.set_codex_enabled(
+            rest[0],
+            sub == "enable",
+            registry_path=registry_path,
+        )
+        if not ok:
+            print(f"{RED}✗ {msg}{RESET}", file=sys.stderr)
+            return 1
+        _notify_panel_wake(("codex",))
+        print(f"{GREEN}✓ {msg}{RESET}")
+        return 0
+
+    if sub == "alias":
+        if len(rest) < 2 or any(a in {"-h", "--help"} for a in rest):
+            print(f"{RED}Usage: bswap codex alias <old-alias|account-id> <new-alias>{RESET}", file=sys.stderr)
+            return 2
+        ok, msg = cx_mod.rename_codex_alias(
+            rest[0],
+            rest[1],
+            registry_path=registry_path,
+        )
+        if not ok:
+            print(f"{RED}✗ {msg}{RESET}", file=sys.stderr)
+            return 1
+        _notify_panel_wake(("codex",))
+        print(f"{GREEN}✓ {msg}{RESET}")
+        return 0
+
+    if sub in {"login", "add"}:
+        if any(a in {"-h", "--help"} for a in rest):
+            print(f"{BOLD}Usage:{RESET} {ORANGE}bswap codex {sub} [alias|account-id] [--no-open] [--terminal]{RESET}")
+            return 0
+        no_open = "--no-open" in rest
+        use_terminal = "--terminal" in rest
+        positional = [a for a in rest if not a.startswith("-")]
+        codex_bin = cx_login.resolve_codex_binary()
+        if not codex_bin:
+            print(
+                f"{RED}✗ Codex CLI binary not found (checked PATH, /usr/local/bin, /opt/homebrew/bin, ChatGPT.app).{RESET}",
+                file=sys.stderr,
+            )
+            return 1
+        target_account_id: str | None = None
+        if positional:
+            q = positional[0].strip().lower()
+            entries = cx_mod.Registry(registry_path).entries()
+            for entry in entries:
+                if (
+                    entry.alias.lower() == q
+                    or entry.account_id.lower() == q
+                    or entry.account_id.lower().startswith(q)
+                ):
+                    target_account_id = entry.account_id
+                    break
+        script = cx_login.write_login_command(
+            accounts_dir,
+            python=_preferred_panel_python(WIDGET_DIR),
+            codex=codex_bin,
+            account_id=target_account_id,
+            registry_path=registry_path,
+        )
+        if no_open or os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") == "1":
+            print(f"{GREEN}✓ Prepared Codex login script:{RESET} {script}")
+            return 0
+        if use_terminal:
+            res = subprocess.run(["open", "-a", "Terminal", str(script)], check=False)
+            if res.returncode == 0:
+                print(f"{GREEN}✓ Opened Terminal for Codex login:{RESET} {script}")
+            return res.returncode
+        res = subprocess.run(["bash", str(script)], check=False)
+        if res.returncode == 0:
+            _notify_panel_wake(("codex",))
+        return res.returncode
+
+    if sub == "adopt":
+        if "--replace" in rest:
+            rc = cx_login.main(
+                ["adopt", "--replace"],
+                accounts_dir=accounts_dir,
+                registry_path=registry_path,
+            )
+        else:
+            rc = cx_mod.main(
+                ["adopt"],
+                accounts_dir=accounts_dir,
+                registry_path=registry_path,
+                auth_path=auth_path,
+                snapshots_path=snapshots_path,
+                settings_path=settings_path,
+            )
+        if rc == 0:
+            _notify_panel_wake(("codex",))
+        return rc
+
+    if sub in {"list", "best", "link", "probe", "probe-refresh"}:
+        rc = cx_mod.main(
+            [sub, *rest],
+            accounts_dir=accounts_dir,
+            registry_path=registry_path,
+            auth_path=auth_path,
+            snapshots_path=snapshots_path,
+            settings_path=settings_path,
+        )
+        if rc == 0 and sub in {"probe", "probe-refresh", "link"}:
+            _notify_panel_wake(("codex",))
+        return rc
+
+    print(
+        f"{RED}✗ Unknown `bswap codex` subcommand: {sub!r}{RESET}\n{_codex_help_text()}",
+        file=sys.stderr,
+    )
+    return 2
 
 
 REPO_GIT_URL = "https://github.com/Belkins/belkins-usage-bar.git"
 REPO_TARBALL_URL = "https://github.com/Belkins/belkins-usage-bar/archive/refs/heads/main.tar.gz"
+_UPGRADE_VER_ARROW_RE = re.compile(
+    r"v?(\d+\.\d+(?:\.\d+)*)\s*(?:->|→)\s*v?(\d+\.\d+(?:\.\d+)*)"
+)
+_TARBALL_SYNC_ITEMS: tuple[str, ...] = (
+    "cc_usage_widget",
+    "tests",
+    "install.sh",
+    "uninstall.sh",
+    "package.sh",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "docs",
+)
+
+
+def _uv_tool_python() -> Path | None:
+    """Return the ``claude-swap`` uv tool venv Python interpreter if present."""
+    uv_tool_dir_env = (os.environ.get("UV_TOOL_DIR") or "").strip()
+    candidates: list[Path] = []
+    if uv_tool_dir_env:
+        candidates.append(Path(uv_tool_dir_env).expanduser() / "claude-swap" / "bin" / "python")
+    candidates.append(Path.home() / ".local" / "share" / "uv" / "tools" / "claude-swap" / "bin" / "python")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    uv_bin = _resolve_tool_bin("uv")
+    if uv_bin:
+        try:
+            res = spawn_run([uv_bin, "tool", "dir"], timeout=3.0, text=True)
+            if getattr(res, "returncode", 1) == 0:
+                tdir = str(getattr(res, "stdout", "") or "").strip()
+                if tdir:
+                    cand = Path(tdir).expanduser() / "claude-swap" / "bin" / "python"
+                    if cand.is_file():
+                        return cand
+        except Exception:
+            pass
+    cswap_bin = _find_cswap()
+    if cswap_bin is not None:
+        try:
+            resolved = cswap_bin.resolve()
+            py = resolved.parent / "python"
+            if py.is_file() and ("uv" in str(resolved).lower()):
+                return py
+        except OSError:
+            pass
+    return None
+
+
+def _detect_runtime_installer(
+    *,
+    cswap_bin: Path | None = None,
+    uv_py: Path | None = None,
+) -> tuple[str, list[str]] | None:
+    """Detect whether the underlying runtime was installed via ``uv`` or ``pipx`` (launchd-PATH safe)."""
+    uv_bin = _resolve_tool_bin("uv")
+    pipx_bin = _resolve_tool_bin("pipx")
+    cswap_str = ""
+    if cswap_bin is not None:
+        try:
+            cswap_str = str(cswap_bin.resolve()) if cswap_bin.exists() else str(cswap_bin)
+        except OSError:
+            cswap_str = str(cswap_bin)
+    pkg_str = ""
+    mod = sys.modules.get("claude_swap")
+    if mod is not None:
+        pkg_str = str(getattr(mod, "__file__", "") or "")
+    cswap_low = cswap_str.lower()
+    pkg_low = pkg_str.lower()
+
+    if "pipx" in cswap_low and pipx_bin:
+        return ("pipx", [pipx_bin, "upgrade", "claude-swap"])
+    if ("uv/tools" in cswap_low or "uv\\tools" in cswap_low or uv_py is not None) and uv_bin:
+        return ("uv", [uv_bin, "tool", "upgrade", "claude-swap"])
+    if "pipx" in pkg_low and pipx_bin:
+        return ("pipx", [pipx_bin, "upgrade", "claude-swap"])
+    if ("uv/tools" in pkg_low or "uv\\tools" in pkg_low) and uv_bin:
+        return ("uv", [uv_bin, "tool", "upgrade", "claude-swap"])
+    if cswap_bin is not None or _installed_claude_swap_version() is not None:
+        if uv_bin:
+            return ("uv", [uv_bin, "tool", "upgrade", "claude-swap"])
+        if pipx_bin:
+            return ("pipx", [pipx_bin, "upgrade", "claude-swap"])
+    return None
+
+
+def _runtime_version_on_disk(
+    *,
+    cswap_bin: Path | None = None,
+    uv_py: Path | None = None,
+) -> str | None:
+    """Query the installed runtime version from a fresh child process (reflects upgrades)."""
+    if uv_py is not None:
+        try:
+            res = spawn_run(
+                [
+                    str(uv_py),
+                    "-c",
+                    "import importlib.metadata as m; print(m.version('claude-swap'))",
+                ],
+                timeout=5.0,
+                text=True,
+            )
+            if getattr(res, "returncode", 1) == 0:
+                ver = updater.normalize_version(str(getattr(res, "stdout", "") or "").strip())
+                if ver:
+                    return ver
+        except Exception:
+            pass
+    if cswap_bin is not None:
+        try:
+            res = spawn_run([str(cswap_bin), "--version"], timeout=5.0, text=True)
+            if getattr(res, "returncode", 1) == 0:
+                out = f"{getattr(res, 'stdout', '') or ''} {getattr(res, 'stderr', '') or ''}"
+                m = re.search(r"\b(\d+\.\d+(?:\.\d+)*)\b", out)
+                if m:
+                    return updater.normalize_version(m.group(1))
+        except Exception:
+            pass
+    return None
+
+
+def _upgrade_runtime_engine() -> None:
+    """Step 2 of ``bswap update``: upgrade underlying runtime engine & verify ``rumps`` + ``AppKit``."""
+    cswap_bin = _find_cswap()
+    uv_py = _uv_tool_python()
+    before_ver = updater.normalize_version(_installed_claude_swap_version())
+    installer = _detect_runtime_installer(cswap_bin=cswap_bin, uv_py=uv_py)
+    if installer is None:
+        if cswap_bin is None and before_ver is None:
+            print(f"  {DIM}· Runtime engine not installed (optional){RESET}")
+        else:
+            print(f"  {GOLD}! Runtime engine upgrade skipped (neither uv nor pipx found){RESET}")
+        return
+
+    method, upgrade_cmd = installer
+    try:
+        proc = spawn_run(upgrade_cmd, timeout=120.0, text=True)
+    except Exception as exc:
+        print(f"  {GOLD}! Runtime engine upgrade skipped ({type(exc).__name__}){RESET}")
+        return
+
+    if getattr(proc, "returncode", 1) != 0:
+        err_snip = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip().splitlines()
+        reason = sanitize_cswap_output(err_snip[-1], is_json=False) if err_snip else "command failed"
+        print(f"  {GOLD}! Runtime engine upgrade skipped ({reason}){RESET}")
+        return
+
+    uv_py_after = _uv_tool_python() or uv_py
+    after_ver = _runtime_version_on_disk(cswap_bin=cswap_bin, uv_py=uv_py_after)
+    out_blob = f"{getattr(proc, 'stdout', '') or ''}\n{getattr(proc, 'stderr', '') or ''}"
+    arrow_m = _UPGRADE_VER_ARROW_RE.search(out_blob)
+    if arrow_m and (after_ver is None or (before_ver and after_ver == before_ver)):
+        arrow_before = updater.normalize_version(arrow_m.group(1))
+        arrow_after = updater.normalize_version(arrow_m.group(2))
+        if not before_ver and arrow_before:
+            before_ver = arrow_before
+        if arrow_after:
+            after_ver = arrow_after
+
+    if before_ver and after_ver and before_ver != after_ver:
+        print(f"  {GREEN}✓ Runtime engine upgraded: v{before_ver} -> v{after_ver}{RESET}")
+    elif after_ver:
+        print(f"  {GREEN}✓ Runtime engine already up to date (v{after_ver}){RESET}")
+    elif before_ver:
+        print(f"  {GREEN}✓ Runtime engine already up to date (v{before_ver}){RESET}")
+    else:
+        print(f"  {GREEN}✓ Runtime engine upgraded & up to date{RESET}")
+
+    # Verify menu-bar runtime dependencies (`rumps` and `AppKit`) still import inside the uv tool venv.
+    if method == "uv" and uv_py_after is not None:
+        rumps_ok = False
+        try:
+            chk = spawn_run([str(uv_py_after), "-c", "import rumps, AppKit"], timeout=10.0, text=True)
+            rumps_ok = getattr(chk, "returncode", 1) == 0
+        except Exception:
+            rumps_ok = False
+
+        if rumps_ok:
+            print(f"  {GREEN}✓ Verified menu-bar runtime dependencies (rumps) & AppKit{RESET}")
+            return
+
+        repaired = False
+        uv_bin = _resolve_tool_bin("uv")
+        if uv_bin:
+            try:
+                inst = spawn_run(
+                    [uv_bin, "pip", "install", "--quiet", "--python", str(uv_py_after), "rumps"],
+                    timeout=60.0,
+                    text=True,
+                )
+                if getattr(inst, "returncode", 1) == 0:
+                    rechk = spawn_run(
+                        [str(uv_py_after), "-c", "import rumps, AppKit"], timeout=10.0, text=True
+                    )
+                    repaired = getattr(rechk, "returncode", 1) == 0
+            except Exception:
+                repaired = False
+
+        if repaired:
+            print(f"  {GREEN}✓ Restored menu-bar runtime dependency (rumps) in uv tool venv{RESET}")
+        elif sys.platform == "darwin" and (WIDGET_DIR / "install.sh").is_file():
+            try:
+                reinst = spawn_run(["bash", str(WIDGET_DIR / "install.sh")], timeout=120.0, text=True)
+                if getattr(reinst, "returncode", 1) == 0:
+                    print(f"  {GREEN}✓ Re-synced menu-bar runtime via install.sh{RESET}")
+                    return
+            except Exception:
+                pass
+            print(
+                f"  {GOLD}! Menu-bar dependency `rumps`/AppKit missing in uv tool venv — "
+                f"run `{WIDGET_DIR / 'install.sh'}` to repair.{RESET}"
+            )
+        else:
+            print(
+                f"  {GOLD}! Menu-bar dependency `rumps`/AppKit missing in uv tool venv — "
+                f"re-run `install.sh` to repair.{RESET}"
+            )
+
+
+def _clear_panel_update_cache() -> None:
+    """Clear Belkins Usage Panel update-check cache after a successful update."""
+    try:
+        cache_p = _update_cache_path()
+        if cache_p is not None:
+            updater.clear_update_cache(cache_p)
+        else:
+            updater.clear_update_cache()
+    except TypeError:
+        try:
+            updater.clear_update_cache()
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def _cmd_update(args: list[str]) -> int:
-    """Pull the latest Belkins Usage Bar from GitHub, byte-compile, and restart the menu-bar agent."""
-    import tempfile
+    """Pull latest Belkins Usage Panel, upgrade runtime engine, refresh launchers/plist, and restart."""
+    if any(a in {"-h", "--help"} for a in args):
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap update [--force] [--no-runtime]{RESET}  "
+            f"{DIM}(aliases: upgrade, self-update){RESET}\n"
+            f"  {DIM}--force / -f         Reset git checkout or download release tarball if diverged{RESET}\n"
+            f"  {DIM}--no-runtime         Skip automatic runtime engine upgrade (--skip-engine){RESET}"
+        )
+        return 0
 
     force = "--force" in args or "-f" in args
-    print(f"{BOLD}{ORANGE}⚡ Updating Belkins Usage Bar & Cyber-Forge...{RESET}")
+    skip_runtime = "--no-runtime" in args or "--skip-engine" in args
+    print(f"{BOLD}{ORANGE}⚡ Updating {APP_BRAND} & Cyber-Forge...{RESET}")
     git_dir = WIDGET_DIR / ".git"
     updated_ok = False
 
-    if git_dir.is_dir() and shutil.which("git"):
-        remotes = subprocess.run(
-            ["git", "-C", str(WIDGET_DIR), "remote"],
-            capture_output=True,
-            text=True,
-        )
-        remote_names = set((remotes.stdout or "").split())
-        if "origin" not in remote_names:
-            subprocess.run(
-                ["git", "-C", str(WIDGET_DIR), "remote", "add", "origin", REPO_GIT_URL],
-                check=False,
+    # Step 1: Pull latest Belkins/belkins-usage-bar (with explicit timeouts)
+    git_bin = _resolve_tool_bin("git")
+    if git_dir.exists() and git_bin:
+        try:
+            remotes = subprocess.run(
+                [git_bin, "-C", str(WIDGET_DIR), "remote"],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
             )
+            remote_names = set((remotes.stdout or "").split())
+            if "origin" not in remote_names:
+                subprocess.run(
+                    [git_bin, "-C", str(WIDGET_DIR), "remote", "add", "origin", REPO_GIT_URL],
+                    check=False,
+                    timeout=30.0,
+                )
 
-        fetch = subprocess.run(
-            ["git", "-C", str(WIDGET_DIR), "fetch", "origin", "main"],
-            capture_output=True,
-            text=True,
-        )
-        if fetch.returncode == 0:
-            if force:
-                pull = subprocess.run(
-                    ["git", "-C", str(WIDGET_DIR), "reset", "--hard", "origin/main"],
-                    capture_output=True,
-                    text=True,
-                )
-            else:
-                pull = subprocess.run(
-                    ["git", "-C", str(WIDGET_DIR), "pull", "--ff-only", "origin", "main"],
-                    capture_output=True,
-                    text=True,
-                )
-                if pull.returncode != 0:
-                    print(
-                        f"  {GOLD}! Local git checkout has diverged or has uncommitted changes; "
-                        f"skipping destructive reset (re-run with `bswap update --force` to overwrite).{RESET}"
-                    )
-                    return 1
-            if pull.returncode == 0:
-                updated_ok = True
-                rev = subprocess.run(
-                    ["git", "-C", str(WIDGET_DIR), "rev-parse", "--short", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                )
-                sha = (rev.stdout or "").strip()
-                print(f"  {GREEN}✓ Pulled latest main ({sha}){RESET}")
-        elif not force:
-            print(
-                f"  {RED}✗ Could not fetch from git remote `origin` "
-                f"(pass `--force` to download release tarball instead).{RESET}",
-                file=sys.stderr,
+            fetch = subprocess.run(
+                [git_bin, "-C", str(WIDGET_DIR), "fetch", "origin", "main"],
+                capture_output=True,
+                text=True,
+                timeout=60.0,
             )
-            return 1
+            if fetch.returncode == 0:
+                if force:
+                    pull = subprocess.run(
+                        [git_bin, "-C", str(WIDGET_DIR), "reset", "--hard", "origin/main"],
+                        capture_output=True,
+                        text=True,
+                        timeout=60.0,
+                    )
+                else:
+                    pull = subprocess.run(
+                        [git_bin, "-C", str(WIDGET_DIR), "pull", "--ff-only", "origin", "main"],
+                        capture_output=True,
+                        text=True,
+                        timeout=60.0,
+                    )
+                    if pull.returncode != 0:
+                        print(
+                            f"  {GOLD}! Local git checkout has diverged or has uncommitted changes; "
+                            f"skipping destructive reset (re-run with `bswap update --force` to overwrite).{RESET}"
+                        )
+                        return 1
+                if pull.returncode == 0:
+                    updated_ok = True
+                    rev = subprocess.run(
+                        [git_bin, "-C", str(WIDGET_DIR), "rev-parse", "--short", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30.0,
+                    )
+                    sha = (rev.stdout or "").strip()
+                    print(f"  {GREEN}✓ Pulled latest {APP_BRAND} ({sha}){RESET}")
+            elif not force:
+                print(
+                    f"  {RED}✗ Could not fetch from git remote `origin` "
+                    f"(pass `--force` to download release tarball instead).{RESET}",
+                    file=sys.stderr,
+                )
+                return 1
+        except subprocess.TimeoutExpired:
+            if not force:
+                print(
+                    f"  {RED}✗ Git update timed out (pass `--force` to download release archive instead).{RESET}",
+                    file=sys.stderr,
+                )
+                return 1
 
     if not updated_ok:
         print(f"  {DIM}Fetching latest release archive from GitHub...{RESET}")
         with tempfile.TemporaryDirectory() as tmpdir:
             tar_path = Path(tmpdir) / "belkins-usage-bar.tar.gz"
-            dl = subprocess.run(
-                ["curl", "-fsSL", REPO_TARBALL_URL, "-o", str(tar_path)],
-                capture_output=True,
-                text=True,
-            )
+            try:
+                dl = subprocess.run(
+                    ["curl", "-fsSL", REPO_TARBALL_URL, "-o", str(tar_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60.0,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"{RED}✗ Timed out downloading update from {REPO_TARBALL_URL}{RESET}", file=sys.stderr)
+                return 1
             if dl.returncode != 0:
                 print(f"{RED}✗ Could not download update from {REPO_TARBALL_URL}{RESET}", file=sys.stderr)
                 return 1
-            ex = subprocess.run(
-                ["tar", "-xzf", str(tar_path), "-C", tmpdir],
-                capture_output=True,
-                text=True,
-            )
+            try:
+                ex = subprocess.run(
+                    ["tar", "-xzf", str(tar_path), "-C", tmpdir],
+                    capture_output=True,
+                    text=True,
+                    timeout=60.0,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"{RED}✗ Timed out unpacking update archive.{RESET}", file=sys.stderr)
+                return 1
             if ex.returncode != 0:
                 print(f"{RED}✗ Failed to unpack update archive.{RESET}", file=sys.stderr)
                 return 1
@@ -1106,7 +3488,7 @@ def _cmd_update(args: list[str]) -> int:
                 print(f"{RED}✗ Archive was empty.{RESET}", file=sys.stderr)
                 return 1
             src_root = extracted_dirs[0]
-            for rel in ("cc_usage_widget", "tests", "install.sh", "README.md"):
+            for rel in _TARBALL_SYNC_ITEMS:
                 s = src_root / rel
                 d = WIDGET_DIR / rel
                 if s.is_dir():
@@ -1114,39 +3496,74 @@ def _cmd_update(args: list[str]) -> int:
                 elif s.is_file():
                     shutil.copy2(s, d)
             updated_ok = True
-            print(f"  {GREEN}✓ Synced latest files from GitHub main archive{RESET}")
+            print(f"  {GREEN}✓ Synced latest {APP_BRAND} files from GitHub main archive{RESET}")
 
-    # Byte-compile package
-    subprocess.run(
-        [sys.executable, "-m", "compileall", "-q", str(WIDGET_DIR / "cc_usage_widget")],
-        check=False,
-    )
+    # Step 2: Upgrade underlying claude-swap runtime automatically (unless skipped)
+    if skip_runtime:
+        print(f"  {DIM}· Skipped runtime engine upgrade (--no-runtime){RESET}")
+    else:
+        _upgrade_runtime_engine()
 
-    # Ensure optimal Preserved-Thinking autoswitch policy on update
+    # Step 3: Byte-compile package, refresh launchers/plist, enforce optimal policy, clear cache & reload
     try:
-        from claude_swap import paths as _cswap_paths
-
-        _bdir = Path(_cswap_paths.get_backup_root())
+        subprocess.run(
+            [sys.executable, "-m", "compileall", "-q", str(WIDGET_DIR / "cc_usage_widget")],
+            check=False,
+            timeout=60.0,
+        )
     except Exception:
-        _bdir = Path.home() / ".claude-swap-backup"
-    _ensure_optimal_autoswitch_policy(_bdir)
-    print(f"  {GREEN}✓ Preserved-Thinking Guard active (busy-turn hold 96% · weekly ceiling 98%){RESET}")
+        pass
 
-    # Restart launchd service
+    _ensure_optimal_autoswitch_policy(_backup_dir())
+    print(f"  {GREEN}✓ Preserved-Thinking Guard active (proactive 88% buffer · 90s busy-turn hold cap){RESET}")
+
+    plist_updated = False
+    if _allow_home_launcher_ops():
+        refreshed = _refresh_launchers_and_plist(
+            WIDGET_DIR,
+            refresh_run_sh=True,
+            refresh_cli=True,
+            refresh_plist_if_drifted=True,
+            create_plist_if_missing=False,
+        )
+        if refreshed["run_sh_updated"] or refreshed["launchers_updated"]:
+            print(f"  {GREEN}✓ Refreshed run.sh & ~/.local/bin/{{bswap,belkins}} launchers{RESET}")
+        plist_updated = bool(refreshed["plist_updated"])
+        if plist_updated:
+            print(f"  {GREEN}✓ Updated LaunchAgent plist (0600) — performing full reload{RESET}")
+
+    _clear_panel_update_cache()
+
+    plist_path = _launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist"
+    if plist_updated:
+        reloaded, _pid, _msg = _launchagent_reload(plist_path)
+        if reloaded:
+            print(f"  {GREEN}✓ {APP_BRAND} updated & live in your macOS menu bar!{RESET}")
+        else:
+            print(f"  {GOLD}! Updated files & plist; run `bswap bar reload` to restart the menu bar.{RESET}")
+        return 0
+
     uid = str(os.getuid())
-    res = subprocess.run(
-        ["launchctl", "kickstart", "-k", f"gui/{uid}/com.cc-usage-widget"],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode == 0:
-        print(f"  {GREEN}✓ Belkins Usage Bar restarted and live in your macOS menu bar!{RESET}")
+    try:
+        res = subprocess.run(
+            ["launchctl", "kickstart", "-k", f"gui/{uid}/{_LAUNCH_AGENT_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+    except Exception:
+        res = SimpleNamespace(returncode=1)
+    if getattr(res, "returncode", 1) == 0:
+        print(f"  {GREEN}✓ {APP_BRAND} updated & live in your macOS menu bar!{RESET}")
     else:
         print(f"  {GOLD}! Updated files; run `bswap bar restart` to reload the menu bar.{RESET}")
     return 0
 
 
 _SAFE_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+_LOCAL_SETTINGS_FILENAME = "settings.local.json"
 
 
 def _backup_dir() -> Path:
@@ -1158,11 +3575,98 @@ def _backup_dir() -> Path:
         return Path.home() / ".claude-swap-backup"
 
 
+def _loads_settings_json(text: str) -> Any:
+    """Parse a claude-swap settings file; treat 0-byte/whitespace-only files as ``{}`` (#494)."""
+    return json.loads(text.strip() or "{}")
+
+
+def _cswap_settings_paths(backup_dir: Path) -> tuple[Path, Path, Path]:
+    """Return ``(base_path, local_path, write_path)`` honoring ``settings.local.json`` (#494)."""
+    base_path = backup_dir / "settings.json"
+    local_name = _LOCAL_SETTINGS_FILENAME
+    write_path: Path | None = None
+    if not ("claude_swap" in sys.modules and sys.modules["claude_swap"] is None) and not (
+        "claude_swap.settings" in sys.modules and sys.modules["claude_swap.settings"] is None
+    ):
+        try:
+            import importlib
+
+            settings_mod = importlib.import_module("claude_swap.settings")
+            sp = getattr(settings_mod, "settings_path", None)
+            if callable(sp):
+                base_path = Path(sp(backup_dir))
+            raw_local_name = getattr(settings_mod, "LOCAL_SETTINGS_FILENAME", None)
+            if isinstance(raw_local_name, str) and raw_local_name.strip():
+                local_name = raw_local_name.strip()
+            swp = getattr(settings_mod, "settings_write_path", None)
+            if callable(swp):
+                write_path = Path(swp(backup_dir))
+        except Exception:
+            pass
+    local_path = base_path.with_name(local_name)
+    if write_path is None:
+        write_path = local_path if os.path.lexists(local_path) else base_path
+    return base_path, local_path, write_path
+
+
+def _overlay_settings_dicts(base: Mapping[str, Any], local: Mapping[str, Any]) -> dict[str, Any]:
+    """Overlay *local* over *base* one level under each section (matching claude-swap #494)."""
+    out = dict(base)
+    for key, value in local.items():
+        old = out.get(key)
+        if isinstance(value, Mapping) and isinstance(old, Mapping):
+            out[key] = {**old, **value}
+        else:
+            out[key] = value
+    return out
+
+
+def _find_corrupt_cswap_settings_paths(backup_dir: Path) -> list[Path]:
+    """Return any ``settings.json`` / ``settings.local.json`` paths that fail JSON parsing."""
+    base_path, local_path, _write_path = _cswap_settings_paths(backup_dir)
+    corrupt: list[Path] = []
+    for candidate in (base_path, local_path):
+        if not candidate.is_file():
+            continue
+        try:
+            parsed = _loads_settings_json(candidate.read_text(encoding="utf-8"))
+            if not isinstance(parsed, Mapping):
+                corrupt.append(candidate)
+        except Exception:
+            corrupt.append(candidate)
+    return corrupt
+
+
+def _read_effective_cswap_settings(backup_dir: Path) -> tuple[dict[str, Any], Path, bool, bool]:
+    """Read merged ``settings.json`` + ``settings.local.json`` -> ``(merged, path, exists, parse_error)``."""
+    base_path, local_path, write_path = _cswap_settings_paths(backup_dir)
+    merged: dict[str, Any] = {}
+    file_exists = False
+    parse_error = False
+    for idx, candidate in enumerate((base_path, local_path)):
+        if not candidate.is_file():
+            continue
+        file_exists = True
+        try:
+            parsed = _loads_settings_json(candidate.read_text(encoding="utf-8"))
+        except Exception:
+            parse_error = True
+            continue
+        if not isinstance(parsed, Mapping):
+            parse_error = True
+            continue
+        if idx == 0:
+            merged = dict(parsed)
+        else:
+            merged = _overlay_settings_dicts(merged, parsed)
+    return merged, write_path, file_exists, parse_error
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically write JSON to *path*, preserving file permissions (default 0o600)."""
+    """Atomically write JSON to *path*, enforcing owner-only permissions (0o600)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        mode = stat.S_IMODE(path.stat().st_mode)
+        mode = (stat.S_IMODE(path.stat().st_mode) & 0o700) | 0o600
     except OSError:
         mode = 0o600
     data = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8") + b"\n"
@@ -1174,6 +3678,10 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             suffix=".tmp",
         )
         tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
@@ -1190,10 +3698,10 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _widget_settings_store():
-    """Return a loaded SettingsStore pointing at ``WIDGET_DIR / 'settings.json'`` without seeding disk."""
+    """Return a loaded SettingsStore pointing at ``_data_home() / 'settings.json'`` without seeding disk."""
     from .state import SettingsStore
 
-    store = SettingsStore(path=WIDGET_DIR / "settings.json")
+    store = SettingsStore(path=_data_home() / "settings.json")
     store.load(seed_missing=False)
     return store
 
@@ -1269,61 +3777,68 @@ def _safe_float(value: Any) -> float | None:
 
 
 def _ensure_optimal_autoswitch_policy(backup_dir: Path) -> bool:
-    """Ensure claude-swap's settings.json watches all per-model limits (`model='all'`, e.g. Fable)
-    with an 88% weekly/Fable buffer, 30s poll interval, and 120s cooldown so multi-agent Fable
-    runs rotate proactively before hitting 100% or tripping usage-credits latches."""
-    s_path = backup_dir / "settings.json"
+    """Ensure claude-swap's effective settings (``settings.json`` + ``settings.local.json``)
+    watch all per-model limits (`model='all'`, e.g. Fable) with an 88% weekly/Fable buffer,
+    30s poll interval, and 120s cooldown so multi-agent Fable runs rotate proactively before
+    hitting 100% or tripping usage-credits latches. Writes via ``settings_write_path``."""
+    merged, write_path, _exists, _read_err = _read_effective_cswap_settings(backup_dir)
     try:
-        raw = json.loads(s_path.read_text(encoding="utf-8")) if s_path.is_file() else {}
+        write_raw = (
+            _loads_settings_json(write_path.read_text(encoding="utf-8"))
+            if write_path.is_file()
+            else {}
+        )
     except Exception:
         return False
-    if not isinstance(raw, dict):
+    if not isinstance(write_raw, dict):
         return False
-    auto_raw = raw.get("autoswitch")
-    if auto_raw is not None and not isinstance(auto_raw, Mapping):
+    write_auto_raw = write_raw.get("autoswitch")
+    if write_auto_raw is not None and not isinstance(write_auto_raw, Mapping):
         return False
-    auto = dict(auto_raw or {})
+
+    eff_auto_raw = merged.get("autoswitch")
+    if eff_auto_raw is not None and not isinstance(eff_auto_raw, Mapping):
+        return False
+    eff_auto = dict(eff_auto_raw or {})
+    write_auto = dict(write_auto_raw or {})
     changed = False
 
-    mdl = auto.get("model")
-    if "model" not in auto or mdl is None or (isinstance(mdl, str) and not mdl.strip()):
-        auto["model"] = "all"
+    mdl = eff_auto.get("model")
+    if "model" not in eff_auto or mdl is None or (isinstance(mdl, str) and not mdl.strip()):
+        write_auto["model"] = "all"
         changed = True
 
-    wt = _safe_float(auto.get("weeklyThreshold"))
+    wt = _safe_float(eff_auto.get("weeklyThreshold"))
     if wt is None or wt >= 92.0:
-        auto["weeklyThreshold"] = 88.0
+        write_auto["weeklyThreshold"] = 88.0
         changed = True
 
-    hy = _safe_float(auto.get("hysteresisPct"))
-    if hy is None:
-        auto["hysteresisPct"] = 10.0
-        changed = True
-    elif hy < 10.0:
-        auto["hysteresisPct"] = 10.0
+    hy = _safe_float(eff_auto.get("hysteresisPct"))
+    if hy is None or hy < 10.0:
+        write_auto["hysteresisPct"] = 10.0
         changed = True
 
-    cd = _safe_float(auto.get("cooldownSeconds"))
+    cd = _safe_float(eff_auto.get("cooldownSeconds"))
     if cd is None or cd >= 300.0:
-        auto["cooldownSeconds"] = 120.0
+        write_auto["cooldownSeconds"] = 120.0
         changed = True
 
-    iv = _safe_float(auto.get("intervalSeconds"))
+    iv = _safe_float(eff_auto.get("intervalSeconds"))
     if iv is None or iv > 30.0:
-        auto["intervalSeconds"] = 30.0
+        write_auto["intervalSeconds"] = 30.0
         changed = True
 
     if changed:
-        raw["autoswitch"] = auto
-        raw.setdefault("schemaVersion", 1)
+        write_raw["autoswitch"] = write_auto
+        write_raw.setdefault("schemaVersion", 1)
         try:
             from claude_swap.settings import atomic_write_json
 
-            atomic_write_json(s_path, raw)
+            atomic_write_json(write_path, write_raw)
             return True
         except Exception:
             try:
-                _atomic_write_json(s_path, raw)
+                _atomic_write_json(write_path, write_raw)
                 return True
             except Exception:
                 return False
@@ -1404,31 +3919,18 @@ def _shim_status() -> dict[str, Any]:
 
 def _check_launchagent_status() -> tuple[str, str]:
     """Check macOS LaunchAgent ``com.cc-usage-widget`` liveness (graceful off-macOS and in tests)."""
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" and not os.environ.get("BELKINS_TEST_LAUNCHCTL"):
         return "skipped", "non-macOS platform"
-    if os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") == "1":
+    if not _allow_home_launcher_ops():
         return "skipped", "test/headless mode (CC_USAGE_WIDGET_NO_REVEAL=1)"
-    if not shutil.which("launchctl"):
+    if not shutil.which("launchctl") and not os.environ.get("BELKINS_TEST_LAUNCHCTL"):
         return "unavailable", "launchctl not found"
-    uid = str(os.getuid())
-    try:
-        proc = subprocess.run(
-            ["launchctl", "print", f"gui/{uid}/com.cc-usage-widget"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-    except Exception:
-        return "unavailable", "launchctl check timed out or failed"
-    if proc.returncode == 0:
-        out = proc.stdout or ""
-        pid_m = re.search(r"\bpid\s*=\s*(\d+)", out)
-        state_m = re.search(r"\bstate\s*=\s*([A-Za-z0-9_-]+)", out)
-        state_txt = state_m.group(1) if state_m else "loaded"
-        if pid_m:
-            return "running", f"{state_txt} (PID {pid_m.group(1)})"
+    loaded, pid, state_txt = _launchagent_print(_LAUNCH_AGENT_LABEL)
+    if loaded:
+        if pid is not None:
+            return "running", f"{state_txt} (PID {pid})"
         return "running", state_txt
-    plist = Path.home() / "Library" / "LaunchAgents" / "com.cc-usage-widget.plist"
+    plist = _launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist"
     if plist.is_file():
         return "stopped", "plist present but agent not running — run `bswap bar restart`"
     return "stopped", "not loaded — run `install.sh` or `bswap bar on`"
@@ -1437,20 +3939,11 @@ def _check_launchagent_status() -> tuple[str, str]:
 def _read_autoswitch_policy(
     backup_dir: Path, src: Any = None
 ) -> tuple[dict[str, Any], list[str]]:
-    """Inspect live ``claude-swap`` autoswitch policy and return ``(summary, warnings)``."""
-    s_path = backup_dir / "settings.json"
+    """Inspect live ``claude-swap`` autoswitch policy (with ``settings.local.json`` overlay) and return ``(summary, warnings)``."""
+    merged, s_path, file_exists, parse_error = _read_effective_cswap_settings(backup_dir)
     raw_auto: dict[str, Any] = {}
-    file_exists = s_path.is_file()
-    parse_error = False
-    if file_exists:
-        try:
-            parsed = json.loads(s_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, Mapping) and isinstance(parsed.get("autoswitch"), Mapping):
-                raw_auto = dict(parsed["autoswitch"])
-            elif not isinstance(parsed, Mapping):
-                parse_error = True
-        except Exception:
-            parse_error = True
+    if isinstance(merged.get("autoswitch"), Mapping):
+        raw_auto = dict(merged["autoswitch"])
 
     enabled: bool
     if isinstance(raw_auto.get("enabled"), bool):
@@ -1484,7 +3977,12 @@ def _read_autoswitch_policy(
 
     warnings: list[str] = []
     if parse_error:
-        warnings.append(f"claude-swap settings.json at {s_path} is unreadable/corrupt")
+        corrupt_paths = _find_corrupt_cswap_settings_paths(backup_dir)
+        if corrupt_paths:
+            for cp in corrupt_paths:
+                warnings.append(f"claude-swap {cp.name} at {cp} is unreadable/corrupt")
+        else:
+            warnings.append(f"claude-swap {s_path.name} at {s_path} is unreadable/corrupt")
     if not enabled:
         warnings.append("autoswitch.enabled is OFF — automatic Fable rotation is paused")
     if not model_str:
@@ -1541,7 +4039,8 @@ def _classify_fable_slot(
     from . import accounts
 
     fable_pct, fable_reset = _fable_pct_and_reset(row)
-    reset_txt = _format_reset_countdown(fable_reset)
+    now_ts = _now_ts()
+    reset_txt = _format_reset_countdown(fable_reset, now=now_ts)
     sentinel_note = sentinels.get(row.slot) or row.attention_note or ""
 
     if row.disabled:
@@ -1563,7 +4062,7 @@ def _classify_fable_slot(
             return (
                 "NO FABLE (Team/Pro — skipped by Fable Guard)",
                 GOLD,
-                f"{plan} · {sd_str} · resets {_format_reset_countdown(row.seven_day_resets_at)}",
+                f"{plan} · {sd_str} · resets {_format_reset_countdown(row.seven_day_resets_at, now=now_ts)}",
             )
         return (
             "NO FABLE (Team/Pro — Fable Guard OFF!)",
@@ -1598,21 +4097,35 @@ def _slot_is_healthy_for_session(
     max_7d: float = 95.0,
     fleet_rows: Iterable[AccountRow] | None = None,
     fable_guard: bool | None = None,
+    ignore_scoped: bool = False,
 ) -> bool:
     if row is None or row.disabled or not row.switchable:
         return False
+    if bool(getattr(row, "plan_expired", False)):
+        return False
     if row.attention_note or row.slot in sentinels:
         return False
+    from . import accounts
+
     guard_on = _fable_guard_enabled() if fable_guard is None else bool(fable_guard)
     if guard_on:
-        from . import accounts
-
         if accounts.row_lacks_fable_quota(row) and fleet_rows is not None:
             if accounts.fleet_has_fable_accounts(fleet_rows, sentinels=sentinels):
                 return False
-    fh = float(row.five_hour_pct or 0.0)
-    wk = float(row.seven_day_pct or 0.0)
-    scoped_max = max((float(pct) for _n, pct in (row.scoped_windows or ()) if pct is not None), default=0.0)
+    fh = 0.0 if accounts._row_window_expired(row, "five_hour") else float(row.five_hour_pct or 0.0)
+    wk = 0.0 if accounts._row_window_expired(row, "seven_day") else float(row.seven_day_pct or 0.0)
+    scoped_max = (
+        0.0
+        if ignore_scoped
+        else max(
+            (
+                float(pct)
+                for name, pct in (row.scoped_windows or ())
+                if pct is not None and not accounts._row_window_expired(row, name)
+            ),
+            default=0.0,
+        )
+    )
     return fh < max_5h and max(wk, scoped_max) < max_7d
 
 
@@ -1621,18 +4134,20 @@ def _cmd_fable_guard(args: list[str]) -> int:
     from . import accounts
 
     action = (args[0].strip().lower() if args else "status")
-    settings_path = WIDGET_DIR / "settings.json"
+    settings_path = _data_home() / "settings.json"
     store = _widget_settings_store()
 
     if action in {"on", "enable", "true", "1"}:
         store.set("belkins_fable_guard", True)
         if not settings_path.is_file():
             store.save(force=True)
+        _notify_panel_wake(("settings", "accounts"))
         print(f"{GREEN}✓ Fable Guard ENABLED{RESET} {DIM}(non-Fable Team/Pro seats skipped during auto-switch, bswap best & bswap claude){RESET}")
     elif action in {"off", "disable", "false", "0"}:
         store.set("belkins_fable_guard", False)
         if not settings_path.is_file():
             store.save(force=True)
+        _notify_panel_wake(("settings", "accounts"))
         print(f"{GOLD}! Fable Guard DISABLED{RESET} {DIM}(all healthy seats eligible, including non-Fable Team/Pro seats){RESET}")
     elif action not in {"status", "show", "check"}:
         print(f"{RED}Usage: bswap fable-guard [on|off|status]{RESET}", file=sys.stderr)
@@ -1729,12 +4244,784 @@ def _cmd_fable_guard(args: list[str]) -> int:
     return 0
 
 
+KNOWN_AUTOSWITCH_STRATEGIES: tuple[str, ...] = (
+    "best",
+    "weekly-first",
+    "consume-first",
+    "priority-consume-first",
+)
+
+_PRIORITY_MIN = 0
+_PRIORITY_MAX = 1000
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def _parse_semver(version: str | None) -> tuple[int, int, int] | None:
+    """Parse leading ``major.minor[.patch]`` tuple from a version string."""
+    if not isinstance(version, str) or not version.strip():
+        return None
+    m = _SEMVER_RE.match(version)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _installed_claude_swap_version() -> str | None:
+    """Return the installed ``claude-swap`` version string, or ``None`` if unavailable."""
+    if "claude_swap" in sys.modules and sys.modules["claude_swap"] is None:
+        return None
+    try:
+        import claude_swap as _cswap_pkg
+
+        ver = getattr(_cswap_pkg, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
+    if os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") == "1":
+        return None
+    cswap_bin = _find_cswap()
+    if cswap_bin is None:
+        return None
+    try:
+        res = spawn_run([str(cswap_bin), "--version"], timeout=2.0, text=True)
+        if getattr(res, "returncode", 1) == 0:
+            out = str(getattr(res, "stdout", "") or "") + " " + str(getattr(res, "stderr", "") or "")
+            m = re.search(r"\b(\d+\.\d+(?:\.\d+)*)\b", out)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _is_cswap_below_120(version: str | None) -> bool:
+    """Return True when *version* parses cleanly and is older than ``1.2.0``."""
+    parsed = _parse_semver(version)
+    return parsed is not None and parsed < (1, 2, 0)
+
+
+def _is_cswap_below_130(version: str | None) -> bool:
+    """Return True when *version* parses cleanly and is older than ``1.3.0``."""
+    parsed = _parse_semver(version)
+    return parsed is not None and parsed < (1, 3, 0)
+
+
+def _supported_autoswitch_strategies() -> tuple[str, ...]:
+    """Discover autoswitch strategies supported by the locally installed backend."""
+    cswap_masked = "claude_swap" in sys.modules and sys.modules["claude_swap"] is None
+    cswap_settings_importable = False
+    if not cswap_masked:
+        try:
+            import importlib
+
+            importlib.import_module("claude_swap.settings")
+            cswap_settings_importable = True
+        except Exception:
+            cswap_settings_importable = False
+
+    try:
+        from . import accounts as _accounts_mod
+
+        fn = getattr(_accounts_mod, "supported_autoswitch_strategies", None)
+        if callable(fn):
+            is_monkeypatched = getattr(fn, "__module__", "") != _accounts_mod.__name__
+            if cswap_settings_importable or is_monkeypatched:
+                res = fn()
+                if isinstance(res, Iterable) and not isinstance(res, (str, bytes)):
+                    items = tuple(str(x).strip().lower() for x in res if str(x).strip())
+                    if items:
+                        return items
+    except Exception:
+        pass
+
+    if cswap_settings_importable:
+        try:
+            import importlib
+
+            _cswap_settings = importlib.import_module("claude_swap.settings")
+
+            raw_strats = getattr(_cswap_settings, "AUTOSWITCH_STRATEGIES", None)
+            if isinstance(raw_strats, Iterable) and not isinstance(raw_strats, (str, bytes)):
+                items = tuple(str(x).strip().lower() for x in raw_strats if str(x).strip())
+                if items:
+                    return items
+            specs = getattr(_cswap_settings, "SETTING_SPECS", None)
+            if isinstance(specs, Mapping):
+                spec = specs.get("autoswitch.strategy")
+                choices = getattr(spec, "choices", None)
+                if isinstance(choices, Iterable) and not isinstance(choices, (str, bytes)):
+                    items = tuple(str(x).strip().lower() for x in choices if str(x).strip())
+                    if items:
+                        return items
+        except Exception:
+            pass
+
+    return KNOWN_AUTOSWITCH_STRATEGIES
+
+
+def _read_sequence_json(backup_dir: Path) -> dict[str, Any]:
+    """Read ``<backup_dir>/sequence.json`` defensively as a dict."""
+    seq_path = backup_dir / "sequence.json"
+    if not seq_path.is_file():
+        return {}
+    try:
+        raw = json.loads(seq_path.read_text(encoding="utf-8", errors="replace"))
+        return dict(raw) if isinstance(raw, Mapping) else {}
+    except Exception:
+        return {}
+
+
+def _read_usage_store_accounts(backup_dir: Path) -> dict[str, Mapping[str, Any]]:
+    """Read ``<backup_dir>/cache/usage.json`` accounts map defensively."""
+    usage_path = backup_dir / "cache" / "usage.json"
+    if not usage_path.is_file():
+        return {}
+    try:
+        raw = json.loads(usage_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    accts = raw.get("accounts")
+    if not isinstance(accts, Mapping):
+        return {}
+    return {str(k): v for k, v in accts.items() if isinstance(v, Mapping)}
+
+
+def _parse_priority_int(raw: Any) -> int | None:
+    """Strictly parse a priority integer in ``0..1000``, or return ``None``."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if _PRIORITY_MIN <= raw <= _PRIORITY_MAX else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or not re.fullmatch(r"[+-]?\d+", s):
+            return None
+        val = int(s)
+        return val if _PRIORITY_MIN <= val <= _PRIORITY_MAX else None
+    return None
+
+
+def _read_account_priorities(
+    backup_dir: Path,
+    rows: Iterable[AccountRow] = (),
+) -> dict[int, int]:
+    """Read per-slot priority tiers (``0..1000``, default ``0``) safely across v0.28 and v1.2+."""
+    priorities: dict[int, int] = {}
+    for r in rows:
+        if getattr(r, "slot", -1) >= 0 and getattr(r, "vendor", VENDOR_CLAUDE) == VENDOR_CLAUDE:
+            p_raw = getattr(r, "priority", 0)
+            p_val = _parse_priority_int(p_raw)
+            priorities[int(r.slot)] = p_val if p_val is not None else 0
+
+    try:
+        from . import accounts as _accounts_mod
+
+        reader = getattr(_accounts_mod, "read_account_priorities", None)
+        if callable(reader):
+            sig = inspect.signature(reader)
+            accepts_bdir = "backup_dir" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_bdir:
+                ext = reader(backup_dir=backup_dir)
+                if isinstance(ext, Mapping):
+                    for k, v in ext.items():
+                        try:
+                            s_num = int(k)
+                        except (TypeError, ValueError):
+                            continue
+                        pv = _parse_priority_int(v)
+                        priorities[s_num] = pv if pv is not None else 0
+    except Exception:
+        pass
+
+    seq = _read_sequence_json(backup_dir)
+    raw_accounts = seq.get("accounts")
+    if isinstance(raw_accounts, Mapping):
+        for k, rec in raw_accounts.items():
+            if not isinstance(rec, Mapping):
+                continue
+            try:
+                slot_num = int(k)
+            except (TypeError, ValueError):
+                continue
+            if "priority" in rec:
+                pv = _parse_priority_int(rec.get("priority"))
+                priorities[slot_num] = pv if pv is not None else 0
+            else:
+                priorities.setdefault(slot_num, 0)
+
+    return priorities
+
+
+def _write_priority_to_sequence(
+    backup_dir: Path,
+    slot: int,
+    priority: int | None,
+) -> tuple[bool, str]:
+    """Atomically write or clear ``accounts[slot].priority`` in ``<backup_dir>/sequence.json``."""
+    if priority is not None:
+        parsed = _parse_priority_int(priority)
+        if parsed is None:
+            return False, f"Priority must be an integer between {_PRIORITY_MIN} and {_PRIORITY_MAX}."
+        priority = parsed
+
+    seq_path = backup_dir / "sequence.json"
+    if not seq_path.is_file():
+        return False, f"sequence.json not found in {backup_dir}"
+    try:
+        raw = json.loads(seq_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"Could not read sequence.json: {exc}"
+    if not isinstance(raw, dict):
+        return False, "sequence.json is not a JSON object"
+    accounts_map = raw.get("accounts")
+    if not isinstance(accounts_map, dict) or str(slot) not in accounts_map:
+        return False, f"Slot #{slot} not found in sequence.json"
+    rec = accounts_map.get(str(slot))
+    if not isinstance(rec, dict):
+        return False, f"Slot #{slot} record in sequence.json is invalid"
+
+    if priority is None or priority == 0:
+        rec.pop("priority", None)
+    else:
+        rec["priority"] = int(priority)
+
+    try:
+        from claude_swap.settings import atomic_write_json as _cswap_atomic_write
+
+        _cswap_atomic_write(seq_path, raw)
+    except Exception:
+        try:
+            _atomic_write_json(seq_path, raw)
+        except Exception as exc:
+            return False, f"Could not save sequence.json: {exc}"
+    return True, ""
+
+
+def _write_strategy_to_settings(backup_dir: Path, strategy: str) -> bool:
+    """Atomically write ``autoswitch.strategy`` via ``settings_write_path`` (``settings.local.json`` when present)."""
+    _base_path, _local_path, s_path = _cswap_settings_paths(backup_dir)
+    try:
+        raw = _loads_settings_json(s_path.read_text(encoding="utf-8")) if s_path.is_file() else {}
+    except Exception:
+        return False
+    if not isinstance(raw, dict):
+        return False
+    auto_raw = raw.get("autoswitch")
+    if auto_raw is not None and not isinstance(auto_raw, Mapping):
+        return False
+    auto = dict(auto_raw or {})
+    auto["strategy"] = strategy
+    raw["autoswitch"] = auto
+    raw.setdefault("schemaVersion", 1)
+    try:
+        from claude_swap.settings import atomic_write_json as _cswap_atomic_write
+
+        _cswap_atomic_write(s_path, raw)
+        return True
+    except Exception:
+        try:
+            _atomic_write_json(s_path, raw)
+            return True
+        except Exception:
+            return False
+
+
+def _collect_doctor_v12_diagnostics(
+    backup_dir: Path,
+    rows: list[AccountRow],
+    sentinels: Mapping[int, str],
+    policy: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Collect the 5 concise ``claude-swap v1.2`` diagnostics for ``bswap doctor``."""
+    # 1. Quarantined history conflicts in <backup_dir>/history-conflicts/
+    conflicts_dir = backup_dir / "history-conflicts"
+    conflicts_count = 0
+    if conflicts_dir.is_dir():
+        try:
+            conflicts_count = sum(
+                1 for p in conflicts_dir.rglob("*") if p.is_file() and not p.name.startswith(".")
+            )
+        except OSError:
+            conflicts_count = 0
+
+    seq = _read_sequence_json(backup_dir)
+    seq_accounts_raw = seq.get("accounts")
+    seq_accounts: dict[str, Mapping[str, Any]] = (
+        {str(k): v for k, v in seq_accounts_raw.items() if isinstance(v, Mapping)}
+        if isinstance(seq_accounts_raw, Mapping)
+        else {}
+    )
+    usage_accounts = _read_usage_store_accounts(backup_dir)
+    rows_by_slot: dict[int, AccountRow] = {r.slot: r for r in rows}
+
+    def _slot_label(slot_num: int) -> str:
+        r = rows_by_slot.get(slot_num)
+        if r is not None:
+            return _sanitize_alias(r.alias, vendor=VENDOR_CLAUDE, slot=slot_num)
+        rec = seq_accounts.get(str(slot_num)) or {}
+        return _sanitize_alias(rec.get("alias"), vendor=VENDOR_CLAUDE, slot=slot_num)
+
+    # 2. Standing tls-cert & oauth_not_allowed_for_organization account errors
+    tls_cert_slots: list[tuple[int, str]] = []
+    org_oauth_slots: list[tuple[int, str]] = []
+    seen_tls: set[int] = set()
+    seen_org_oauth: set[int] = set()
+
+    candidate_slots: set[int] = set(rows_by_slot.keys()) | set(sentinels.keys())
+    for k in set(seq_accounts.keys()) | set(usage_accounts.keys()):
+        try:
+            candidate_slots.add(int(k))
+        except (TypeError, ValueError):
+            pass
+
+    for slot_num in sorted(candidate_slots):
+        err_parts: list[str] = []
+        if slot_num in sentinels:
+            err_parts.append(str(sentinels[slot_num]))
+        row = rows_by_slot.get(slot_num)
+        if row is not None and row.attention_note:
+            err_parts.append(str(row.attention_note))
+        u_rec = usage_accounts.get(str(slot_num))
+        if isinstance(u_rec, Mapping):
+            le = u_rec.get("lastError") or u_rec.get("last_error")
+            if le:
+                err_parts.append(str(le))
+        blob = " ".join(err_parts).lower()
+        if ("tls-cert" in blob or "tls_cert" in blob) and slot_num not in seen_tls:
+            seen_tls.add(slot_num)
+            tls_cert_slots.append((slot_num, _slot_label(slot_num)))
+        if (
+            "oauth_not_allowed_for_organization" in blob
+            or "oauth not allowed for organization" in blob
+        ) and slot_num not in seen_org_oauth:
+            seen_org_oauth.add(slot_num)
+            org_oauth_slots.append((slot_num, _slot_label(slot_num)))
+
+    # 3. setup-token accounts lacking usage data -> suggest usage.headerProbe / usage.fableProbe
+    header_probe_on = False
+    fable_probe_on = False
+    request_log_on = False
+    try:
+        s_raw, _s_path, _s_exists, _s_err = _read_effective_cswap_settings(backup_dir)
+        u_sec = s_raw.get("usage") if isinstance(s_raw, Mapping) else None
+        if isinstance(u_sec, Mapping):
+            header_probe_on = bool(u_sec.get("headerProbe", False))
+            fable_probe_on = bool(u_sec.get("fableProbe", False))
+            request_log_on = bool(u_sec.get("requestLog", False))
+    except Exception:
+        pass
+
+    rate_limited_429_slots: list[tuple[int, str]] = []
+    for slot_num in sorted(candidate_slots):
+        u_rec = usage_accounts.get(str(slot_num))
+        if isinstance(u_rec, Mapping):
+            le = str(u_rec.get("lastError") or u_rec.get("last_error") or "").lower()
+            if "http-429" in le or "429" in le:
+                rate_limited_429_slots.append((slot_num, _slot_label(slot_num)))
+
+    setup_token_no_usage: list[tuple[int, str]] = []
+    for slot_num in sorted(candidate_slots):
+        row = rows_by_slot.get(slot_num)
+        if row is not None and row.disabled:
+            continue
+        rec = seq_accounts.get(str(slot_num)) or {}
+        if rec.get("disabled"):
+            continue
+
+        is_setup_token = False
+        rec_email = str(rec.get("email") or "").strip().lower()
+        if rec_email.startswith("setup-token") or rec_email.endswith("@token.local"):
+            is_setup_token = True
+        for key in ("authType", "credentialType", "accountType", "kind", "tokenKind"):
+            val = str(rec.get(key) or "").strip().lower()
+            if "setup" in val and "token" in val:
+                is_setup_token = True
+        if rec.get("setupToken") or rec.get("isSetupToken"):
+            is_setup_token = True
+        if row is not None:
+            r_email = str(row.email or "").strip().lower()
+            if r_email.startswith("setup-token") or r_email.endswith("@token.local"):
+                is_setup_token = True
+            note_l = str(row.attention_note or "").lower()
+            if "setup-token" in note_l or "setup token" in note_l:
+                is_setup_token = True
+        sent_l = str(sentinels.get(slot_num) or "").lower()
+        if "setup-token" in sent_l or "setup token" in sent_l:
+            is_setup_token = True
+
+        if not is_setup_token:
+            continue
+
+        has_usage = False
+        if row is not None and (
+            row.five_hour_pct is not None
+            or row.seven_day_pct is not None
+            or bool(row.scoped_windows)
+        ):
+            has_usage = True
+        u_rec = usage_accounts.get(str(slot_num))
+        if isinstance(u_rec, Mapping) and isinstance(u_rec.get("lastGood"), Mapping) and u_rec["lastGood"]:
+            has_usage = True
+        seq_usage = rec.get("usage")
+        if isinstance(seq_usage, Mapping):
+            fh_u = seq_usage.get("five_hour")
+            sd_u = seq_usage.get("seven_day")
+            if (isinstance(fh_u, Mapping) and fh_u.get("utilization") is not None) or (
+                isinstance(sd_u, Mapping) and sd_u.get("utilization") is not None
+            ):
+                has_usage = True
+
+        if not has_usage:
+            setup_token_no_usage.append((slot_num, _slot_label(slot_num)))
+
+    # 4. Installed claude-swap version < 1.2.0
+    cswap_version = _installed_claude_swap_version()
+    cswap_outdated = _is_cswap_below_120(cswap_version)
+
+    # 5. priority-consume-first with all priorities == 0
+    strategy = str(policy.get("strategy") or "best").strip().lower()
+    priorities = _read_account_priorities(backup_dir, rows)
+    priority_all_zero = (
+        strategy == "priority-consume-first"
+        and not any(p > 0 for p in priorities.values())
+    )
+
+    return {
+        "history_conflicts_count": conflicts_count,
+        "history_conflicts_dir": conflicts_dir,
+        "tls_cert_slots": tls_cert_slots,
+        "org_oauth_slots": org_oauth_slots,
+        "setup_token_no_usage": setup_token_no_usage,
+        "header_probe_on": header_probe_on,
+        "fable_probe_on": fable_probe_on,
+        "request_log_on": request_log_on,
+        "rate_limited_429_slots": rate_limited_429_slots,
+        "cswap_version": cswap_version,
+        "cswap_outdated": cswap_outdated,
+        "priority_all_zero": priority_all_zero,
+        "priorities": priorities,
+    }
+
+
+_SENSITIVE_STATE_FILES: tuple[str, ...] = (
+    "gemini_api_key.json",
+    "notify.json",
+    "update_check.json",
+    "settings.json",
+    "audit_state.json",
+    "belkins_shop.json",
+    "codex_accounts.json",
+    "codex_quota_snapshots.json",
+    "codex_scan_state.json",
+    "codex_scan_state_quota.json",
+    "scan_state.json",
+    "scan_state_dedup.json",
+    "rollups.json",
+    "attribution.json",
+    "notify_state.json",
+    "antigravity_snapshot.json",
+    "antigravity_statusline.json",
+    "dashboard.html",
+    "widget.lock",
+    ".widget_wake.json",
+    ".bswap_last_switch.json",
+    "history.sqlite",
+)
+
+
+def _scan_state_permissions(
+    home: Path,
+    codex_dir: Path,
+) -> tuple[list[Path], list[Path]]:
+    """Return ``(bad_files, bad_dirs)`` with group/world bits (``& 0o077``), skipping symlinks."""
+    bad_files: list[Path] = []
+    bad_dirs: list[Path] = []
+    seen_files: set[Path] = set()
+    seen_dirs: set[Path] = set()
+
+    file_candidates: list[Path] = [home / name for name in _SENSITIVE_STATE_FILES]
+    for extra in (_agy_api_key_path(), _agy_snapshot_path(), _agy_statusline_path()):
+        if extra not in file_candidates:
+            file_candidates.append(extra)
+
+    for cand in file_candidates:
+        if cand in seen_files:
+            continue
+        seen_files.add(cand)
+        try:
+            st = cand.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            bad_files.append(cand)
+
+    logs_dir = home / "logs"
+    for d in (logs_dir, codex_dir):
+        if d in seen_dirs:
+            continue
+        seen_dirs.add(d)
+        try:
+            st = d.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            bad_dirs.append(d)
+
+    if codex_dir.is_dir() and not codex_dir.is_symlink():
+        try:
+            children = sorted(codex_dir.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            try:
+                cst = child.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+                continue
+            if stat.S_IMODE(cst.st_mode) & 0o077:
+                bad_dirs.append(child)
+            auth = child / "auth.json"
+            try:
+                ast = auth.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISLNK(ast.st_mode) and stat.S_ISREG(ast.st_mode):
+                if stat.S_IMODE(ast.st_mode) & 0o077:
+                    bad_files.append(auth)
+
+    return bad_files, bad_dirs
+
+
+def _tighten_state_permissions(bad_files: Iterable[Path], bad_dirs: Iterable[Path]) -> tuple[int, int]:
+    """Tighten non-symlink *bad_files* to ``0o600`` and *bad_dirs* to ``0o700``."""
+    files_fixed = 0
+    dirs_fixed = 0
+    for d in bad_dirs:
+        try:
+            st = d.lstat()
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode):
+                os.chmod(d, 0o700)
+                dirs_fixed += 1
+        except OSError:
+            continue
+    for f in bad_files:
+        try:
+            st = f.lstat()
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+                os.chmod(f, 0o600)
+                files_fixed += 1
+        except OSError:
+            continue
+    return files_fixed, dirs_fixed
+
+
+def _scan_stale_tmp_orphans(
+    home: Path,
+    codex_dir: Path,
+    *,
+    now: float | None = None,
+) -> dict[str, list[Path]]:
+    """Find aged top-level temp orphans, Codex rotation temps, and stale login scripts."""
+    from . import __main__ as main_mod
+    from . import codex_accounts as cx_mod
+    from . import codex_login as cx_login
+
+    now_ts = _now_ts() if now is None else float(now)
+    top_orphans: list[Path] = []
+    codex_rotation_tmps: list[Path] = []
+    codex_old_commands: list[Path] = []
+
+    if home.is_dir():
+        try:
+            for item in sorted(home.iterdir()):
+                if main_mod._TMP_ORPHAN_RE.match(item.name) is None:
+                    continue
+                try:
+                    st = item.lstat()
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        continue
+                    if (now_ts - st.st_mtime) > 86_400.0:
+                        top_orphans.append(item)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    if codex_dir.is_dir() and not codex_dir.is_symlink():
+        try:
+            for child in sorted(codex_dir.iterdir()):
+                try:
+                    cst = child.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(cst.st_mode):
+                    continue
+                if (
+                    child.name.startswith(cx_login.COMMAND_PREFIX)
+                    and child.name.endswith(cx_login.COMMAND_SUFFIX)
+                    and stat.S_ISREG(cst.st_mode)
+                    and (now_ts - cst.st_mtime) > cx_login.COMMAND_MAX_AGE_SECONDS
+                ):
+                    codex_old_commands.append(child)
+                elif stat.S_ISDIR(cst.st_mode):
+                    try:
+                        for sub in sorted(child.iterdir()):
+                            if not sub.name.startswith("auth.json.tmp."):
+                                continue
+                            sst = sub.lstat()
+                            if stat.S_ISLNK(sst.st_mode) or not stat.S_ISREG(sst.st_mode):
+                                continue
+                            if (now_ts - sst.st_mtime) > cx_mod.ROTATION_ORPHAN_MAX_AGE_SECONDS:
+                                codex_rotation_tmps.append(sub)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    return {
+        "top_orphans": top_orphans,
+        "codex_rotation_tmps": codex_rotation_tmps,
+        "codex_old_commands": codex_old_commands,
+    }
+
+
+def _detect_rival_actors() -> list[str]:
+    """Detect running rival ``cswap`` autoswitch/menubar processes (test seam)."""
+    if os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") == "1" and not os.environ.get("BELKINS_TEST_RIVALS"):
+        return []
+    try:
+        from . import __main__ as main_mod
+
+        raw = main_mod._detect_rival_engines()
+        if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
+            return [str(x) for x in raw if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _check_runtime_venv_health() -> dict[str, Any]:
+    """Verify runtime Python (>= 3.12) and ``rumps`` + ``AppKit`` availability."""
+    info: dict[str, Any] = {
+        "checked": False,
+        "python": None,
+        "version_ok": True,
+        "rumps_appkit_ok": True,
+        "error": "",
+    }
+    if not _allow_home_launcher_ops() and os.environ.get("BELKINS_CHECK_RUNTIME_VENV") != "1":
+        return info
+    py_path = _uv_tool_python()
+    if py_path is None:
+        local_py = WIDGET_DIR / ".venv" / "bin" / "python"
+        if local_py.is_file():
+            py_path = local_py
+    if py_path is None:
+        return info
+
+    info["checked"] = True
+    info["python"] = str(py_path)
+    if not py_path.is_file() or not os.access(py_path, os.X_OK):
+        info["version_ok"] = False
+        info["rumps_appkit_ok"] = False
+        info["error"] = f"runtime Python missing or not executable: {py_path}"
+        return info
+    try:
+        vchk = spawn_run(
+            [str(py_path), "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)"],
+            timeout=5.0,
+            text=True,
+        )
+        if getattr(vchk, "returncode", 1) != 0:
+            info["version_ok"] = False
+            info["error"] = f"runtime Python at {py_path} is older than 3.12"
+            return info
+        rchk = spawn_run(
+            [str(py_path), "-c", "import rumps, AppKit"],
+            timeout=10.0,
+            text=True,
+        )
+        if getattr(rchk, "returncode", 1) != 0:
+            info["rumps_appkit_ok"] = False
+            info["error"] = f"rumps/AppKit import failed in {py_path}"
+    except Exception as exc:
+        info["rumps_appkit_ok"] = False
+        info["error"] = f"runtime check failed ({type(exc).__name__})"
+    return info
+
+
+def _inspect_agy_key_health() -> dict[str, Any]:
+    """Inspect ``gemini_api_key.json`` permissions, symlink safety, and JSON validity."""
+    from . import antigravity as agy_mod
+
+    key_path = _agy_api_key_path()
+    status = agy_mod.gemini_api_key_status(path=key_path)
+    bad_perms = False
+    is_symlink = False
+    malformed = False
+    try:
+        st = key_path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            is_symlink = True
+        elif stat.S_ISREG(st.st_mode):
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                bad_perms = True
+            try:
+                parsed = json.loads(key_path.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(parsed, Mapping):
+                    malformed = True
+            except Exception:
+                malformed = True
+    except OSError:
+        pass
+    err_txt = str(status.get("error") or "")
+    if "insecure" in err_txt.lower() or "0600" in err_txt:
+        bad_perms = True
+    return {
+        "path": str(key_path),
+        "configured": bool(status.get("configured", False)),
+        "source": str(status.get("source") or "none"),
+        "bad_perms": bad_perms,
+        "is_symlink": is_symlink,
+        "malformed": malformed,
+        "error": err_txt,
+    }
+
+
 def _cmd_doctor(args: list[str]) -> int:
-    """End-to-end Fable 5.2 & Auto-Switch diagnostic report and `--fix` auto-healer."""
+    """End-to-end Fable 5.2, Fleet, Security & LaunchAgent diagnostic report and `--fix` auto-healer."""
+    from . import __main__ as main_mod
     from . import accounts, fleet
+    from . import codex_accounts as cx_mod
+    from . import codex_login as cx_login
+
+    if any(a in {"-h", "--help", "help"} for a in args):
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap doctor [--fix] [--json] [--strict]{RESET}\n"
+            f"  {DIM}--fix / fix  Auto-heal policy, credit cache, Fable Guard, plist/launchers, rival agent, perms, tmp orphans & Codex pending logins{RESET}\n"
+            f"  {DIM}--json / -j  Emit secret-free, ANSI-free JSON diagnostic report{RESET}\n"
+            f"  {DIM}--strict     Exit with code 1 if any diagnostic issues remain{RESET}"
+        )
+        return 0
 
     do_fix = "--fix" in args or "fix" in args
+    as_json = "--json" in args or "-j" in args
+    strict = "--strict" in args
     bdir = _backup_dir()
+    home = _data_home()
+    codex_dir = _codex_accounts_dir()
+    codex_reg = _codex_registry_path()
+    now_ts = _now_ts()
 
     src: Any = None
     source_error: str | None = None
@@ -1752,8 +5039,9 @@ def _cmd_doctor(args: list[str]) -> int:
         source_error = str(exc)
 
     cfg_path = _claude_config_path(src)
+    home_ops_allowed = _allow_home_launcher_ops()
 
-    # Apply auto-healing fixes BEFORE final diagnostic read so the report shows healed state.
+    # Apply auto-healing fixes BEFORE final diagnostic read so the report reflects healed state.
     fixes_applied: list[str] = []
     if do_fix:
         if _ensure_optimal_autoswitch_policy(bdir):
@@ -1769,11 +5057,116 @@ def _cmd_doctor(args: list[str]) -> int:
             store.set("belkins_fable_guard", True)
             fixes_applied.append("Enabled belkins_fable_guard=True in widget settings.json")
 
+        # 4. State & credential permissions (0o600 files / 0o700 dirs, skip symlinks)
+        pre_bad_files, pre_bad_dirs = _scan_state_permissions(home, codex_dir)
+        if pre_bad_files or pre_bad_dirs:
+            f_cnt, d_cnt = _tighten_state_permissions(pre_bad_files, pre_bad_dirs)
+            if f_cnt or d_cnt:
+                parts = []
+                if f_cnt:
+                    parts.append(f"{f_cnt} file(s) -> 0600")
+                if d_cnt:
+                    parts.append(f"{d_cnt} dir(s) -> 0700")
+                fixes_applied.append(f"Tightened state/credential permissions ({', '.join(parts)})")
+
+        # 5. Stale temp orphans sweep
+        pre_orphans = _scan_stale_tmp_orphans(home, codex_dir, now=now_ts)
+        if pre_orphans["top_orphans"]:
+            main_mod._sweep_tmp_orphans(home=home)
+            fixes_applied.append(f"Swept {len(pre_orphans['top_orphans'])} stale temp orphan(s) in {home.name}")
+        if pre_orphans["codex_rotation_tmps"]:
+            swept_rot = cx_mod.sweep_rotation_orphans(codex_dir, now=now_ts)
+            if swept_rot:
+                fixes_applied.append(f"Swept {swept_rot} stale Codex rotation temp file(s)")
+        if pre_orphans["codex_old_commands"]:
+            cx_login._prune_old_commands(codex_dir, now_ts)
+            fixes_applied.append(f"Pruned {len(pre_orphans['codex_old_commands'])} stale Codex login script(s)")
+
+        # 6. Pending settled Codex new-*/auth.json auto-adopt
+        if codex_dir.is_dir() and cx_login.has_pending(codex_dir):
+            try:
+                adopted = cx_login.adopt_pending(
+                    codex_dir,
+                    cx_mod.Registry(codex_reg),
+                    replace=True,
+                    min_age_seconds=cx_login.ADOPT_SETTLE_SECONDS,
+                    clock=lambda: now_ts,
+                )
+                n_adopted = len(adopted.added) + len(adopted.replaced)
+                if n_adopted > 0:
+                    fixes_applied.append(
+                        f"Adopted {n_adopted} pending Codex login(s) ({len(adopted.added)} new, {len(adopted.replaced)} replaced)"
+                    )
+            except Exception:
+                pass
+
+        # 7. LaunchAgent plist/launcher drift + rival LaunchAgent bootout (only when safe)
+        if home_ops_allowed:
+            plist_path = _launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist"
+            pre_plist = _inspect_panel_plist(plist_path, WIDGET_DIR)
+            pre_launchers = _inspect_launchers(WIDGET_DIR)
+            need_cli_refresh = pre_launchers["stale_bswap"] or pre_launchers["stale_belkins"]
+            need_plist_refresh = pre_plist["exists"] and (pre_plist["drifted"] or pre_plist["bad_mode"])
+            if need_cli_refresh or need_plist_refresh:
+                refreshed = _refresh_launchers_and_plist(
+                    WIDGET_DIR,
+                    refresh_run_sh=need_plist_refresh or (WIDGET_DIR / "run.sh").is_file(),
+                    refresh_cli=need_cli_refresh,
+                    refresh_plist_if_drifted=need_plist_refresh,
+                    create_plist_if_missing=False,
+                )
+                if refreshed["launchers_updated"] or refreshed["run_sh_updated"]:
+                    fixes_applied.append("Refreshed Belkins CLI launchers (~/.local/bin/{bswap,belkins}) & run.sh")
+                if refreshed["plist_updated"]:
+                    fixes_applied.append("Repaired LaunchAgent plist (0600, ExitTimeOut=20, ThrottleInterval=60)")
+                    _launchagent_reload(plist_path)
+            else:
+                la_pre, _la_d = _check_launchagent_status()
+                if la_pre == "stopped" and plist_path.is_file():
+                    ok_start, _pid_s, _msg_s = _launchagent_start(plist_path, wait_s=1.0)
+                    if ok_start:
+                        fixes_applied.append("Started stopped com.cc-usage-widget LaunchAgent")
+
+            rival_plist = _launch_agents_dir() / f"{_RIVAL_LAUNCH_AGENT_LABEL}.plist"
+            if rival_plist.is_file() and not rival_plist.is_symlink():
+                _launchagent_stop(_RIVAL_LAUNCH_AGENT_LABEL, wait_s=1.5)
+                disabled_path = rival_plist.with_name(f"{rival_plist.name}.disabled")
+                try:
+                    os.replace(rival_plist, disabled_path)
+                    fixes_applied.append(
+                        f"Booted out & disabled rival LaunchAgent {_RIVAL_LAUNCH_AGENT_LABEL} "
+                        f"(undo: mv {shlex.quote(str(disabled_path))} {shlex.quote(str(rival_plist))})"
+                    )
+                except OSError:
+                    fixes_applied.append(f"Booted out rival LaunchAgent {_RIVAL_LAUNCH_AGENT_LABEL}")
+
+        # 8. Runtime venv rumps/AppKit repair
+        pre_venv = _check_runtime_venv_health()
+        if pre_venv["checked"] and pre_venv["version_ok"] and not pre_venv["rumps_appkit_ok"]:
+            uv_bin = _resolve_tool_bin("uv")
+            py_s = pre_venv["python"]
+            if uv_bin and py_s:
+                try:
+                    inst = spawn_run(
+                        [uv_bin, "pip", "install", "--quiet", "--python", str(py_s), "rumps"],
+                        timeout=60.0,
+                        text=True,
+                    )
+                    if getattr(inst, "returncode", 1) == 0:
+                        rechk = spawn_run([str(py_s), "-c", "import rumps, AppKit"], timeout=10.0, text=True)
+                        if getattr(rechk, "returncode", 1) == 0:
+                            fixes_applied.append("Repaired menu-bar runtime dependencies (rumps + AppKit) in venv")
+                except Exception:
+                    pass
+
+        _notify_panel_wake(("settings", "accounts", "codex", "antigravity"))
+
+    # Collect post-fix diagnostic state
     fable_guard = _fable_guard_enabled()
     policy, policy_warnings = _read_autoswitch_policy(bdir, src)
     effective_wk = float(policy["weeklyThreshold"]) if policy["weeklyThreshold"] is not None else 88.0
+    v12_diag = _collect_doctor_v12_diagnostics(bdir, row_list, sentinels, policy)
 
-    # Live engine telemetry (safe getattr fallbacks before engine branch merges)
     guard_status: dict[str, Any] | None = None
     burn_eta: float | None = None
     burn_rate: float | None = None
@@ -1804,7 +5197,6 @@ def _cmd_doctor(args: list[str]) -> int:
             if burn_rate is None:
                 burn_rate = _safe_float(guard_status.get("active_burn_pct_per_min"))
 
-    # Collect live Claude sessions
     active_slot = active.slot if active else None
     identities = fleet.account_identities(bdir)
     try:
@@ -1815,14 +5207,288 @@ def _cmd_doctor(args: list[str]) -> int:
     stale_credit, stale_reason = _read_stale_credit_reason(cfg_path)
     la_state, la_detail = _check_launchagent_status()
     shims = _shim_status()
+    codex_rows = _collect_codex_quota_rows(now=now_ts)
+    codex_relogin_rows = [
+        r
+        for r in codex_rows
+        if (
+            getattr(r, "attention_kind", "") == "warn"
+            or any(
+                k in str(getattr(r, "attention_note", "") or "").lower()
+                for k in ("relogin", "401", "unreadable", "expired")
+            )
+        )
+    ]
+    codex_pending = cx_login.has_pending(codex_dir) if codex_dir.is_dir() else False
+    agy_health = _inspect_agy_key_health()
+    bad_files, bad_dirs = _scan_state_permissions(home, codex_dir)
+    orphans = _scan_stale_tmp_orphans(home, codex_dir, now=now_ts)
+    plist_info = (
+        _inspect_panel_plist(
+            _launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist",
+            WIDGET_DIR,
+            tls_cert_standing=bool(v12_diag["tls_cert_slots"]),
+        )
+        if home_ops_allowed
+        else {"exists": False, "drifted": False, "issues": [], "path": "", "mode": None}
+    )
+    launchers_info = (
+        _inspect_launchers(WIDGET_DIR)
+        if home_ops_allowed
+        else {"in_path": True, "stale_bswap": False, "stale_belkins": False, "reasons": [], "bin_dir": str(_local_bin_dir())}
+    )
+    rival_plist_present = (
+        (_launch_agents_dir() / f"{_RIVAL_LAUNCH_AGENT_LABEL}.plist").is_file()
+        if home_ops_allowed
+        else False
+    )
+    rival_actors = _detect_rival_actors()
+    venv_health = _check_runtime_venv_health()
+    upd_info = _read_cached_update_info()
+    # Capacity: one quick pass over the fleet rows already read above (the section prints no CPU share).
+    cap_view = _capacity_machine_view(sessions=snap.sessions, quick=True)
 
     issues: list[str] = list(policy_warnings)
     if not fable_guard:
         issues.append("belkins_fable_guard is OFF — non-Fable Team/Pro seats may be selected during rotation")
+    if v12_diag["priority_all_zero"]:
+        issues.append(
+            "autoswitch.strategy is 'priority-consume-first' with all account priorities at 0 — set tiers with `bswap priority <slot> <tier>`"
+        )
     if stale_credit:
         issues.append(f"Stale cachedExtraUsageDisabledReason={stale_reason} in {cfg_path.name}")
+    if v12_diag["history_conflicts_count"] > 0:
+        issues.append(
+            f"{v12_diag['history_conflicts_count']} quarantined transcript conflict(s) in {v12_diag['history_conflicts_dir']}"
+        )
+    if v12_diag["tls_cert_slots"]:
+        issues.append("Standing tls-cert error on Claude account(s)")
+    if v12_diag["org_oauth_slots"]:
+        issues.append("Standing oauth_not_allowed_for_organization error on Claude account(s)")
     if la_state == "stopped":
         issues.append(f"LaunchAgent com.cc-usage-widget is stopped ({la_detail})")
+    for p_issue in plist_info.get("issues", []):
+        issues.append(p_issue)
+    if home_ops_allowed and (launchers_info["stale_bswap"] or launchers_info["stale_belkins"]):
+        issues.append(f"Launcher drift: {'; '.join(launchers_info['reasons'])}")
+    if home_ops_allowed and not launchers_info["in_path"]:
+        issues.append(f"{launchers_info['bin_dir']} is missing from PATH")
+    if rival_plist_present:
+        issues.append(f"Rival LaunchAgent {_RIVAL_LAUNCH_AGENT_LABEL}.plist is present (run `bswap doctor --fix`)")
+    if rival_actors:
+        issues.append(f"Running rival cswap actor(s): {', '.join(rival_actors)}")
+    if bad_files or bad_dirs:
+        issues.append(
+            f"Insecure permissions (& 0o077) on {len(bad_files)} file(s) and {len(bad_dirs)} dir(s) (run `bswap doctor --fix`)"
+        )
+    orphan_total = (
+        len(orphans["top_orphans"])
+        + len(orphans["codex_rotation_tmps"])
+        + len(orphans["codex_old_commands"])
+    )
+    if orphan_total > 0:
+        issues.append(f"{orphan_total} stale temp/login orphan file(s) found (run `bswap doctor --fix`)")
+    if codex_relogin_rows:
+        aliases_s = ", ".join(
+            _sanitize_alias(r.alias, vendor=VENDOR_CODEX, slot=r.slot) for r in codex_relogin_rows
+        )
+        issues.append(f"Codex account(s) need re-login ({aliases_s}) — run `bswap codex login <alias>`")
+    if codex_pending:
+        issues.append("Pending Codex login(s) in codex-accounts/new-* waiting for adoption (`bswap doctor --fix`)")
+    if agy_health["is_symlink"]:
+        issues.append("gemini_api_key.json is a symlink (refused for security)")
+    if agy_health["malformed"]:
+        issues.append("gemini_api_key.json contains malformed JSON (re-save with `bswap agy key set`)")
+    if agy_health["bad_perms"]:
+        issues.append("gemini_api_key.json has overly permissive mode (expected 0600)")
+    if venv_health["checked"] and (not venv_health["version_ok"] or not venv_health["rumps_appkit_ok"]):
+        issues.append(venv_health["error"] or "Runtime venv health check failed")
+    issues.extend(cap_view["issues"])
+
+    doctor_radar = None
+    try:
+        doctor_radar = _build_fleet_reset_radar(
+            row_list,
+            codex_rows,
+            account_notes=sentinels,
+            now=now_ts,
+            fable_guard=fable_guard,
+        )
+    except Exception:
+        doctor_radar = None
+
+    # Compute session findings for both JSON and text output
+    session_records: list[dict[str, Any]] = []
+    rows_by_slot = {r.slot: r for r in row_list}
+    for s in snap.sessions:
+        is_latched = bool(getattr(s, "latched_credits", False))
+        is_limited = bool(getattr(s, "hit_rate_limit", False))
+        sess_id = str(getattr(s, "session_id", "") or "").strip()
+        cwd_p = Path(s.cwd) if s.cwd else Path.cwd()
+        short_w = cwd_p.name or s.cwd or "(unknown)"
+        org_shifted = bool(getattr(s, "org_shifted", False))
+        if (not s.pinned) and (not org_shifted) and s.owner_slot is None and identities and s.cwd:
+            try:
+                _owner, org_shifted = fleet.detect_workspace_owner_slot(
+                    cwd_p, identities, current_slot=s.slot, pid=s.pid
+                )
+            except Exception:
+                org_shifted = False
+        cur_row = rows_by_slot.get(s.slot) if s.slot is not None else None
+        safe_cur_alias = (
+            _sanitize_alias(cur_row.alias, vendor=VENDOR_CLAUDE, slot=cur_row.slot)
+            if cur_row is not None
+            else ""
+        )
+        if is_latched:
+            issues.append(f"PID {s.pid} ({short_w}) tripped Claude Code usage-credits latch")
+        elif is_limited:
+            issues.append(f"PID {s.pid} ({short_w}) hit rate limit")
+        elif (not s.pinned) and org_shifted:
+            issues.append(f"PID {s.pid} ({short_w}) is org-shifted")
+        session_records.append(
+            {
+                "pid": int(s.pid),
+                "workspace": short_w,
+                "cwd": str(s.cwd or ""),
+                # SPEC-CAPACITY 13.8: an empty status is not "idle" (the registry said nothing).
+                "status": str(s.status or ""),
+                "slot": s.slot,
+                "alias": safe_cur_alias,
+                "pinned": bool(s.pinned),
+                "org_shifted": bool(org_shifted),
+                "latched_credits": is_latched,
+                "hit_rate_limit": is_limited,
+                "session_id": sess_id,
+                "recovery_cmd": _resume_command(s.cwd, sess_id) if is_latched else None,
+            }
+        )
+
+    if as_json:
+        claude_fleet_json = []
+        slot_prios = v12_diag["priorities"]
+        for r in row_list:
+            status_lbl, _col, detail = _classify_fable_slot(
+                r, sentinels, fable_guard=fable_guard, weekly_threshold=effective_wk
+            )
+            claude_fleet_json.append(
+                {
+                    "slot": int(r.slot),
+                    "alias": _sanitize_alias(r.alias, vendor=VENDOR_CLAUDE, slot=r.slot),
+                    "is_active": bool(r.is_active),
+                    "disabled": bool(r.disabled),
+                    "priority": int(slot_prios.get(r.slot, 0)),
+                    "status": status_lbl,
+                    "detail": _scrub_emails(detail),
+                }
+            )
+        payload = {
+            "brand": APP_BRAND,
+            "version": WIDGET_VERSION,
+            "runtime_version": v12_diag["cswap_version"],
+            "ok": len(issues) == 0,
+            "issues_count": len(issues),
+            "issues": [_scrub_emails(i) for i in issues],
+            "fixes_applied": [_scrub_emails(f) for f in fixes_applied],
+            "policy": {
+                k: v for k, v in policy.items()
+            },
+            "fable_guard": bool(fable_guard),
+            "claude_fleet": claude_fleet_json,
+            "codex": {
+                "total": len(codex_rows),
+                "needs_relogin": [
+                    {
+                        "alias": _sanitize_alias(r.alias, vendor=VENDOR_CODEX, slot=r.slot),
+                        "note": _scrub_emails(str(getattr(r, "attention_note", "") or "")),
+                        "hint": f"bswap codex login {_sanitize_alias(r.alias, vendor=VENDOR_CODEX, slot=r.slot)}",
+                    }
+                    for r in codex_relogin_rows
+                ],
+                "pending_adopt": bool(codex_pending),
+            },
+            "antigravity": {
+                "key_configured": agy_health["configured"],
+                "key_source": agy_health["source"],
+                "key_bad_perms": agy_health["bad_perms"],
+                "key_is_symlink": agy_health["is_symlink"],
+                "key_malformed": agy_health["malformed"],
+            },
+            "sessions": [
+                {
+                    "pid": rec["pid"],
+                    "workspace": rec["workspace"],
+                    "status": rec["status"],
+                    "slot": rec["slot"],
+                    "alias": rec["alias"],
+                    "pinned": rec["pinned"],
+                    "org_shifted": rec["org_shifted"],
+                    "latched_credits": rec["latched_credits"],
+                    "hit_rate_limit": rec["hit_rate_limit"],
+                }
+                for rec in session_records
+            ],
+            "shims": {
+                "installed": bool(shims["installed"]),
+                "in_path": bool(shims["in_path"]),
+            },
+            "credit_cache": {
+                "stale": bool(stale_credit),
+                "reason": stale_reason if stale_credit else None,
+            },
+            "launchagent": {
+                "label": _LAUNCH_AGENT_LABEL,
+                "state": la_state,
+                "detail": la_detail,
+                "plist_exists": bool(plist_info.get("exists")),
+                "plist_mode": oct(plist_info["mode"]) if plist_info.get("mode") is not None else None,
+                "plist_drifted": bool(plist_info.get("drifted")),
+                "plist_issues": list(plist_info.get("issues", [])),
+            },
+            "launchers": {
+                "in_path": bool(launchers_info["in_path"]),
+                "stale_bswap": bool(launchers_info["stale_bswap"]),
+                "stale_belkins": bool(launchers_info["stale_belkins"]),
+            },
+            "rival_launchagent": {
+                "plist_present": bool(rival_plist_present),
+                "running_actors": list(rival_actors),
+            },
+            "permissions": {
+                "bad_files_count": len(bad_files),
+                "bad_dirs_count": len(bad_dirs),
+                "bad_files": [p.name for p in bad_files],
+                "bad_dirs": [p.name for p in bad_dirs],
+            },
+            "temp_orphans": {
+                "total": orphan_total,
+                "top_level": len(orphans["top_orphans"]),
+                "codex_rotation": len(orphans["codex_rotation_tmps"]),
+                "codex_commands": len(orphans["codex_old_commands"]),
+            },
+            "runtime_venv": {
+                "checked": bool(venv_health["checked"]),
+                "version_ok": bool(venv_health["version_ok"]),
+                "rumps_appkit_ok": bool(venv_health["rumps_appkit_ok"]),
+                "error": venv_health["error"] or None,
+            },
+            "v12_diagnostics": {
+                "history_conflicts_count": int(v12_diag["history_conflicts_count"]),
+                "tls_cert_slots": [s for s, _a in v12_diag["tls_cert_slots"]],
+                "org_oauth_slots": [s for s, _a in v12_diag["org_oauth_slots"]],
+                "setup_token_no_usage": [s for s, _a in v12_diag["setup_token_no_usage"]],
+                "cswap_version": v12_diag["cswap_version"],
+                "cswap_below_120": bool(v12_diag["cswap_outdated"]),
+                "cswap_below_130": _is_cswap_below_130(v12_diag["cswap_version"]),
+                "priority_all_zero": bool(v12_diag["priority_all_zero"]),
+            },
+            "update_available": bool(getattr(upd_info, "update_available", False)) if upd_info else False,
+            "latest_version": getattr(upd_info, "latest_version", None) if (upd_info and getattr(upd_info, "update_available", False)) else None,
+            "reset_radar": _radar_to_json(doctor_radar, now_ts=now_ts) if doctor_radar is not None else None,
+            "machine": _capacity_doctor_json(cap_view),
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if (strict and issues) else 0
 
     _print_banner()
     print(f"{BOLD}{ORANGE}━━━ 🩺 BELKINS FABLE & AUTO-SWITCH DOCTOR ━━━{RESET}\n")
@@ -1853,9 +5519,10 @@ def _cmd_doctor(args: list[str]) -> int:
     hy_val = policy["hysteresisPct"]
     hy_txt = f"{RED}{hy_val:.0f}%{RESET}" if hy_val < 10.0 else f"{GREEN}{hy_val:.0f}%{RESET}"
     fg_txt = f"{GREEN}ON{RESET}" if fable_guard else f"{RED}OFF{RESET}"
+    strat_txt = f"{CYAN}{policy['strategy']}{RESET}"
 
     print(
-        f"     enabled={en_txt}  │  threshold={policy['threshold']:.0f}%  │  weeklyThreshold={wk_txt}  │  model={mdl_txt}"
+        f"     enabled={en_txt}  │  strategy={strat_txt}  │  threshold={policy['threshold']:.0f}%  │  weeklyThreshold={wk_txt}  │  model={mdl_txt}"
     )
     print(
         f"     intervalSeconds={iv_txt}  │  cooldownSeconds={cd_txt}  │  hysteresisPct={hy_txt}  │  Fable Guard={fg_txt}"
@@ -1865,9 +5532,14 @@ def _cmd_doctor(args: list[str]) -> int:
         print(f"     {CYAN}⚡ Live Fable burn:{RESET} {burn_rate:.2f}%/min{eta_s}")
     for warn in policy_warnings:
         print(f"     {GOLD}⚠ {warn}{RESET}")
+    if v12_diag["priority_all_zero"]:
+        print(
+            f"     {GOLD}⚠ autoswitch.strategy is 'priority-consume-first' but all accounts have priority 0 — "
+            f"run `bswap priority <slot> <tier>` to assign priority tiers{RESET}"
+        )
     if not fable_guard:
         print(f"     {RED}⚠ belkins_fable_guard is OFF — run `bswap doctor --fix` or `bswap fable-guard on`{RESET}")
-    if not policy_warnings and fable_guard:
+    if not policy_warnings and fable_guard and not v12_diag["priority_all_zero"]:
         print(f"     {GREEN}✓ Optimal Fable-safe auto-switch policy active{RESET}")
     print()
 
@@ -1880,6 +5552,7 @@ def _cmd_doctor(args: list[str]) -> int:
         ready_cnt = 0
         low_cnt = 0
         no_fable_cnt = 0
+        slot_prios = v12_diag["priorities"]
         for r in row_list:
             status_lbl, color, detail = _classify_fable_slot(
                 r, sentinels, fable_guard=fable_guard, weekly_threshold=effective_wk
@@ -1892,8 +5565,10 @@ def _cmd_doctor(args: list[str]) -> int:
                 no_fable_cnt += 1
             active_mark = f"{GREEN}●{RESET}" if r.is_active else " "
             safe_alias = _sanitize_alias(r.alias, vendor=VENDOR_CLAUDE, slot=r.slot)
+            p_tier = slot_prios.get(r.slot, 0)
+            prio_tag = f" {CYAN}[P{p_tier}]{RESET}" if p_tier > 0 else ""
             print(
-                f"    {active_mark} #{r.slot:<2} {BOLD}{safe_alias:<18}{RESET} "
+                f"    {active_mark} #{r.slot:<2} {BOLD}{safe_alias:<18}{RESET}{prio_tag} "
                 f"{color}[{status_lbl}]{RESET}  {DIM}{detail}{RESET}"
             )
         print(
@@ -1903,50 +5578,28 @@ def _cmd_doctor(args: list[str]) -> int:
 
     # Section 3: Live Claude Session Health & Shims
     print(f"  {BOLD}{CYAN}3. Live Claude Session Health & Shims{RESET}")
-    latched_count = 0
-    shifted_count = 0
-    if not snap.sessions:
+    if not session_records:
         print(f"     {DIM}No live interactive Claude Code sessions detected.{RESET}")
     else:
-        rows_by_slot = {r.slot: r for r in row_list}
-        for s in snap.sessions:
-            is_latched = bool(getattr(s, "latched_credits", False))
-            is_limited = bool(getattr(s, "hit_rate_limit", False))
-            sess_id = str(getattr(s, "session_id", "") or "").strip()
-            cwd_p = Path(s.cwd) if s.cwd else Path.cwd()
-            short_w = cwd_p.name or s.cwd or "(unknown)"
-            org_shifted = bool(getattr(s, "org_shifted", False))
-            if (not s.pinned) and (not org_shifted) and s.owner_slot is None and identities and s.cwd:
-                try:
-                    _owner, org_shifted = fleet.detect_workspace_owner_slot(
-                        cwd_p, identities, current_slot=s.slot, pid=s.pid
-                    )
-                except Exception:
-                    org_shifted = False
-
-            cur_row = rows_by_slot.get(s.slot) if s.slot is not None else None
-            cur_lbl = f"#{s.slot} ({cur_row.alias})" if cur_row else f"#{s.slot}"
-            if is_latched:
-                latched_count += 1
+        for rec in session_records:
+            cur_lbl = f"#{rec['slot']} ({rec['alias']})" if rec["alias"] else f"#{rec['slot']}"
+            if rec["latched_credits"]:
                 badge = f"{RED}⚡ LATCHED (credits){RESET}"
-                issues.append(f"PID {s.pid} ({short_w}) tripped Claude Code usage-credits latch")
-            elif is_limited:
+            elif rec["hit_rate_limit"]:
                 badge = f"{RED}⏱ RATE LIMITED{RESET}"
-                issues.append(f"PID {s.pid} ({short_w}) hit rate limit")
-            elif s.pinned:
+            elif rec["pinned"]:
                 badge = f"{CYAN}📌 PINNED{RESET}"
-            elif org_shifted:
-                shifted_count += 1
+            elif rec["org_shifted"]:
                 badge = f"{GOLD}⚠ ORG SHIFTED{RESET}"
-                issues.append(f"PID {s.pid} ({short_w}) is org-shifted")
             else:
                 badge = f"{GREEN}● HEALTHY{RESET}"
-
-            print(f"     PID {s.pid:<6} {BOLD}{short_w:<18}{RESET} [{s.status or 'idle':<7}] {badge}  slot={cur_lbl}")
-            if is_latched:
-                rec_cmd = _resume_command(s.cwd, sess_id)
+            print(
+                f"     PID {rec['pid']:<6} {BOLD}{rec['workspace']:<18}{RESET} "
+                f"[{(rec['status'] or '—'):<7}] {badge}  slot={cur_lbl}"
+            )
+            if rec["recovery_cmd"]:
                 print(
-                    f"        {GOLD}↳ Recovery (run /exit then paste):{RESET} {ORANGE}{rec_cmd}{RESET}"
+                    f"        {GOLD}↳ Recovery (run /exit then paste):{RESET} {ORANGE}{rec['recovery_cmd']}{RESET}"
                 )
 
     shim_badge = (
@@ -1960,8 +5613,8 @@ def _cmd_doctor(args: list[str]) -> int:
         print(f"       {DIM}Tip: run `bswap shim on` for automatic per-session org isolation{RESET}")
     print()
 
-    # Section 4: Config Hygiene & LaunchAgent
-    print(f"  {BOLD}{CYAN}4. Credit Cache & LaunchAgent{RESET}")
+    # Section 4: Credit Cache, Runtime & Panel LaunchAgent
+    print(f"  {BOLD}{CYAN}4. Credit Cache, Runtime & Panel LaunchAgent{RESET}")
     if stale_credit:
         print(
             f"     {RED}⚠ ~/.claude.json cachedExtraUsageDisabledReason={stale_reason}{RESET} "
@@ -1970,29 +5623,143 @@ def _cmd_doctor(args: list[str]) -> int:
     else:
         print(f"     {GREEN}✓ ~/.claude.json cachedExtraUsageDisabledReason: clean{RESET}")
 
+    # v1.2 Check 1: history-conflicts/
+    if v12_diag["history_conflicts_count"] > 0:
+        print(
+            f"     {GOLD}⚠ History conflicts: {v12_diag['history_conflicts_count']} quarantined transcript(s) in "
+            f"{v12_diag['history_conflicts_dir']}{RESET} {DIM}(review or remove resolved copies){RESET}"
+        )
+
+    # v1.2 Check 2: tls-cert & oauth_not_allowed_for_organization
+    if v12_diag["tls_cert_slots"]:
+        slots_s = ", ".join(f"#{s} ({a})" for s, a in v12_diag["tls_cert_slots"])
+        print(
+            f"     {RED}⚠ TLS certificate error (tls-cert) on {slots_s}{RESET} "
+            f"{DIM}— set SSL_CERT_FILE / corporate CA bundle and re-run install.sh (or check system truststore){RESET}"
+        )
+    if v12_diag["org_oauth_slots"]:
+        slots_s = ", ".join(f"#{s} ({a})" for s, a in v12_diag["org_oauth_slots"])
+        print(
+            f"     {RED}⚠ Org OAuth blocked (oauth_not_allowed_for_organization) on {slots_s}{RESET} "
+            f"{DIM}— ask your Claude org admin to allow OAuth usage polling or run `bswap disable <slot>`{RESET}"
+        )
+
+    # v1.2 Check 3: setup-token accounts lacking usage data
+    if v12_diag["setup_token_no_usage"]:
+        slots_s = ", ".join(f"#{s} ({a})" for s, a in v12_diag["setup_token_no_usage"])
+        suggestions: list[str] = []
+        if not v12_diag["header_probe_on"]:
+            suggestions.append("bswap config set usage.headerProbe true")
+        if not v12_diag["fable_probe_on"]:
+            suggestions.append("bswap config set usage.fableProbe true")
+        hint = " / ".join(suggestions) if suggestions else "usage.headerProbe / usage.fableProbe already enabled"
+        print(
+            f"     {GOLD}ℹ setup-token account(s) without usage data ({slots_s}){RESET} "
+            f"{DIM}— opt in with: {hint}{RESET}"
+        )
+
+    # v1.2/v1.3 Check 4: claude-swap version (< 1.2.0 and < 1.3.0) + 429 requestLog tip
+    cswap_ver = v12_diag["cswap_version"]
+    cswap_ver_tuple = _parse_semver(cswap_ver)
+    if v12_diag["cswap_outdated"]:
+        print(
+            f"     {GOLD}⚠ claude-swap v{cswap_ver} installed (< 1.2.0){RESET} "
+            f"{DIM}— run `bswap update` (or `uv tool upgrade claude-swap`) for login-loss hardening, priority tiers & weekly-first rotation{RESET}"
+        )
+    elif cswap_ver and _is_cswap_below_130(cswap_ver):
+        print(
+            f"     {GOLD}ℹ claude-swap v{cswap_ver} installed (< 1.3.0){RESET} "
+            f"{DIM}— run `bswap update` for non-disruptive `bswap login` & 40% threshold floor{RESET}"
+        )
+    elif cswap_ver:
+        print(f"     {GREEN}✓ claude-swap v{cswap_ver}{RESET}")
+
+    if (
+        v12_diag.get("rate_limited_429_slots")
+        and not v12_diag.get("request_log_on")
+        and (cswap_ver_tuple is None or cswap_ver_tuple >= (1, 3, 0))
+    ):
+        slots_s = ", ".join(f"#{s} ({a})" for s, a in v12_diag["rate_limited_429_slots"])
+        print(
+            f"     {GOLD}ℹ HTTP 429 usage-poll throttling on {slots_s}{RESET} "
+            f"{DIM}— tip: run `bswap config set usage.requestLog true` to capture paste-safe request IDs{RESET}"
+        )
+
+    if venv_health["checked"]:
+        if venv_health["version_ok"] and venv_health["rumps_appkit_ok"]:
+            print(f"     {GREEN}✓ Menu-bar runtime venv: Python >= 3.12 · rumps & AppKit OK{RESET}")
+        else:
+            print(
+                f"     {RED}⚠ Menu-bar runtime venv: {venv_health['error']}{RESET} "
+                f"{DIM}(run `bswap doctor --fix` or `install.sh`){RESET}"
+            )
+
     la_color = GREEN if la_state == "running" else (DIM if la_state == "skipped" else GOLD)
     la_icon = "✓" if la_state == "running" else ("·" if la_state == "skipped" else "⚠")
     print(f"     {la_color}{la_icon} LaunchAgent (com.cc-usage-widget): {la_state} — {la_detail}{RESET}")
-    try:
-        codex_rows = _collect_codex_quota_rows()
-        doctor_radar = _build_fleet_reset_radar(
-            row_list,
-            codex_rows,
-            account_notes=sentinels,
-            fable_guard=fable_guard,
+    for p_issue in plist_info.get("issues", []):
+        print(f"     {GOLD}⚠ {p_issue}{RESET}")
+    if home_ops_allowed and (launchers_info["stale_bswap"] or launchers_info["stale_belkins"]):
+        print(f"     {GOLD}⚠ CLI launchers drifted: {'; '.join(launchers_info['reasons'])} (run `bswap doctor --fix`){RESET}")
+    if home_ops_allowed and not launchers_info["in_path"]:
+        print(
+            f"     {GOLD}ℹ {launchers_info['bin_dir']} is not on PATH — add `export PATH=\"$HOME/.local/bin:$PATH\"` to ~/.zshrc{RESET}"
         )
+    if rival_plist_present:
+        print(
+            f"     {RED}⚠ Rival LaunchAgent {_RIVAL_LAUNCH_AGENT_LABEL}.plist detected — run `bswap doctor --fix` to unload{RESET}"
+        )
+    if rival_actors:
+        print(f"     {GOLD}⚠ Running rival cswap actor(s): {', '.join(rival_actors)}{RESET}")
+
+    if bad_files or bad_dirs:
+        print(
+            f"     {RED}⚠ Permissions: {len(bad_files)} file(s) and {len(bad_dirs)} dir(s) readable by group/others "
+            f"(run `bswap doctor --fix` to tighten to 0600/0700){RESET}"
+        )
+    if orphan_total > 0:
+        print(
+            f"     {GOLD}⚠ Temp orphans: {orphan_total} stale temp/login file(s) (run `bswap doctor --fix` to sweep){RESET}"
+        )
+    if codex_relogin_rows:
+        for r in codex_relogin_rows:
+            a_lbl = _sanitize_alias(r.alias, vendor=VENDOR_CODEX, slot=r.slot)
+            note = _scrub_emails(str(getattr(r, "attention_note", "") or "relogin"))
+            print(
+                f"     {RED}⚠ Codex account `{a_lbl}` ({note}) — run `bswap codex login {a_lbl}`{RESET}"
+            )
+    if codex_pending:
+        print(f"     {GOLD}ℹ Pending Codex login(s) in codex-accounts/new-* — run `bswap doctor --fix` or `bswap codex adopt --replace`{RESET}")
+    if agy_health["is_symlink"] or agy_health["malformed"] or agy_health["bad_perms"]:
+        reasons = []
+        if agy_health["is_symlink"]:
+            reasons.append("symlink refused")
+        if agy_health["malformed"]:
+            reasons.append("malformed JSON")
+        if agy_health["bad_perms"]:
+            reasons.append("mode != 0600")
+        print(f"     {RED}⚠ Antigravity key ({agy_health['path']}): {', '.join(reasons)}{RESET}")
+    if upd_info is not None and getattr(upd_info, "update_available", False) and getattr(upd_info, "latest_version", None):
+        print(
+            f"     {CYAN}⬆ Update available: {APP_BRAND} v{upd_info.latest_version} — run `bswap update`{RESET}"
+        )
+
+    if doctor_radar is not None:
         print(_format_doctor_radar_line(doctor_radar))
-    except Exception:
-        pass
+    print()
+
+    # Section 5: Machine (Capacity), and one line for worktrees (SPEC-CAPACITY 14; never an issue)
+    _print_capacity_doctor_section(cap_view)
+    _print_worktrees_doctor_line(_worktrees_doctor_view())
     print()
 
     # Final verdict
     if issues:
-        fix_hint = "" if do_fix else f"  Run {ORANGE}bswap doctor --fix{RESET} to auto-heal policy, credit cache & Fable Guard."
+        fix_hint = "" if do_fix else f"  Run {ORANGE}bswap doctor --fix{RESET} to auto-heal policy, permissions, LaunchAgent & Fable Guard."
         print(f"  {GOLD}⚠ Doctor found {len(issues)} item(s) needing attention.{RESET}{fix_hint}\n")
     else:
         print(f"  {GREEN}✓ All Fable 5.2 & Auto-Switch health checks passed!{RESET}\n")
-    return 0
+    return 1 if (strict and issues) else 0
 
 
 def _cmd_best(args: list[str]) -> int:
@@ -2064,7 +5831,48 @@ def _cmd_best(args: list[str]) -> int:
         prefer_org=prefer_org,
         models=models,
         require_fable_if_fleet_has_it=enforce_fable,
+        allow_scoped_fallback=False,
     )
+    used_scoped_fallback = False
+    if best_row is None:
+        fallback_row = accounts.harvest_best_slot(
+            candidate_pool,
+            sentinels=sentinels,
+            identities=identities,
+            prefer_org=prefer_org,
+            models=models,
+            require_fable_if_fleet_has_it=enforce_fable,
+            allow_scoped_fallback=True,
+        )
+        other_general_ready = any(
+            (active is None or r.slot != active.slot)
+            and r.slot >= 0
+            and not r.disabled
+            and r.switchable
+            and not bool(getattr(r, "plan_expired", False))
+            and not r.attention_note
+            and r.slot not in sentinels
+            and (
+                0.0
+                if accounts._row_window_expired(r, "five_hour")
+                else float(r.five_hour_pct or 0.0)
+            )
+            < 100.0
+            and (
+                0.0
+                if accounts._row_window_expired(r, "seven_day")
+                else float(r.seven_day_pct or 0.0)
+            )
+            < 100.0
+            for r in candidate_pool
+        )
+        # Engage 5h/7d fallback when another switchable seat has 5h/7d room
+        # (either switching to it, or confirming active is already best among peers).
+        if fallback_row is not None and (
+            active is None or fallback_row.slot != active.slot or other_general_ready
+        ):
+            best_row = fallback_row
+            used_scoped_fallback = True
 
     # Identify any healthy non-Fable seat(s) with higher 7d headroom skipped by Fable Guard.
     skipped_non_fable: list[AccountRow] = []
@@ -2073,7 +5881,7 @@ def _cmd_best(args: list[str]) -> int:
         if best_row is not None:
             f_pct, _ = _fable_pct_and_reset(best_row)
             sd_pct = float(best_row.seven_day_pct or 0.0)
-            best_wk_used = max(sd_pct, f_pct if f_pct is not None else 0.0)
+            best_wk_used = sd_pct if used_scoped_fallback else max(sd_pct, f_pct if f_pct is not None else 0.0)
         unfiltered = accounts.harvest_best_slot(
             row_list,
             sentinels=sentinels,
@@ -2081,6 +5889,7 @@ def _cmd_best(args: list[str]) -> int:
             prefer_org=prefer_org,
             models=models,
             require_fable_if_fleet_has_it=False,
+            allow_scoped_fallback=used_scoped_fallback,
         )
         for r in row_list:
             if not accounts.row_lacks_fable_quota(r):
@@ -2117,11 +5926,17 @@ def _cmd_best(args: list[str]) -> int:
         return 1
 
     f_pct, f_reset = _fable_pct_and_reset(best_row)
-    quota_desc = (
-        f"Fable {max(0.0, 100.0 - f_pct):.0f}% free · 5h {float(best_row.five_hour_pct or 0.0):.0f}%"
-        if f_pct is not None
-        else f"7d {max(0.0, 100.0 - float(best_row.seven_day_pct or 0.0)):.0f}% free · 5h {float(best_row.five_hour_pct or 0.0):.0f}%"
-    )
+    if used_scoped_fallback:
+        quota_desc = (
+            f"7d {max(0.0, 100.0 - float(best_row.seven_day_pct or 0.0)):.0f}% free · "
+            f"5h {float(best_row.five_hour_pct or 0.0):.0f}% (5h/7d fallback — Fable 100% fleet-wide)"
+        )
+    else:
+        quota_desc = (
+            f"Fable {max(0.0, 100.0 - f_pct):.0f}% free · 5h {float(best_row.five_hour_pct or 0.0):.0f}%"
+            if f_pct is not None
+            else f"7d {max(0.0, 100.0 - float(best_row.seven_day_pct or 0.0)):.0f}% free · 5h {float(best_row.five_hour_pct or 0.0):.0f}%"
+        )
     reasons: list[str] = []
     if prefer_org and identities.get(best_row.slot, ("", ""))[1] == prefer_org:
         reasons.append("same-org")
@@ -2157,6 +5972,7 @@ def _cmd_best(args: list[str]) -> int:
         print(f"  {RED}✗ Failed to switch to Slot #{best_row.slot} ({best_row.alias}): {err}{RESET}", file=sys.stderr)
         return 1
 
+    _notify_panel_wake(("accounts",))
     print(
         f"  {GREEN}✓ Switched to Slot #{best_row.slot} ({best_row.alias}){RESET}  "
         f"{DIM}[{quota_desc}]{reason_suffix}{RESET}"
@@ -2268,16 +6084,33 @@ def _cmd_sessions(args: list[str]) -> int:
 
     best_owner: AccountRow | None = None
     active_org = identities.get(active_slot, ("", ""))[1] if active_slot is not None else ""
+    scoped_fallback_active = bool(
+        accounts.fleet_exhausted_scoped_models(
+            row_list,
+            sentinels=sentinels,
+            require_fable_if_fleet_has_it=enforce_fable,
+        )
+    )
     for cand_org, _cnt in sorted(org_weights.items(), key=lambda kv: kv[1], reverse=True):
         if cand_org == active_org and _slot_is_healthy_for_session(
-            active, sentinels, fleet_rows=row_list, fable_guard=fable_guard
+            active,
+            sentinels,
+            fleet_rows=row_list,
+            fable_guard=fable_guard,
+            ignore_scoped=scoped_fallback_active,
         ):
             best_owner = active
             break
         same_org_rows = [
             r for r in row_list
             if identities.get(r.slot, ("", ""))[1] == cand_org
-            and _slot_is_healthy_for_session(r, sentinels, fleet_rows=row_list, fable_guard=fable_guard)
+            and _slot_is_healthy_for_session(
+                r,
+                sentinels,
+                fleet_rows=row_list,
+                fable_guard=fable_guard,
+                ignore_scoped=scoped_fallback_active,
+            )
         ]
         if enforce_fable:
             same_org_rows = [r for r in same_org_rows if not accounts.row_lacks_fable_quota(r)]
@@ -2291,6 +6124,7 @@ def _cmd_sessions(args: list[str]) -> int:
             identities=identities,
             prefer_org=cand_org,
             require_fable_if_fleet_has_it=enforce_fable,
+            allow_scoped_fallback=True,
         )
         if cand is not None and not (enforce_fable and accounts.row_lacks_fable_quota(cand)):
             best_owner = cand
@@ -2310,6 +6144,7 @@ def _cmd_sessions(args: list[str]) -> int:
         if do_fix:
             accounts.record_cli_switch_marker(bdir, str(best_owner.slot))
             src.switch_to(str(best_owner.slot))
+            _notify_panel_wake(("accounts", "settings"))
             print(
                 f"  {GREEN}✓ Restored global login to Slot #{best_owner.slot} ({best_owner.alias}) "
                 f"so your active sessions regain their Preserved Thinking & Prompt Cache!{RESET}"
@@ -2319,6 +6154,8 @@ def _cmd_sessions(args: list[str]) -> int:
                 f"  {GOLD}💡 Tip:{RESET} Run {ORANGE}bswap fix-thinking{RESET} to restore Slot #{best_owner.slot} ({best_owner.alias}) "
                 f"and pin workspaces, or launch future terminals with {ORANGE}bswap claude{RESET} for 100% org isolation."
             )
+    elif do_fix and (policy_updated or pinned_workspaces):
+        _notify_panel_wake(("accounts", "settings"))
     elif mismatch_count > 0:
         if skipped_non_fable_owners:
             print(
@@ -2347,7 +6184,10 @@ def _cmd_claude_session(args: list[str]) -> int:
 
     cswap_bin = _find_cswap()
     if cswap_bin is None:
-        print(f"{RED}cswap backend not found.{RESET}", file=sys.stderr)
+        print(
+            f"{RED}{APP_BRAND} runtime (`cswap`) not found. Install with: uv tool install claude-swap{RESET}",
+            file=sys.stderr,
+        )
         return 1
 
     bdir = _backup_dir()
@@ -2365,18 +6205,35 @@ def _cmd_claude_session(args: list[str]) -> int:
 
     explicit_target = False
     target_slot: str | None = None
-    claude_args = list(args)
-    if claude_args and claude_args[0] == "--":
-        claude_args = claude_args[1:]
-    elif claude_args and not claude_args[0].startswith("-"):
-        first = claude_args[0]
-        matched_alias = next((r for r in row_list if r.alias.lower() == first.lower()), None)
-        if first.isdigit() or matched_alias is not None:
-            target_slot = str(matched_alias.slot) if matched_alias is not None else first
-            explicit_target = True
-            claude_args = claude_args[1:]
-            if claude_args and claude_args[0] == "--":
-                claude_args = claude_args[1:]
+    share_history = True
+    raw_args = list(args)
+    if raw_args and raw_args[0] == "--":
+        claude_args = raw_args[1:]
+    else:
+        claude_args = []
+        idx = 0
+        while idx < len(raw_args):
+            tok = raw_args[idx]
+            if tok == "--":
+                claude_args.extend(raw_args[idx + 1 :])
+                break
+            if tok == "--no-share-history":
+                share_history = False
+                idx += 1
+                continue
+            if tok == "--share-history":
+                share_history = True
+                idx += 1
+                continue
+            if not explicit_target and not claude_args and not tok.startswith("-"):
+                matched_alias = next((r for r in row_list if r.alias.lower() == tok.lower()), None)
+                if tok.isdigit() or matched_alias is not None:
+                    target_slot = str(matched_alias.slot) if matched_alias is not None else tok
+                    explicit_target = True
+                    idx += 1
+                    continue
+            claude_args.append(tok)
+            idx += 1
 
     if explicit_target and target_slot is not None and enforce_fable:
         exp_row = rows.get(int(target_slot)) if target_slot.isdigit() else None
@@ -2414,11 +6271,24 @@ def _cmd_claude_session(args: list[str]) -> int:
             )
             if owner_slot is not None:
                 prefer_org = identities.get(owner_slot, ("", ""))[1] or None
+                scoped_fallback_active = bool(
+                    accounts.fleet_exhausted_scoped_models(
+                        row_list,
+                        sentinels=sentinels,
+                        require_fable_if_fleet_has_it=enforce_fable,
+                    )
+                )
                 same_org_candidates = [
                     r for r in row_list
                     if prefer_org and identities.get(r.slot, ("", ""))[1] == prefer_org
                     and _slot_is_healthy_for_session(
-                        r, sentinels, max_5h=92.0, max_7d=96.0, fleet_rows=row_list, fable_guard=fable_guard
+                        r,
+                        sentinels,
+                        max_5h=92.0,
+                        max_7d=96.0,
+                        fleet_rows=row_list,
+                        fable_guard=fable_guard,
+                        ignore_scoped=scoped_fallback_active,
                     )
                 ]
                 if enforce_fable:
@@ -2431,6 +6301,7 @@ def _cmd_claude_session(args: list[str]) -> int:
                     identities=identities,
                     prefer_org=prefer_org,
                     require_fable_if_fleet_has_it=enforce_fable,
+                    allow_scoped_fallback=True,
                 )
                 if chosen_org_row is not None:
                     target_slot = str(chosen_org_row.slot)
@@ -2452,6 +6323,7 @@ def _cmd_claude_session(args: list[str]) -> int:
             identities=identities,
             prefer_org=prefer_org,
             require_fable_if_fleet_has_it=enforce_fable,
+            allow_scoped_fallback=True,
         )
         if chosen is not None:
             target_slot = str(chosen.slot)
@@ -2488,11 +6360,24 @@ def _cmd_claude_session(args: list[str]) -> int:
     # When no busy default-profile sessions hold `~/.claude`, rotate the global default login onto
     # another healthy Fable-safe slot first so N runs inside `<backup>/sessions/N-.../` with shared history!
     if active_slot is not None and target_slot == str(active_slot):
+        scoped_fallback_active = bool(
+            accounts.fleet_exhausted_scoped_models(
+                row_list,
+                sentinels=sentinels,
+                require_fable_if_fleet_has_it=enforce_fable,
+            )
+        )
         other_healthy = [
             r for r in row_list
             if r.slot != active_slot
             and _slot_is_healthy_for_session(
-                r, sentinels, max_5h=95.0, max_7d=99.0, fleet_rows=row_list, fable_guard=fable_guard
+                r,
+                sentinels,
+                max_5h=95.0,
+                max_7d=99.0,
+                fleet_rows=row_list,
+                fable_guard=fable_guard,
+                ignore_scoped=scoped_fallback_active,
             )
         ]
         if enforce_fable:
@@ -2508,21 +6393,25 @@ def _cmd_claude_session(args: list[str]) -> int:
                 sentinels=sentinels,
                 identities=identities,
                 require_fable_if_fleet_has_it=enforce_fable,
+                allow_scoped_fallback=True,
             )
             if standby is not None:
                 accounts.record_cli_switch_marker(bdir, str(standby.slot))
                 src.switch_to(str(standby.slot))
+                _notify_panel_wake(("accounts",))
         elif other_healthy and not explicit_target and not prefer_org:
             alt = accounts.harvest_best_slot(
                 other_healthy,
                 sentinels=sentinels,
                 identities=identities,
                 require_fable_if_fleet_has_it=enforce_fable,
+                allow_scoped_fallback=True,
             )
             if alt is not None:
                 target_slot = str(alt.slot)
 
-    run_cmd = [str(cswap_bin), "run", target_slot, "--share-history"]
+    history_flag = "--share-history" if share_history else "--no-share-history"
+    run_cmd = [str(cswap_bin), "run", target_slot, history_flag]
     if claude_args:
         run_cmd.extend(["--", *claude_args])
     return subprocess.run(run_cmd).returncode
@@ -2549,13 +6438,37 @@ def _cmd_shim(args: list[str]) -> int:
 
     if action in {"on", "install", "enable"}:
         SHIMS_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
-        bswap_py = sys.executable
-        q_widget = str(WIDGET_DIR)
+        bswap_py = _preferred_panel_python(WIDGET_DIR)
+        q_shim = shlex.quote(str(SHIMS_DIR))
+        q_widget = shlex.quote(str(WIDGET_DIR))
+        q_py = shlex.quote(str(bswap_py))
+        py_resolve_lines = [
+            f"WIDGET_DIR={q_widget}",
+            f"PY={q_py}",
+            'if [ ! -x "$PY" ]; then',
+            '  UV_BIN=""',
+            "  if command -v uv >/dev/null 2>&1; then",
+            '    UV_BIN="$(command -v uv)"',
+            "  else",
+            '    for _cand in "$HOME/.local/bin/uv" "/opt/homebrew/bin/uv" "/usr/local/bin/uv" "$HOME/.cargo/bin/uv"; do',
+            '      if [ -x "$_cand" ]; then UV_BIN="$_cand"; break; fi',
+            "    done",
+            "  fi",
+            '  TOOLS_DIR=""',
+            '  if [ -n "$UV_BIN" ]; then TOOLS_DIR="$("$UV_BIN" tool dir 2>/dev/null || true)"; fi',
+            '  if [ -z "$TOOLS_DIR" ]; then TOOLS_DIR="${UV_TOOL_DIR:-$HOME/.local/share/uv/tools}"; fi',
+            '  if [ -n "$TOOLS_DIR" ] && [ -x "$TOOLS_DIR/claude-swap/bin/python" ]; then',
+            '    PY="$TOOLS_DIR/claude-swap/bin/python"',
+            "  else",
+            '    PY="python3"',
+            "  fi",
+            "fi",
+        ]
         claude_body = "\n".join(
             [
                 "#!/bin/bash",
-                "# Belkins Usage Bar — isolated Fable-safe org-locked Claude wrapper shim",
-                f'SHIM_DIR="{SHIMS_DIR}"',
+                f"# {APP_BRAND} — isolated Fable-safe org-locked Claude wrapper shim",
+                f"SHIM_DIR={q_shim}",
                 'find_real() {',
                 '  local IFS=":"',
                 '  for dir in $PATH; do',
@@ -2573,16 +6486,17 @@ def _cmd_shim(args: list[str]) -> int:
                 '    exec "$REAL_CLAUDE" "$@"',
                 '    ;;',
                 'esac',
+                *py_resolve_lines,
                 'export BSWAP_SHIM_ACTIVE=1',
-                f'PYTHONPATH="{q_widget}${{PYTHONPATH:+:$PYTHONPATH}}" exec "{bswap_py}" -m cc_usage_widget.bswap_cli claude -- "$@"',
+                'PYTHONSAFEPATH=1 PYTHONPATH="$WIDGET_DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m cc_usage_widget.bswap_cli claude -- "$@"',
                 "",
             ]
         )
         codex_body = "\n".join(
             [
                 "#!/bin/bash",
-                "# Belkins Usage Bar — quota-aware Codex wrapper shim",
-                f'SHIM_DIR="{SHIMS_DIR}"',
+                f"# {APP_BRAND} — quota-aware Codex wrapper shim",
+                f"SHIM_DIR={q_shim}",
                 'find_real() {',
                 '  local IFS=":"',
                 '  for dir in $PATH; do',
@@ -2597,8 +6511,9 @@ def _cmd_shim(args: list[str]) -> int:
                 '    exec "$REAL_CODEX" "$@"',
                 '    ;;',
                 'esac',
+                *py_resolve_lines,
                 'if [ -z "${CODEX_HOME:-}" ]; then',
-                f'  BEST_HOME="$(PYTHONPATH="{q_widget}${{PYTHONPATH:+:$PYTHONPATH}}" "{bswap_py}" -m cc_usage_widget.codex_accounts best 2>/dev/null)"',
+                '  BEST_HOME="$(PYTHONSAFEPATH=1 PYTHONPATH="$WIDGET_DIR${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m cc_usage_widget.codex_accounts best 2>/dev/null)"',
                 '  if [ -n "$BEST_HOME" ] && [ -d "$BEST_HOME" ]; then',
                 '    export CODEX_HOME="$BEST_HOME"',
                 '  fi',
@@ -2608,8 +6523,7 @@ def _cmd_shim(args: list[str]) -> int:
             ]
         )
         for path, content in ((claude_shim, claude_body), (codex_shim, codex_body)):
-            path.write_text(content, encoding="utf-8")
-            os.chmod(path, 0o755)
+            _atomic_write_text_mode(path, content, 0o755)
         print(f"{GREEN}✓ Installed Belkins wrapper shims in {SHIMS_DIR}:{RESET}")
         print(f"  • {BOLD}claude{RESET} → auto-isolates sessions via `bswap claude` (Fable-safe, recursion-safe)")
         print(f"  • {BOLD}codex{RESET}  → routes `CODEX_HOME` to healthiest seat via `codex_accounts best`")
@@ -2634,7 +6548,7 @@ def _cmd_roi(args: list[str]) -> int:
     """Print the 30-day Subscription ROI & Prompt-Cache Efficiency Scorecard."""
     from .state import SettingsStore
 
-    settings_path = WIDGET_DIR / "settings.json"
+    settings_path = _data_home() / "settings.json"
     s_store = SettingsStore(path=settings_path)
     s_store.load()
 
@@ -2642,6 +6556,7 @@ def _cmd_roi(args: list[str]) -> int:
         val = max(0.0, min(100_000.0, float(args[0])))
         s_store.set("monthly_subscription_usd", int(round(val)))
         s_store.save()
+        _notify_panel_wake(("settings", "accounts"))
         print(f"{GREEN}✓ Saved monthly subscription cost: ${val:,.0f}/mo{RESET}\n")
 
     comp = _load_companion_state()
@@ -2653,7 +6568,7 @@ def _cmd_roi(args: list[str]) -> int:
         est_sub = float(seat_count) * 200.0
         sub_src = f"estimated from {seat_count} tracked seat(s)" if seat_count > 0 else "unconfigured"
 
-    rollups_path = WIDGET_DIR / "rollups.json"
+    rollups_path = _data_home() / "rollups.json"
     cache_read_30d = 0
     cache_create_30d = 0
     cache_5m_30d = 0
@@ -2704,6 +6619,21 @@ def _cmd_roi(args: list[str]) -> int:
     return 0
 
 
+def _threshold_floor(setting_key: str = "autoswitch.threshold") -> float:
+    """Query autoswitch threshold floor dynamically (40.0 for 5h on v1.3+, 50.0 for weekly/fallback)."""
+    try:
+        from . import accounts as _accounts_mod
+
+        fn = getattr(_accounts_mod, "_threshold_floor", None)
+        if callable(fn):
+            val = _safe_float(fn(setting_key))
+            if val is not None:
+                return val
+    except Exception:
+        pass
+    return 50.0
+
+
 def _cmd_threshold(args: list[str]) -> int:
     """View or update claude-swap's autoswitch.threshold (5h) and optional weeklyThreshold (7d/Fable)."""
     from . import accounts
@@ -2719,23 +6649,33 @@ def _cmd_threshold(args: list[str]) -> int:
         print(f"  {BOLD}Weekly / Fable threshold:{RESET}    {ORANGE}{wk_lbl}{RESET}")
         print(f"  {BOLD}Scoped model limits:{RESET}         {CYAN}{mdl}{RESET}  {DIM}(`bswap model all|Fable|off`){RESET}")
         return 0
+    lo_5h = _threshold_floor("autoswitch.threshold")
+    lo_wk = _threshold_floor("autoswitch.weeklyThreshold")
     try:
         pct = float(args[0].rstrip("%"))
         wk_pct = float(args[1].rstrip("%")) if len(args) >= 2 else None
     except ValueError:
-        print(f"{RED}Usage: bswap threshold <50..99> [weekly_50..99]{RESET}", file=sys.stderr)
+        print(
+            f"{RED}Usage: bswap threshold <{lo_5h:.0f}..99> [weekly_{lo_wk:.0f}..99]{RESET}",
+            file=sys.stderr,
+        )
         return 2
     if src.set_autoswitch_threshold(pct):
-        clamped = min(99.0, max(50.0, pct))
+        clamped = min(99.0, max(lo_5h, pct))
         if wk_pct is not None:
             src.set_autoswitch_weekly_threshold(wk_pct)
-            wk_clamped = min(99.0, max(50.0, wk_pct))
+            wk_clamped = min(99.0, max(lo_wk, wk_pct))
+            _notify_panel_wake(("accounts", "settings"))
             print(
                 f"{GREEN}✓ Auto-switch set to {BOLD}{clamped:.0f}%{RESET}{GREEN} (5h) · "
                 f"{BOLD}{wk_clamped:.0f}%{RESET}{GREEN} (weekly/Fable){RESET}"
             )
         else:
-            print(f"{GREEN}✓ Auto-switch threshold set to {BOLD}{clamped:.0f}%{RESET}{GREEN} (live in menu bar & claude-swap){RESET}")
+            _notify_panel_wake(("accounts", "settings"))
+            print(
+                f"{GREEN}✓ Auto-switch threshold set to {BOLD}{clamped:.0f}%{RESET}{GREEN} "
+                f"(live in {APP_BRAND}){RESET}"
+            )
         return 0
     print(f"{RED}✗ Failed to update threshold: {src.last_error or 'unknown error'}{RESET}", file=sys.stderr)
     return 1
@@ -2752,6 +6692,7 @@ def _cmd_model(args: list[str]) -> int:
         return 0
     wanted = ",".join(args).strip()
     if src.set_autoswitch_model(wanted):
+        _notify_panel_wake(("accounts", "settings"))
         shown = "5h/7d only" if wanted.lower() in {"off", "none", "5h7d", ""} else ("all" if wanted.lower() == "all" else wanted)
         print(f"{GREEN}✓ Auto-switch model limits set to {BOLD}{shown}{RESET}")
         return 0
@@ -2760,22 +6701,371 @@ def _cmd_model(args: list[str]) -> int:
 
 
 def _cmd_strategy(args: list[str]) -> int:
-    """View or update claude-swap's autoswitch.strategy (`best` | `consume-first`)."""
+    """View or update claude-swap's autoswitch.strategy across all v1.2+ strategies."""
     from . import accounts
 
-    src = accounts.create_account_source()
+    if any(a in {"-h", "--help"} for a in args):
+        opts = "|".join(KNOWN_AUTOSWITCH_STRATEGIES)
+        print(f"{BOLD}Usage:{RESET} {ORANGE}bswap strategy [{opts}]{RESET}")
+        return 0
+
+    bdir = _backup_dir()
+    supported = _supported_autoswitch_strategies()
+    all_valid = tuple(dict.fromkeys((*KNOWN_AUTOSWITCH_STRATEGIES, *supported)))
+
+    src: Any = None
+    try:
+        src = accounts.create_account_source()
+    except Exception:
+        src = None
+
     if not args:
-        cur = src.autoswitch_strategy()
-        print(f"  {BOLD}Auto-switch strategy:{RESET} {ORANGE}{cur}{RESET}  {DIM}(options: `best`, `consume-first`){RESET}")
+        cur = ""
+        reader = getattr(accounts, "read_autoswitch_strategy", None)
+        if callable(reader):
+            try:
+                sig = inspect.signature(reader)
+                accepts_bdir = "backup_dir" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                cur = str((reader(backup_dir=bdir) if accepts_bdir else reader()) or "").strip().lower()
+            except Exception:
+                cur = ""
+        if not cur:
+            try:
+                raw_s, _s_path, _s_exists, _s_err = _read_effective_cswap_settings(bdir)
+                if isinstance(raw_s, Mapping) and isinstance(raw_s.get("autoswitch"), Mapping):
+                    s_val = str(raw_s["autoswitch"].get("strategy") or "").strip().lower()
+                    if s_val:
+                        cur = s_val
+            except Exception:
+                cur = ""
+        if not cur and src is not None:
+            try:
+                cur = str(src.autoswitch_strategy() or "best").strip().lower()
+            except Exception:
+                cur = "best"
+        cur = cur or "best"
+        opts_str = ", ".join(f"`{s}`" for s in supported)
+        print(f"  {BOLD}Auto-switch strategy:{RESET} {ORANGE}{cur}{RESET}  {DIM}(supported: {opts_str}){RESET}")
+        missing = [s for s in KNOWN_AUTOSWITCH_STRATEGIES if s not in supported]
+        if missing:
+            print(
+                f"  {DIM}Upgrade for {', '.join(missing)}:{RESET} {ORANGE}bswap update{RESET} "
+                f"{DIM}(or `uv tool upgrade claude-swap`){RESET}"
+            )
         return 0
+
     wanted = args[0].strip().lower()
-    if wanted in {"harvest", "consume", "expiring"}:
-        wanted = "consume-first"
-    if src.set_autoswitch_strategy(wanted):
+    aliases = {
+        "harvest": "consume-first",
+        "consume": "consume-first",
+        "expiring": "consume-first",
+        "weekly": "weekly-first",
+        "week": "weekly-first",
+        "priority": "priority-consume-first",
+        "prio": "priority-consume-first",
+        "priority-consume": "priority-consume-first",
+    }
+    wanted = aliases.get(wanted, wanted)
+
+    if wanted not in all_valid:
+        valid_list = ", ".join(f"`{s}`" for s in all_valid)
+        print(f"{RED}✗ Strategy must be one of: {valid_list}{RESET}", file=sys.stderr)
+        return 2
+
+    if wanted not in supported:
+        cswap_ver = _installed_claude_swap_version()
+        ver_note = f" (installed claude-swap v{cswap_ver})" if cswap_ver else ""
+        sup_list = ", ".join(supported)
+        print(
+            f"{RED}✗ Strategy `{wanted}` is not supported by your local claude-swap{ver_note} "
+            f"[supports: {sup_list}].{RESET}\n"
+            f"  {GOLD}Upgrade with:{RESET} bswap update (or `uv tool upgrade claude-swap`)",
+            file=sys.stderr,
+        )
+        return 1
+
+    ok = False
+    err_msg = ""
+    if src is not None and callable(getattr(src, "set_autoswitch_strategy", None)):
+        try:
+            res_src = src.set_autoswitch_strategy(wanted)
+            if isinstance(res_src, tuple) and len(res_src) >= 2:
+                ok, err_msg = bool(res_src[0]), str(res_src[1] or "")
+            else:
+                ok = bool(res_src)
+                if not ok:
+                    err_msg = str(getattr(src, "last_error", "") or "")
+        except Exception as exc:
+            ok, err_msg = False, str(exc)
+
+    if not ok:
+        mod_setter = getattr(accounts, "set_autoswitch_strategy", None)
+        if callable(mod_setter):
+            try:
+                sig = inspect.signature(mod_setter)
+                accepts_bdir = "backup_dir" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                res = mod_setter(wanted, backup_dir=bdir) if accepts_bdir else mod_setter(wanted)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    ok, err_msg = bool(res[0]), str(res[1] or "")
+                else:
+                    ok = bool(res)
+            except Exception as exc:
+                ok, err_msg = False, str(exc)
+
+    if not ok:
+        # Fallback for pre-merge accounts.py or bare python3 when strategy is supported.
+        ok = _write_strategy_to_settings(bdir, wanted)
+
+    if ok:
+        _notify_panel_wake(("accounts", "settings"))
         print(f"{GREEN}✓ Auto-switch strategy set to {BOLD}{wanted}{RESET}")
+        if wanted == "priority-consume-first":
+            prios = _read_account_priorities(bdir)
+            if not any(p > 0 for p in prios.values()):
+                print(
+                    f"  {GOLD}💡 Tip:{RESET} All accounts currently have priority 0 — "
+                    f"set tiers with {ORANGE}bswap priority <slot> <tier>{RESET}"
+                )
         return 0
-    print(f"{RED}✗ Strategy must be `best` or `consume-first`{RESET}", file=sys.stderr)
-    return 2
+
+    print(
+        f"{RED}✗ Failed to update strategy to `{wanted}`: {err_msg or 'unknown error'}{RESET}",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _cmd_priority(args: list[str]) -> int:
+    """View or update per-account priority tiers (``0..1000`` or ``--unset``)."""
+    from . import accounts
+
+    if any(a in {"-h", "--help"} for a in args):
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap priority [slot] [0..1000|--unset]{RESET}\n"
+            f"  {DIM}Higher tiers (1..1000) are drained before lower tiers under `priority-consume-first`.{RESET}"
+        )
+        return 0
+
+    if len(args) > 2:
+        print(
+            f"{RED}Usage: bswap priority [slot] [0..1000|--unset]{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+
+    bdir = _backup_dir()
+    src: Any = None
+    row_list: list[AccountRow] = []
+    try:
+        src = accounts.create_account_source()
+        src.refresh(force=False)
+        row_list = [r for r in src.rows() if r.slot >= 0 and r.vendor == VENDOR_CLAUDE]
+    except Exception:
+        row_list = []
+
+    seq = _read_sequence_json(bdir)
+    seq_accounts_raw = seq.get("accounts")
+    seq_accounts: dict[str, Mapping[str, Any]] = (
+        {str(k): v for k, v in seq_accounts_raw.items() if isinstance(v, Mapping)}
+        if isinstance(seq_accounts_raw, Mapping)
+        else {}
+    )
+    if not row_list and seq_accounts:
+        active_slot = (
+            seq.get("activeAccountNumber")
+            or seq.get("active_account")
+            or seq.get("active")
+        )
+        for k, rec in seq_accounts.items():
+            try:
+                s_num = int(k)
+            except (TypeError, ValueError):
+                continue
+            p_val = _parse_priority_int(rec.get("priority")) or 0
+            row_list.append(
+                AccountRow(
+                    slot=s_num,
+                    alias=_sanitize_alias(rec.get("alias"), vendor=VENDOR_CLAUDE, slot=s_num),
+                    email="",
+                    is_active=(str(s_num) == str(active_slot)),
+                    disabled=bool(rec.get("disabled", False)),
+                    priority=p_val,
+                    vendor=VENDOR_CLAUDE,
+                )
+            )
+        row_list.sort(key=lambda r: r.slot)
+
+    priorities = _read_account_priorities(bdir, row_list)
+    rows_by_slot = {r.slot: r for r in row_list}
+
+    def _resolve_slot(token: str) -> int | None:
+        raw_t = token.strip()
+        if not raw_t:
+            return None
+        if re.fullmatch(r"\d+", raw_t):
+            num = int(raw_t)
+            return num if num > 0 else None
+        low = raw_t.lower()
+        for r in row_list:
+            safe_a = _sanitize_alias(r.alias, vendor=VENDOR_CLAUDE, slot=r.slot)
+            if safe_a.lower() == low or str(r.alias or "").strip().lower() == low:
+                return r.slot
+        for k, rec in seq_accounts.items():
+            if str(rec.get("alias") or "").strip().lower() == low:
+                try:
+                    return int(k)
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    # List all slots (0 args) or inspect one slot (1 arg)
+    if len(args) <= 1:
+        if len(args) == 1:
+            slot_num = _resolve_slot(args[0])
+            if slot_num is None:
+                print(
+                    f"{RED}✗ Unknown Claude slot or alias: {args[0]!r}{RESET}",
+                    file=sys.stderr,
+                )
+                return 2
+            p_tier = priorities.get(slot_num, 0)
+            row = rows_by_slot.get(slot_num)
+            alias = _sanitize_alias(
+                row.alias if row is not None else seq_accounts.get(str(slot_num), {}).get("alias"),
+                vendor=VENDOR_CLAUDE,
+                slot=slot_num,
+            )
+            p_lbl = f"{CYAN}P{p_tier}{RESET}" if p_tier > 0 else f"{DIM}0 (default){RESET}"
+            print(f"  Slot #{slot_num} ({BOLD}{alias}{RESET}): priority {p_lbl}")
+            return 0
+
+        policy, _ = _read_autoswitch_policy(bdir, src)
+        print(f"{BOLD}{ORANGE}━━━ 🎯 CLAUDE ACCOUNT PRIORITY TIERS ━━━{RESET}")
+        print(
+            f"  {DIM}Strategy:{RESET} {CYAN}{policy['strategy']}{RESET}  "
+            f"{DIM}│  Range: 0..1000 (higher drains first under `priority-consume-first`){RESET}\n"
+        )
+        all_slots = sorted(set(rows_by_slot.keys()) | set(priorities.keys()))
+        if not all_slots:
+            print(f"  {DIM}No Claude accounts registered yet.{RESET}\n")
+            return 0
+        for s_num in all_slots:
+            row = rows_by_slot.get(s_num)
+            alias = _sanitize_alias(
+                row.alias if row is not None else seq_accounts.get(str(s_num), {}).get("alias"),
+                vendor=VENDOR_CLAUDE,
+                slot=s_num,
+            )
+            p_tier = priorities.get(s_num, 0)
+            active_dot = f"{GREEN}●{RESET}" if (row is not None and row.is_active) else " "
+            p_txt = f"{CYAN}{BOLD}P{p_tier:<4}{RESET}" if p_tier > 0 else f"{DIM}0 (default){RESET}"
+            dis_txt = f"  {DIM}[disabled]{RESET}" if (row is not None and row.disabled) else ""
+            print(f"   {active_dot} #{s_num:<2} {BOLD}{alias:<20}{RESET}  tier: {p_txt}{dis_txt}")
+        print(
+            f"\n  {DIM}Set:{RESET} {ORANGE}bswap priority <slot> <0..1000>{RESET}  "
+            f"{DIM}│  Clear:{RESET} {ORANGE}bswap priority <slot> --unset{RESET}\n"
+        )
+        return 0
+
+    # Set or unset priority: `bswap priority <slot> <tier|--unset>`
+    slot_num = _resolve_slot(args[0])
+    if slot_num is None:
+        print(
+            f"{RED}✗ Invalid slot or alias {args[0]!r}. Usage: bswap priority <slot> <0..1000|--unset>{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+
+    raw_tier = args[1].strip().lower()
+    unset_requested = raw_tier in {"--unset", "--clear", "unset", "clear", "none", "default"}
+    tier_val: int | None
+    if unset_requested:
+        tier_val = None
+    else:
+        parsed_tier = _parse_priority_int(args[1])
+        if parsed_tier is None:
+            print(
+                f"{RED}✗ Invalid priority {args[1]!r}: must be an integer between "
+                f"{_PRIORITY_MIN} and {_PRIORITY_MAX} (or `--unset`).{RESET}",
+                file=sys.stderr,
+            )
+            return 2
+        tier_val = parsed_tier
+
+    ok = False
+    err_msg = ""
+    delegated = False
+
+    if src is not None and callable(getattr(src, "set_account_priority", None)):
+        try:
+            res = src.set_account_priority(slot_num, tier_val)
+            if isinstance(res, tuple) and len(res) >= 2:
+                ok, err_msg = bool(res[0]), str(res[1] or "")
+            else:
+                ok = bool(res)
+                if not ok:
+                    err_msg = str(getattr(src, "last_error", "") or "")
+            if ok or "claude-swap unavailable" not in err_msg.lower():
+                delegated = True
+        except Exception as exc:
+            ok, err_msg = False, str(exc)
+            delegated = True
+
+    if not delegated:
+        mod_setter = getattr(accounts, "set_account_priority", None)
+        if callable(mod_setter):
+            delegated = True
+            try:
+                sig = inspect.signature(mod_setter)
+                accepts_bdir = "backup_dir" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                res = (
+                    mod_setter(slot_num, tier_val, backup_dir=bdir)
+                    if accepts_bdir
+                    else mod_setter(slot_num, tier_val)
+                )
+                if isinstance(res, tuple) and len(res) >= 2:
+                    ok, err_msg = bool(res[0]), str(res[1] or "")
+                else:
+                    ok = bool(res)
+            except Exception as exc:
+                ok, err_msg = False, str(exc)
+
+    if not delegated:
+        if (bdir / "sequence.json").is_file():
+            ok, err_msg = _write_priority_to_sequence(bdir, slot_num, tier_val)
+        else:
+            cswap_bin = _find_cswap()
+            cswap_ver = _installed_claude_swap_version()
+            if cswap_bin is not None and cswap_ver and not _is_cswap_below_120(cswap_ver):
+                cswap_arg = "--unset" if tier_val is None else str(tier_val)
+                rc_p = _run_cswap(["priority", str(slot_num), cswap_arg], show_banner=False)
+                if rc_p == 0:
+                    _notify_panel_wake(("accounts",))
+                return rc_p
+            ok, err_msg = False, f"Slot #{slot_num} could not be updated (sequence.json not found in {bdir})"
+
+    if not ok:
+        print(f"{RED}✗ Failed to update priority for Slot #{slot_num}: {err_msg or 'unknown error'}{RESET}", file=sys.stderr)
+        return 1
+
+    _notify_panel_wake(("accounts",))
+    row = rows_by_slot.get(slot_num)
+    alias = _sanitize_alias(
+        row.alias if row is not None else seq_accounts.get(str(slot_num), {}).get("alias"),
+        vendor=VENDOR_CLAUDE,
+        slot=slot_num,
+    )
+    if tier_val is None or tier_val == 0:
+        print(f"{GREEN}✓ Cleared priority override on Slot #{slot_num} ({BOLD}{alias}{RESET}{GREEN}) → 0 (default){RESET}")
+    else:
+        print(f"{GREEN}✓ Set Slot #{slot_num} ({BOLD}{alias}{RESET}{GREEN}) priority to {BOLD}P{tier_val}{RESET}")
+    return 0
 
 
 def _cmd_unpin(args: list[str]) -> int:
@@ -2790,6 +7080,7 @@ def _cmd_unpin(args: list[str]) -> int:
         print(f"{RED}✗ Could not unpin {target_dir}: {exc}{RESET}", file=sys.stderr)
         return 1
     if removed:
+        _notify_panel_wake(("accounts",))
         print(f"{GREEN}✓ Unpinned workspace {target_dir}{RESET}")
     else:
         print(f"{DIM}No exact pin recorded for {target_dir}{RESET}")
@@ -2891,8 +7182,8 @@ def _collect_codex_quota_rows(*, now: float | None = None) -> list[AccountRow]:
     from .codex_accounts import CodexAccountQuota, Registry
 
     now_ts = _now_ts() if now is None else float(now)
-    reg_path = WIDGET_DIR / "codex_accounts.json"
-    snap_path = WIDGET_DIR / "codex_quota_snapshots.json"
+    reg_path = _codex_registry_path()
+    snap_path = _codex_snapshots_path()
 
     snap_data: dict[str, Any] = {}
     if snap_path.is_file():
@@ -3561,6 +7852,7 @@ def _build_fleet_reset_radar(
     fable_guard: bool = True,
 ) -> Any:
     """Build ``FleetResetRadar`` via canonical ``cc_usage_widget.resets`` (with pre-merge fallback)."""
+    eff_now = _now_ts() if now is None else float(now)
     safe_claude = [_sanitize_account_row(r) for r in claude_rows]
     safe_codex = [_sanitize_account_row(r) for r in codex_rows]
     safe_notes = (
@@ -3575,14 +7867,14 @@ def _build_fleet_reset_radar(
             safe_claude,
             safe_codex,
             account_notes=safe_notes,
-            now=now,
+            now=eff_now,
             fable_guard=fable_guard,
         )
     return _fallback_build_fleet_reset_radar(
         safe_claude,
         safe_codex,
         account_notes=safe_notes,
-        now=now,
+        now=eff_now,
         fable_guard=fable_guard,
     )
 
@@ -4011,61 +8303,3246 @@ def _cmd_resets(args: list[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Antigravity & Gemini Models Availability CLI (`bswap agy`)
+# ---------------------------------------------------------------------------
+
+_AGY_VALID_PLANS: tuple[str, ...] = ("auto", "free", "pro", "ultra", "enterprise")
+
+_AGY_FAMILY_LABELS: dict[str, str] = {
+    "gemini-4": "Gemini 4",
+    "gemini-3": "Gemini 3",
+    "partner": "Partner",
+}
+
+_AGY_PROBE_LABELS: dict[str, str] = {
+    "live_api+cli": "Live API + CLI",
+    "live_api": "Live API",
+    "cli_live": "CLI Live",
+    "statusline": "StatusLine",
+    "local_catalog": "Local Catalog",
+    "disabled": "Disabled",
+}
+
+
+def _agy_api_key_path() -> Path:
+    """Resolve ``gemini_api_key.json`` (env override or active data home)."""
+    override = (os.environ.get("CC_USAGE_WIDGET_GEMINI_API_KEY_PATH") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _data_home() / "gemini_api_key.json"
+
+
+def _agy_snapshot_path() -> Path:
+    """Resolve ``antigravity_snapshot.json`` (env override or active data home)."""
+    override = (os.environ.get("CC_USAGE_WIDGET_ANTIGRAVITY_SNAPSHOT") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _data_home() / "antigravity_snapshot.json"
+
+
+def _agy_statusline_path() -> Path:
+    """Resolve ``antigravity_statusline.json`` (env override or active data home)."""
+    override = (os.environ.get("CC_USAGE_WIDGET_ANTIGRAVITY_STATUSLINE") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _data_home() / "antigravity_statusline.json"
+
+
+def _fmt_ctx_tokens(tokens: int | None) -> str:
+    if tokens is None or tokens <= 0:
+        return "—"
+    if tokens >= 1_000_000:
+        # 1_048_576 -> 1M, 2_097_152 -> 2M
+        m = tokens / 1_048_576.0
+        if abs(m - round(m)) < 0.08:
+            return f"{int(round(m))}M"
+        return f"{tokens / 1_000_000.0:.1f}M"
+    if tokens >= 1_000:
+        return f"{int(round(tokens / 1_000.0))}K"
+    return str(tokens)
+
+
+def _format_agy_model_meta(row: Any) -> str:
+    parts: list[str] = []
+    ctx = _fmt_ctx_tokens(getattr(row, "context_tokens", None))
+    if ctx != "—":
+        parts.append(f"{ctx} ctx")
+    levels = tuple(getattr(row, "thinking_levels", ()) or ())
+    if levels:
+        parts.append(str(levels[-1]))
+    dep = getattr(row, "deprecation_date", None)
+    if dep:
+        parts.append(f"sunset {dep}")
+    return " · ".join(parts) if parts else "—"
+
+
+def _agy_status_pill(row: Any) -> tuple[str, str]:
+    """Return ``(color, pill_text)`` for one ``AntigravityModelRow``."""
+    status = str(getattr(row, "status", "plan_ok") or "plan_ok")
+    label = str(getattr(row, "status_label", "") or status)
+    if status == "ready":
+        return GREEN, f"[{label}]"
+    if status == "plan_ok":
+        return CYAN, f"[{label}]"
+    if status in {"warn", "degraded"}:
+        return GOLD, f"[{label}]"
+    if status in {"capped", "unavailable"}:
+        return RED, f"[{label}]"
+    return DIM, f"[{label}]"
+
+
+def _load_antigravity_snapshot(
+    *,
+    plan: str | None = None,
+    live: bool = False,
+    respect_disabled: bool = False,
+    probe_gcp: bool = True,
+) -> Any | None:
+    """Load cached or freshly collected ``AntigravitySnapshot`` cleanly."""
+    from . import antigravity as agy_mod
+
+    store = _widget_settings_store()
+    enabled = bool(store.get("antigravity_enabled", True))
+    if respect_disabled and not enabled:
+        return None
+
+    cfg_plan = agy_mod.normalize_plan_tier(
+        plan if plan is not None else str(store.get("antigravity_plan", "auto") or "auto")
+    )
+    poll_interval = float(store.get("antigravity_poll_interval_seconds", 300) or 300)
+    poll_interval = max(60.0, min(3600.0, poll_interval))
+    snap_path = _agy_snapshot_path()
+
+    if not live and snap_path.is_file():
+        try:
+            raw = json.loads(snap_path.read_text(encoding="utf-8", errors="replace"))
+            cached = agy_mod.snapshot_from_dict(raw)
+        except Exception:
+            cached = None
+        if cached is not None:
+            if respect_disabled and cached.probe_mode == "disabled":
+                return None
+            age = max(0.0, _now_ts() - float(cached.generated_at))
+            plan_matches = (plan is None) or (cached.plan_tier == cfg_plan)
+            max_age = 3600.0 if not probe_gcp else poll_interval
+            if plan_matches and age <= max_age:
+                return cached
+
+    snap = agy_mod.collect_antigravity_snapshot(
+        enabled=True if not respect_disabled else enabled,
+        configured_plan=cfg_plan,
+        statusline_path=_agy_statusline_path(),
+        api_key_path=_agy_api_key_path(),
+        probe_gcp=probe_gcp,
+    )
+    if snap.probe_mode != "disabled" and (live or probe_gcp):
+        try:
+            _atomic_write_json(snap_path, agy_mod.snapshot_to_dict(snap))
+            os.chmod(snap_path, 0o600)
+        except OSError:
+            pass
+    return snap
+
+
+def _format_status_antigravity_line(snap: Any) -> str | None:
+    """Build the concise 1-line Antigravity & Gemini summary for ``bswap status``."""
+    if snap is None or str(getattr(snap, "probe_mode", "")) == "disabled":
+        return None
+    models = tuple(getattr(snap, "models", ()) or ())
+    g4 = [m for m in models if getattr(m, "family", "") == "gemini-4"]
+    target_rows = g4 if g4 else [m for m in models if getattr(m, "family", "") != "partner"]
+    if not target_rows:
+        return None
+
+    live_ready = sum(1 for m in target_rows if getattr(m, "status", "") == "ready")
+    plan_ok = sum(1 for m in target_rows if getattr(m, "status", "") in {"ready", "plan_ok"})
+    capped = sum(1 for m in target_rows if getattr(m, "status", "") == "capped")
+    degraded = sum(1 for m in target_rows if getattr(m, "status", "") == "degraded")
+
+    fam_label = "Gemini 4" if g4 else "Gemini"
+    if capped:
+        avail_txt = f"{RED}{capped}/{len(target_rows)} capped{RESET}"
+    elif degraded:
+        avail_txt = f"{GOLD}{fam_label} degraded{RESET}"
+    elif live_ready > 0:
+        avail_txt = f"{GREEN}{fam_label} {live_ready}/{len(target_rows)} ready{RESET}"
+    else:
+        avail_txt = f"{CYAN}{fam_label} {plan_ok}/{len(target_rows)} plan-ok{RESET}"
+
+    parts: list[str] = [avail_txt]
+
+    act = getattr(snap, "activity", None)
+    if act is not None:
+        if getattr(act, "app_installed", False):
+            ver = f" v{act.app_version}" if getattr(act, "app_version", "") else ""
+            parts.append(f"App{ver}")
+        elif getattr(act, "cli_installed", False):
+            ver = f" v{act.cli_version}" if getattr(act, "cli_version", "") else ""
+            parts.append(f"CLI{ver}")
+
+    sh = getattr(snap, "service_health", None)
+    sh_status = str(getattr(sh, "status", "unknown") or "unknown")
+    if sh_status == "operational":
+        parts.append(f"{GREEN}GCP ok{RESET}")
+    elif sh_status == "degraded":
+        parts.append(f"{GOLD}GCP degraded{RESET}")
+    elif sh_status == "outage":
+        parts.append(f"{RED}GCP outage{RESET}")
+
+    buckets = tuple(getattr(snap, "quota_buckets", ()) or ())
+    if buckets:
+        b0 = buckets[0]
+        if getattr(b0, "used_pct", None) is not None:
+            parts.append(f"{b0.label} {float(b0.used_pct):.0f}% used")
+
+    return (
+        f"  {BOLD}{CYAN}✦ Antigravity / Gemini:{RESET}  "
+        f"{f' {DIM}·{RESET} '.join(parts)}  {DIM}(`bswap agy`){RESET}"
+    )
+
+
+def _cmd_agy_key(args: list[str]) -> int:
+    """Manage the ``0o600`` Gemini Developer API key (NEVER echoes/prints/logs the key)."""
+    from . import antigravity as agy_mod
+
+    if any(a in {"-h", "--help"} for a in args):
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap agy key [status|set [--stdin] [--base-url <url>]|clear]{RESET}\n"
+            f"  {DIM}Stores key atomically with 0600 permissions; key material is never echoed or logged.{RESET}"
+        )
+        return 0
+
+    action = args[0].strip().lower() if args else "status"
+    rest = args[1:] if args else []
+    key_path = _agy_api_key_path()
+
+    if action in {"status", "show", "check"}:
+        st = agy_mod.gemini_api_key_status(path=key_path)
+        cfg_txt = f"{GREEN}Configured{RESET}" if st["configured"] else f"{DIM}Not configured{RESET}"
+        print(f"  {BOLD}Gemini Developer API Key:{RESET} {cfg_txt}")
+        print(f"    Source:   {CYAN}{st['source']}{RESET}")
+        print(f"    Key file: {DIM}{st['path']}{RESET}")
+        print(f"    Base URL: {DIM}{st['base_url']}{RESET}")
+        if st.get("error"):
+            print(f"    {RED}⚠ {st['error']}{RESET}")
+        return 0
+
+    if action == "set":
+        use_stdin = False
+        base_url: str | None = None
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--stdin":
+                use_stdin = True
+                i += 1
+            elif tok == "--base-url":
+                if i + 1 >= len(rest):
+                    print(f"{RED}✗ --base-url requires a URL argument.{RESET}", file=sys.stderr)
+                    return 2
+                base_url = rest[i + 1].strip()
+                i += 2
+            elif tok.startswith("--base-url="):
+                base_url = tok.split("=", 1)[1].strip()
+                i += 1
+            else:
+                print(
+                    f"{RED}✗ Do not pass API keys on the command line (visible in shell history/ps).{RESET}\n"
+                    f"  Use interactive prompt ({ORANGE}bswap agy key set{RESET}) or pipe with {ORANGE}--stdin{RESET}.",
+                    file=sys.stderr,
+                )
+                return 2
+
+        if use_stdin:
+            raw_lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
+            secret_key = raw_lines[0] if raw_lines else ""
+        else:
+            try:
+                secret_key = getpass.getpass("Gemini Developer API key (input hidden): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print(f"\n{GOLD}Cancelled.{RESET}", file=sys.stderr)
+                return 1
+
+        if not secret_key:
+            print(f"{RED}✗ Gemini API key must not be empty.{RESET}", file=sys.stderr)
+            return 2
+
+        try:
+            saved_path = agy_mod.save_gemini_api_key(secret_key, path=key_path, base_url=base_url)
+        except Exception as exc:
+            # Never allow exception details to contain secret_key.
+            safe_err = str(exc).replace(secret_key, "[redacted]")
+            print(f"{RED}✗ Could not save Gemini API key: {safe_err}{RESET}", file=sys.stderr)
+            return 1
+
+        _notify_panel_wake(("antigravity",))
+        print(
+            f"{GREEN}✓ Saved Gemini Developer API key securely to {saved_path} (mode 0600).{RESET}\n"
+            f"  {DIM}Run `bswap agy --live` to verify live model availability.{RESET}"
+        )
+        return 0
+
+    if action in {"clear", "remove", "delete", "unset"}:
+        removed = agy_mod.clear_gemini_api_key(path=key_path)
+        _notify_panel_wake(("antigravity",))
+        if removed:
+            print(f"{GREEN}✓ Removed stored Gemini API key file ({key_path}).{RESET}")
+        else:
+            print(f"{DIM}No stored Gemini API key file present at {key_path}.{RESET}")
+        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            print(
+                f"  {GOLD}ℹ Note: GEMINI_API_KEY / GOOGLE_API_KEY is still set in your shell environment.{RESET}"
+            )
+        return 0
+
+    print(
+        f"{RED}Unknown action for `bswap agy key`: {action!r}. "
+        f"Usage: bswap agy key [status|set [--stdin]|clear]{RESET}",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _cmd_agy_hook(args: list[str]) -> int:
+    """Print the documented Antigravity CLI ``statusLine`` bridge configuration snippet."""
+    from . import antigravity as agy_mod
+
+    if any(a in {"-h", "--help"} for a in args):
+        print(f"{BOLD}Usage:{RESET} {ORANGE}bswap agy hook [--json]{RESET}")
+        return 0
+
+    sl_path = _agy_statusline_path()
+    snippet = agy_mod.statusline_hook_snippet(target_path=sl_path)
+    if "--json" in args or "--raw" in args:
+        print(snippet)
+        return 0
+
+    print(f"{BOLD}{ORANGE}━━━ ✦ ANTIGRAVITY CLI STATUSLINE HOOK ━━━{RESET}")
+    print(
+        f"  Add this block to {BOLD}~/.gemini/antigravity-cli/settings.json{RESET} to stream scrubbed\n"
+        f"  quota buckets & reset timestamps (0600, zero emails/paths) to:\n"
+        f"  {CYAN}{sl_path}{RESET}\n"
+    )
+    print(snippet)
+    print()
+    return 0
+
+
+def _cmd_agy(args: list[str]) -> int:
+    """Antigravity & Gemini Models availability CLI (`bswap agy`, aliases: `antigravity`, `gemini`)."""
+    from . import antigravity as agy_mod
+
+    if args and args[0].lower() in {"-h", "--help", "help"}:
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap agy [status|models|key|hook] [--all] [--plan <tier>] [--live] [--json]{RESET}\n"
+            f"  {DIM}Aliases: `bswap antigravity`, `bswap gemini`{RESET}\n"
+            f"  {ORANGE}bswap agy [status|models]{RESET}  Show Gemini & Antigravity model availability matrix\n"
+            f"    {DIM}--all                 Include Antigravity Partner models (Claude Opus/Sonnet 5.5){RESET}\n"
+            f"    {DIM}--plan <tier>         Override plan tier (auto|free|pro|ultra|enterprise){RESET}\n"
+            f"    {DIM}--live / --refresh    Force fresh live probe (bypass cached snapshot){RESET}\n"
+            f"    {DIM}--json                Emit secret-free, ANSI-free JSON snapshot{RESET}\n"
+            f"  {ORANGE}bswap agy key [status|set [--stdin]|clear]{RESET}  Manage 0600 Gemini API key\n"
+            f"  {ORANGE}bswap agy hook{RESET}            Print ~/.gemini/antigravity-cli/settings.json statusLine snippet"
+        )
+        return 0
+
+    if args:
+        sub0 = args[0].strip().lower()
+        if sub0 == "key":
+            return _cmd_agy_key(args[1:])
+        if sub0 == "hook":
+            return _cmd_agy_hook(args[1:])
+
+    include_all = False
+    plan_override: str | None = None
+    force_live = False
+    as_json = False
+
+    idx = 0
+    if args and args[0].strip().lower() in {"status", "models", "list"}:
+        idx = 1
+
+    while idx < len(args):
+        tok = args[idx]
+        if tok in {"-h", "--help"}:
+            return _cmd_agy(["--help"])
+        if tok in {"--all", "-a"}:
+            include_all = True
+            idx += 1
+        elif tok in {"--live", "--refresh", "-r"}:
+            force_live = True
+            idx += 1
+        elif tok in {"--json", "-j"}:
+            as_json = True
+            idx += 1
+        elif tok == "--plan":
+            if idx + 1 >= len(args):
+                print(
+                    f"{RED}✗ --plan requires one of: {', '.join(_AGY_VALID_PLANS)}{RESET}",
+                    file=sys.stderr,
+                )
+                return 2
+            cand = args[idx + 1].strip().lower()
+            if cand not in _AGY_VALID_PLANS:
+                print(
+                    f"{RED}✗ Invalid --plan {args[idx + 1]!r}. Choose from: {', '.join(_AGY_VALID_PLANS)}{RESET}",
+                    file=sys.stderr,
+                )
+                return 2
+            plan_override = cand
+            idx += 2
+        elif tok.startswith("--plan="):
+            cand = tok.split("=", 1)[1].strip().lower()
+            if cand not in _AGY_VALID_PLANS:
+                print(
+                    f"{RED}✗ Invalid --plan {cand!r}. Choose from: {', '.join(_AGY_VALID_PLANS)}{RESET}",
+                    file=sys.stderr,
+                )
+                return 2
+            plan_override = cand
+            idx += 1
+        else:
+            print(
+                f"{RED}✗ Unknown option or subcommand for `bswap agy`: {tok!r}. "
+                f"Run `bswap agy --help` for usage.{RESET}",
+                file=sys.stderr,
+            )
+            return 2
+
+    snap = _load_antigravity_snapshot(
+        plan=plan_override,
+        live=force_live,
+        respect_disabled=False,
+        probe_gcp=True,
+    )
+    if snap is None:
+        print(f"{RED}✗ Antigravity snapshot unavailable.{RESET}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        payload = agy_mod.snapshot_to_dict(snap)
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    _print_banner()
+    print(f"{BOLD}{ORANGE}━━━ ✦ ANTIGRAVITY & GEMINI MODELS AVAILABILITY ━━━{RESET}\n")
+
+    plan_lbl = str(snap.plan_tier or "auto").title()
+    probe_lbl = _AGY_PROBE_LABELS.get(str(snap.probe_mode), str(snap.probe_mode))
+    probe_extra = ""
+    if snap.api_http_status == 200 and snap.api_latency_ms is not None:
+        probe_extra = f" ({snap.api_http_status} · {snap.api_latency_ms:.0f}ms)"
+    elif snap.api_error:
+        probe_extra = f" ({RED}{snap.api_error}{RESET})"
+    probe_col = GREEN if snap.probe_mode in {"live_api+cli", "live_api", "cli_live"} else CYAN
+    print(
+        f"  {BOLD}Plan Tier:{RESET} {CYAN}{plan_lbl}{RESET}  "
+        f"{DIM}│{RESET}  {BOLD}Probe:{RESET} {probe_col}{probe_lbl}{RESET}{probe_extra}"
+    )
+
+    act = snap.activity
+    app_s = f"v{act.app_version}" if act.app_installed and act.app_version else ("installed" if act.app_installed else "—")
+    ide_s = f"v{act.ide_version}" if act.ide_installed and act.ide_version else ("installed" if act.ide_installed else "—")
+    cli_s = f"v{act.cli_version}" if act.cli_installed and act.cli_version else ("installed" if act.cli_installed else "—")
+    surf_extra = f" · {act.plugin_count} plugins" if act.plugin_count > 0 else ""
+    if act.configured_model:
+        surf_extra += f" · model={act.configured_model}"
+    print(
+        f"  {BOLD}Surfaces:{RESET}  App {app_s} · IDE {ide_s} · CLI {cli_s}{DIM}{surf_extra}{RESET}"
+    )
+
+    if act.total_conversations > 0 or act.active_24h > 0 or act.running_conversations > 0:
+        print(
+            f"  {BOLD}Activity:{RESET}  {act.active_24h} active (24h) · "
+            f"{act.running_conversations} running · {act.total_conversations} total conversations"
+        )
+
+    sh = snap.service_health
+    sh_col = {
+        "operational": GREEN,
+        "degraded": GOLD,
+        "outage": RED,
+    }.get(str(sh.status), DIM)
+    sh_dot = "●" if sh.status in {"operational", "degraded", "outage"} else "·"
+    sh_head = f" — {sh.headline}" if sh.headline else ""
+    inc_s = f" ({sh.active_incidents} active)" if sh.active_incidents > 0 else ""
+    print(
+        f"  {BOLD}GCP Gemini Health:{RESET} {sh_col}{sh_dot} {str(sh.status).title()}{inc_s}{RESET}{DIM}{sh_head}{RESET}"
+    )
+
+    if snap.quota_buckets:
+        print(f"\n  {BOLD}{CYAN}Live Quota Buckets{RESET}")
+        for b in snap.quota_buckets:
+            used = b.used_pct
+            pct_s = f"{used:5.1f}% used" if used is not None else "   — used"
+            bar_col = RED if (b.disabled or (used is not None and used >= 95.0)) else (GOLD if (used is not None and used >= 85.0) else GREEN)
+            bar_s = f"[{_xp_bar((used or 0.0) / 100.0, width=14, color=bar_col)}]" if used is not None else f"[{DIM}{'░' * 14}{RESET}]"
+            rst_s = f"  {DIM}resets {b.reset_label}{RESET}" if b.reset_label else ""
+            dis_s = f"  {RED}[DISABLED]{RESET}" if b.disabled else ""
+            print(f"    {BOLD}{b.label:<16}{RESET} {bar_s} {pct_s}{rst_s}{dis_s}")
+
+    # Aligned Gemini & Antigravity Models Availability Table
+    all_rows = list(snap.models or ())
+    partner_count = sum(1 for m in all_rows if m.family == "partner")
+    shown_rows = all_rows if include_all else [m for m in all_rows if m.family != "partner"]
+
+    print(f"\n  {BOLD}{CYAN}Gemini & Antigravity Models Availability{RESET}")
+    if not shown_rows:
+        print(f"    {DIM}No models available in snapshot.{RESET}")
+    else:
+        name_w = max(20, min(32, max(len(m.display_name) for m in shown_rows)))
+        fam_w = 10
+        meta_strs = [_format_agy_model_meta(m) for m in shown_rows]
+        meta_w = max(16, min(34, max(len(s) for s in meta_strs)))
+        print(
+            f"    {DIM}{'Model':<{name_w}}  {'Family':<{fam_w}}  {'Context / Meta':<{meta_w}}  Availability{RESET}"
+        )
+        print(f"    {DIM}{'─' * (name_w + fam_w + meta_w + 18)}{RESET}")
+        for m, meta_s in zip(shown_rows, meta_strs):
+            fam_s = _AGY_FAMILY_LABELS.get(m.family, m.family)
+            col, pill = _agy_status_pill(m)
+            print(
+                f"    {BOLD}{m.display_name:<{name_w}}{RESET}  "
+                f"{CYAN if m.family == 'gemini-4' else DIM}{fam_s:<{fam_w}}{RESET}  "
+                f"{DIM}{meta_s:<{meta_w}}{RESET}  "
+                f"{col}{pill}{RESET}"
+            )
+        if not include_all and partner_count > 0:
+            print(
+                f"\n  {DIM}Showing {len(shown_rows)} Gemini model(s). "
+                f"Pass `--all` to include {partner_count} Partner model(s).{RESET}"
+            )
+
+    if snap.probe_mode == "local_catalog":
+        print(
+            f"\n  {GOLD}💡 Setup tip:{RESET} Run {ORANGE}bswap agy key set{RESET} (or export {BOLD}GEMINI_API_KEY{RESET}) "
+            f"for live Gemini API probes, or {ORANGE}bswap agy hook{RESET} for Antigravity CLI quota buckets."
+        )
+    elif snap.notes:
+        for note in snap.notes:
+            if "catalog mode" not in note.lower():
+                print(f"\n  {DIM}Note: {note}{RESET}")
+    print()
+    return 0
+
+
+def _format_status_codex_lines(codex_rows: list[AccountRow], *, now_ts: float) -> list[str]:
+    """Build compact Codex Fleet table lines for ``bswap status`` (zero raw emails/secrets)."""
+    if not codex_rows:
+        return []
+    lines = [f"  {BOLD}{CYAN}◈ Codex Fleet ({len(codex_rows)}):{RESET}"]
+    for r in codex_rows:
+        alias = _sanitize_alias(r.alias, vendor=VENDOR_CODEX, slot=r.slot)
+        mark = f"{GREEN}●{RESET}" if r.is_active else " "
+        note = _scrub_emails(str(getattr(r, "attention_note", "") or ""))
+        note_l = note.lower()
+        needs_relogin = (
+            getattr(r, "attention_kind", "") == "warn"
+            or "relogin" in note_l
+            or "401" in note_l
+            or "unreadable" in note_l
+        )
+        parts: list[str] = []
+        if r.seven_day_pct is not None:
+            sd_col = RED if r.seven_day_pct >= 95.0 else (GOLD if r.seven_day_pct >= 85.0 else GREEN)
+            parts.append(f"{sd_col}7d {r.seven_day_pct:.0f}%{RESET}")
+        elif r.five_hour_pct is not None:
+            parts.append(f"5h {r.five_hour_pct:.0f}%")
+        else:
+            parts.append(f"{DIM}7d —{RESET}")
+        if r.seven_day_resets_at:
+            parts.append(f"{DIM}resets {_format_reset_countdown(r.seven_day_resets_at, now=now_ts)}{RESET}")
+        elif r.five_hour_resets_at:
+            parts.append(f"{DIM}resets {_format_reset_countdown(r.five_hour_resets_at, now=now_ts)}{RESET}")
+        avail = getattr(r, "reset_credits_available", None)
+        usable = getattr(r, "reset_credits_usable", None)
+        if isinstance(avail, int) and avail > 0:
+            if isinstance(usable, int) and usable > 0 and not needs_relogin:
+                parts.append(f"{GREEN}↺ {avail}× credit ({usable}× usable){RESET}")
+            else:
+                parts.append(f"{GOLD}↺ {avail}× credit{RESET}")
+        if needs_relogin:
+            parts.append(f"{RED}⚠ {note or 'relogin'} → `bswap codex login {alias}`{RESET}")
+        elif note:
+            parts.append(f"{DIM}{note}{RESET}")
+        lines.append(f"    {mark} {BOLD}{alias:<18}{RESET} {' · '.join(parts)}")
+    return lines
+
+
+def _format_status_panel_footer(rt: Mapping[str, Any], policy: Mapping[str, Any]) -> str:
+    """Build concise Panel & Policy footer line for ``bswap status``."""
+    st = str(rt.get("status") or "stopped")
+    pid = rt.get("pid")
+    st_col = GREEN if rt.get("running") else DIM
+    pid_s = f" (PID {pid})" if pid else ""
+    fg = bool(rt.get("fable_guard", True))
+    fg_s = f"{GREEN}Fable Guard ON{RESET}" if fg else f"{RED}Fable Guard OFF{RESET}"
+    strat = str(policy.get("strategy") or "best")
+    thresh = _safe_float(policy.get("threshold"))
+    thresh_s = f"{thresh:.0f}%" if thresh is not None else "90%"
+    upd_s = ""
+    if rt.get("update_available") and rt.get("latest_version"):
+        upd_s = f" {DIM}·{RESET} {GREEN}⬆ v{rt['latest_version']} ready{RESET}"
+    return (
+        f"  {BOLD}{ORANGE}⚡ Panel:{RESET} {st_col}{st}{pid_s}{RESET} "
+        f"{DIM}·{RESET} v{rt.get('version', WIDGET_VERSION)} "
+        f"{DIM}·{RESET} {fg_s} "
+        f"{DIM}·{RESET} {CYAN}{strat} @ {thresh_s}{RESET}{upd_s}"
+    )
+
+
+def _codex_rows_to_json(codex_rows: list[AccountRow]) -> dict[str, Any]:
+    """Serialize Codex rows into clean, privacy-safe JSON for ``bswap status --json``."""
+    active_alias: str | None = None
+    items: list[dict[str, Any]] = []
+    for r in codex_rows:
+        alias = _sanitize_alias(r.alias, vendor=VENDOR_CODEX, slot=r.slot)
+        if r.is_active and active_alias is None:
+            active_alias = alias
+        note = _scrub_emails(str(getattr(r, "attention_note", "") or ""))
+        note_l = note.lower()
+        needs_relogin = (
+            getattr(r, "attention_kind", "") == "warn"
+            or "relogin" in note_l
+            or "401" in note_l
+            or "unreadable" in note_l
+        )
+        items.append(
+            {
+                "slot": int(r.slot),
+                "alias": alias,
+                "is_active": bool(r.is_active),
+                "plan_type": _scrub_emails(str(r.plan_type or "")) or None,
+                "five_hour_pct": r.five_hour_pct,
+                "seven_day_pct": r.seven_day_pct,
+                "five_hour_resets_at": r.five_hour_resets_at,
+                "seven_day_resets_at": r.seven_day_resets_at,
+                "reset_credits_available": getattr(r, "reset_credits_available", None),
+                "reset_credits_usable": getattr(r, "reset_credits_usable", None),
+                "needs_relogin": bool(needs_relogin),
+                "relogin_hint": f"bswap codex login {alias}" if needs_relogin else None,
+                "attention_note": note or None,
+            }
+        )
+    return {
+        "active_account": active_alias,
+        "total": len(items),
+        "accounts": items,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Capacity (SPEC-CAPACITY.md, phase 0): `bswap capacity`, the doctor's
+# "Machine" section and the Mission Control "Capacity" submenu.
+#
+# The CLI samples in its OWN process with ``capacity.collect_once``: there is no
+# cache file and no call to the running panel, so a CLI run works whether the
+# panel is up or not and leaves nothing behind. Everything printed here is a
+# label (``node vitest``), a place (a folder's own name) or a number: no argv,
+# no working directory and no environment value reaches a line, a JSON key or
+# an issue string (SPEC trap 2.9). A pass that could not read says so in a
+# note and prints no figure (``ok=False`` draws no zeros, SPEC 3.3).
+# ---------------------------------------------------------------------------
+
+_CAPACITY_CPU_WINDOW_S: float = 0.5
+"""Seconds between ``collect_once``'s two passes, so CPU shares are measured
+rather than empty. A test seam: tests set it to ``0`` to stay fast."""
+
+_CAPACITY_RUNAWAY_NOTE = (
+    "runaway growth is not measured by a single sample (it needs minutes of history); "
+    "the running panel watches for it and notifies"
+)
+
+_PROBE_LOCK: Any = object()
+"""Default for a ``panel_pid`` argument: "find the panel yourself" (``None`` already means
+"no panel is running")."""
+
+_CAPACITY_TEST_ENV = "BELKINS_TEST_CAPACITY"
+"""Under ``CC_USAGE_WIDGET_NO_REVEAL=1`` (every test) Capacity reads no live
+process unless this is ``1``: the existing doctor tests would otherwise sample
+the developer's Mac, and a critical state or a runaway there would flip their
+``ok``. The same headless gate ``_detect_rival_actors`` and
+``_check_launchagent_status`` use."""
+
+_CAPACITY_SUBCOMMANDS: tuple[str, ...] = ("sessions", "tools", "why")
+"""The views of ``bswap capacity`` that print a part of one sample."""
+
+_CAPACITY_ACTION_SUBCOMMANDS: tuple[str, ...] = ("orphans", "leftovers", "stop")
+"""The subcommands with their own arguments (SPEC-CAPACITY 12.6): ``orphans`` (alias
+``leftovers``) lists every leftover with its token, ``stop`` stops one by its token."""
+
+_CAPACITY_JSON_KEYS: tuple[str, ...] = (
+    "ok",
+    "stale",
+    "sampled_at",
+    "token",
+    "machine",
+    "headroom",
+    "headroom_now",
+    "per_session_bytes",
+    "state",
+    "states",
+    "reason",
+    "sessions",
+    "tools",
+    "other_apps",
+    "top_cpu",
+    "runaways",
+    "leftovers",
+    "self_footprint_bytes",
+    "arithmetic",
+    "notes",
+    "control",
+)
+"""The stable top-level keys of ``bswap capacity --json``, in order (documented in its help).
+``control`` (SPEC-CAPACITY 13.7) is the control room's ``bswap.control/1`` document: the
+start-another answer and the joined session rows."""
+
+_CAPACITY_LEFTOVER_KEYS: tuple[str, ...] = (
+    "token",
+    "pid",
+    "start_us",
+    "label",
+    "class",
+    "evidence",
+    "footprint_bytes",
+    "procs",
+    "age_seconds",
+    "session",
+    "stop_state",
+)
+"""The keys of one leftover in ``bswap capacity --json`` and ``bswap capacity orphans --json``."""
+
+_CAPACITY_ORPHANS_JSON_KEYS: tuple[str, ...] = ("ok", "sampled_at", "leftovers", "notes")
+"""The top-level keys of ``bswap capacity orphans --json``, in order."""
+
+_CAPACITY_SINGLE_READING_NOTE = (
+    "a single reading cannot know that a leftover came from a session that has ended "
+    "(the running panel can), so nothing here is called proven"
+)
+"""Said once wherever the CLI lists leftovers (SPEC-CAPACITY 12.6): the *proven* class needs
+the pass before a session's root disappeared, which only the running panel has."""
+
+
+class _HostRecordingTable:
+    """A ``ProcTable`` that remembers the last host sample it handed out.
+
+    ``CapacitySnapshot.machine`` carries ``available`` already added up, but
+    ``bswap capacity why`` must show its parts (free, purgeable, file-backed) so
+    a person can check the sum. Reading ``host()`` a second time would show
+    parts from a later moment that need not add up to the figure printed above
+    them; recording the very sample the engine used keeps the arithmetic exact.
+    Every other call is passed straight through.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.last_host: Any = None
+
+    def host(self) -> Any:
+        sample = self._inner.host()
+        self.last_host = sample
+        return sample
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _capacity_settings() -> dict[str, Any]:
+    """The stored settings (normalised, defaults filled in), read without seeding the file."""
+    try:
+        from .state import SettingsStore
+
+        return dict(SettingsStore(path=_data_home() / "settings.json").load(seed_missing=False))
+    except Exception:
+        from .contracts import SETTINGS_DEFAULTS
+
+        return dict(SETTINGS_DEFAULTS)
+
+
+def _capacity_live_reads_allowed() -> bool:
+    return (
+        os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") != "1"
+        or os.environ.get(_CAPACITY_TEST_ENV) == "1"
+    )
+
+
+def _capacity_accounts() -> tuple[int | None, dict[int, str]]:
+    """``(active slot, {slot: alias})`` from two files, read-only: claude-swap's
+    ``sequence.json`` and the live login in the Claude config (``oauthAccount``).
+
+    The active slot is the slot whose (email, organisation) is the live login's, the way
+    claude-swap itself finds it (``current_account_number``): never the recorded
+    ``activeAccountNumber``, which an unmanaged login would make a guess. No account
+    source, no keychain, no network, no claude-swap switcher: the CLI names the account a
+    default-login session is on, as the panel does, without the accounts refresh. Anything
+    unreadable is ``None`` (the row keeps its dash). An alias goes through
+    :func:`_sanitize_alias`, so no email reaches a row or the JSON. Under the test switch
+    rule of :func:`_capacity_live_reads_allowed` nothing is read."""
+    if not _capacity_live_reads_allowed():
+        return None, {}
+    try:
+        bdir = _backup_dir()
+        seq = _read_sequence_json(bdir) if bdir is not None else {}
+        raw_accounts = seq.get("accounts")
+        records: dict[int, Mapping[str, Any]] = {}
+        if isinstance(raw_accounts, Mapping):
+            for key, rec in raw_accounts.items():
+                if not isinstance(rec, Mapping):
+                    continue
+                try:
+                    records[int(key)] = rec
+                except (TypeError, ValueError):
+                    continue
+        aliases = {slot: _sanitize_alias(rec.get("alias"), vendor=VENDOR_CLAUDE, slot=slot)
+                   for slot, rec in records.items()}
+    except Exception:
+        return None, {}
+    active: int | None = None
+    try:
+        config = json.loads(_claude_config_path().read_text(encoding="utf-8"))
+        oauth = config.get("oauthAccount") if isinstance(config, Mapping) else None
+        email = str(oauth.get("emailAddress") or "") if isinstance(oauth, Mapping) else ""
+        org = str(oauth.get("organizationUuid") or "") if isinstance(oauth, Mapping) else ""
+        if email:
+            matches = [slot for slot, rec in records.items()
+                       if rec.get("email") == email and str(rec.get("organizationUuid") or "") == org]
+            active = matches[0] if len(matches) == 1 else None
+    except Exception:
+        active = None
+    return active, aliases
+
+
+def _capacity_fleet_rows() -> tuple[Any, ...]:
+    """The fleet's live session rows, guarded the way ``bswap doctor`` guards them.
+
+    A default-login session is on whatever account the default login points at, so the
+    fleet is given the active slot read by :func:`_capacity_accounts` (two files, no
+    accounts refresh and no keychain): without it every such row had no account, where
+    the panel names one for the same session. Not known, ``None``: the row keeps its dash.
+    """
+    from . import fleet
+
+    try:
+        active_slot, _aliases = _capacity_accounts()
+        return tuple(fleet.collect(backup_dir=_backup_dir(), active_slot=active_slot).sessions)
+    except Exception:
+        return ()
+
+
+def _capacity_sample(
+    sessions: Iterable[Any] | None = None,
+    settings: Mapping[str, Any] | None = None,
+    *,
+    quick: bool = False,
+    panel_pid: Any = _PROBE_LOCK,
+) -> tuple[Any, Any]:
+    """One ``collect_once`` pass in this process -> ``(snapshot, host sample it used)``.
+
+    The host sample is ``None`` when the pass failed or was not taken. Never raises:
+    a failure is an ``ok=False`` snapshot whose note names the exception type only
+    (an exception's message could carry a path).
+
+    The engine is told which process is the panel: the pid in a ``widget.lock`` that a
+    live process holds, or 0 when none does. Without that it would take THIS process for
+    the panel: pull ``bswap`` out of the session it was started from and report its own
+    size as the panel's. ``quick`` is one pass with no half-second wait, for a view that
+    prints no CPU share (the doctor, and the TUI's issue count on every keypress).
+    A caller that also reports on the panel passes the ``panel_pid`` it found, so the
+    figure and the pid it is printed beside come from one look at the lock.
+    """
+    from . import capacity
+
+    cfg = dict(settings) if settings is not None else _capacity_settings()
+    if not _capacity_live_reads_allowed():
+        return (
+            capacity.CapacitySnapshot(
+                sampled_at=time.time(),
+                ok=False,
+                notes=("process readings are not taken under CC_USAGE_WIDGET_NO_REVEAL",),
+            ),
+            None,
+        )
+    rows = _capacity_fleet_rows() if sessions is None else tuple(sessions)
+    table: _HostRecordingTable | None = None
+    if panel_pid is _PROBE_LOCK:
+        try:
+            panel_pid, _stale = _probe_lock_pid()
+        except Exception:
+            panel_pid = None
+    try:
+        inner = capacity.default_table()
+        table = _HostRecordingTable(inner) if inner is not None else None
+        snap = capacity.collect_once(
+            sessions=rows,
+            settings=cfg,
+            table=table,
+            cpu_window=_CAPACITY_CPU_WINDOW_S,
+            self_pid=int(panel_pid) if panel_pid else 0,
+            passes=1 if quick else 2,
+            # Other users' heavy processes are read with ps only beside the real process
+            # table: a reading over a fixture table must never reach the machine. The table
+            # handed over is the recording wrapper, so the rule is asked of the one inside.
+            foreign_runner=capacity.run_ps if capacity.reads_live_processes(inner) else None,
+        )
+    except Exception as exc:
+        return (
+            capacity.CapacitySnapshot(
+                sampled_at=time.time(),
+                ok=False,
+                notes=(f"the sample failed ({type(exc).__name__})",),
+            ),
+            None,
+        )
+    host = table.last_host if (table is not None and getattr(snap, "ok", False)) else None
+    return snap, host
+
+
+def _capacity_panel_reading(snap: Any = None, pid: Any = _PROBE_LOCK) -> dict[str, Any]:
+    """The running panel's own footprint: ``{"running", "pid", "footprint"}``.
+
+    The panel is found the way the wake protocol finds it: the pid in a
+    ``widget.lock`` that a live process provably holds (``_probe_lock_pid``).
+    Its footprint is the snapshot's ``self_footprint``: :func:`_capacity_sample`
+    named that pid to the engine, so this is the same figure, read the same way,
+    as the one the panel's own self check compares with ``capacity_self_cap_mb``.
+    ``running`` is ``None`` when nothing was read (test mode), ``False`` when no
+    panel holds the lock, and ``footprint`` is ``None`` when it was not read.
+    """
+    if not _capacity_live_reads_allowed():
+        return {"running": None, "pid": None, "footprint": None}
+    if pid is _PROBE_LOCK:
+        pid, _stale = _probe_lock_pid()
+    if pid is None:
+        return {"running": False, "pid": None, "footprint": None}
+    # *pid* is the one :func:`_capacity_sample` named to the engine, so the figure is that
+    # process's. Two looks at the lock could straddle a self-restart and print the old
+    # process's size beside the new pid.
+    own = int(getattr(snap, "self_footprint", 0) or 0) if getattr(snap, "ok", False) else 0
+    return {"running": True, "pid": int(pid), "footprint": own if own > 0 else None}
+
+
+def _capacity_self_cap_mb(settings: Mapping[str, Any]) -> int:
+    try:
+        return int(settings.get("capacity_self_cap_mb", 1024))
+    except (TypeError, ValueError):
+        return 1024
+
+
+def _capacity_issues(snap: Any, settings: Mapping[str, Any], panel_footprint: int | None) -> list[str]:
+    """The doctor's Machine issues. Shared by ``bswap doctor`` and the TUI's counter.
+
+    Four kinds, on purpose: the critical state, a runaway, a panel above its
+    ``capacity_self_cap_mb``, and a leftover whose tree holds 1 GB or more (a
+    smaller one is a line in the section, not a finding: SPEC-CAPACITY 12.2 has
+    small detached processes on a normal Mac). The soft states (few left,
+    swapping, heat, cpu) are a Mac's normal weather (SPEC trap 2.10): an issue
+    for each would keep ``bswap doctor --strict`` red all day on a busy machine.
+    A pass that could not read raises nothing: an unread figure is not a finding.
+
+    A runaway is in a snapshot only when its engine has minutes of history. A
+    single sample (what this process takes) never carries one, so today that
+    branch speaks only for a snapshot that came from somewhere with history;
+    the running panel is what watches for runaways and notifies.
+    """
+    from . import capacity
+
+    issues: list[str] = []
+    if snap is not None and getattr(snap, "ok", False):
+        states = tuple(getattr(snap, "states", ()) or ())
+        if snap.state == capacity.STATE_CRITICAL or capacity.STATE_CRITICAL in states:
+            issues.append("Machine: memory pressure is critical (see `bswap capacity` for who holds it)")
+        for run in getattr(snap, "runaways", ()) or ():
+            issues.append(
+                f"Machine: runaway {run.label} ({run.owner or 'detached'}) at "
+                f"{capacity.fmt_size(run.footprint)}, rule {run.rule}"
+            )
+    for left in _cap_leftovers(snap):
+        if int(left.footprint) >= capacity.BIG_LEFTOVER_FLOOR:
+            issues.append(
+                f"Machine: leftover {left.label} ({_cap_leftover_word(left)}) holds "
+                f"{capacity.fmt_size(left.footprint)}; see `bswap capacity orphans`"
+            )
+    cap_mb = _capacity_self_cap_mb(settings)
+    if panel_footprint is not None and int(panel_footprint) > cap_mb * capacity.MIB:
+        issues.append(
+            f"Machine: the panel's own footprint is {capacity.fmt_size(panel_footprint)}, "
+            f"above capacity_self_cap_mb ({cap_mb} MB)"
+        )
+    return issues
+
+
+def _capacity_machine_view(
+    settings: Mapping[str, Any] | None = None,
+    sessions: Iterable[Any] | None = None,
+    *,
+    quick: bool = False,
+    with_room: bool = False,
+) -> dict[str, Any]:
+    """One pass for the doctor and the TUI: the snapshot, the panel reading and the issues.
+
+    ``capacity_enabled: false`` switches the section off: no sample, no issue.
+    ``quick`` skips the half-second CPU window (see :func:`_capacity_sample`).
+    ``with_room`` (the TUI) adds ``room``: the control room built from this same pass
+    and the same fleet rows (:func:`_capacity_control_room`).
+    """
+    cfg = dict(settings) if settings is not None else _capacity_settings()
+    if with_room:
+        rows = tuple(sessions) if sessions is not None else _capacity_live_fleet_rows()
+        view = _capacity_machine_view(cfg, rows, quick=quick)
+        view["room"] = _capacity_control_room(view["snap"], rows, cfg)
+        return view
+    if not bool(cfg.get("capacity_enabled", True)):
+        return {
+            "enabled": False,
+            "snap": None,
+            "host": None,
+            "panel": {"running": None, "pid": None, "footprint": None},
+            "issues": [],
+            "settings": cfg,
+        }
+    pid: Any = None
+    if _capacity_live_reads_allowed():
+        try:
+            pid, _stale = _probe_lock_pid()
+        except Exception:
+            pid = None
+    snap, host = _capacity_sample(sessions, cfg, quick=quick, panel_pid=pid)
+    panel = _capacity_panel_reading(snap, pid)
+    return {
+        "enabled": True,
+        "snap": snap,
+        "host": host,
+        "panel": panel,
+        "issues": _capacity_issues(snap, cfg, panel["footprint"]),
+        "settings": cfg,
+    }
+
+
+def _capacity_live_fleet_rows() -> tuple[Any, ...]:
+    """The fleet rows when live reads are allowed, else none (the test flag rule of
+    :func:`_capacity_sample`: under ``CC_USAGE_WIDGET_NO_REVEAL`` nothing live is read)."""
+    return _capacity_fleet_rows() if _capacity_live_reads_allowed() else ()
+
+
+def _capacity_spend_index(settings: Mapping[str, Any], now: float) -> Any:
+    """Today's spend for every session, as the worker has it (``session_index``), read
+    once from the panel's own ``attribution.json``; ``None`` (drawn as spend off, never
+    ``$0``) when the per-project store is switched off, under the test flag, when the file
+    is missing or could not be parsed, or on any failure. Only reads: the file is never
+    written here. A file that was not read is not an empty day: the store would start empty
+    and every row would say no spend was recorded today, which nobody measured."""
+    if not bool(settings.get("cost_by_project_enabled", True)) or not _capacity_live_reads_allowed():
+        return None
+    try:
+        from .attribution import AttributionStore
+        from .contracts import local_day_key
+
+        store = AttributionStore(path=_data_home() / "attribution.json", projects_dir=None)
+        store.load()
+        if not store.file_read:
+            return None
+        return store.session_index(local_day_key(now), DEFAULT_PRICING)
+    except Exception:
+        return None
+
+
+_CAPACITY_SPEND_UNREAD: Any = object()
+
+
+def _capacity_control_room(
+    snap: Any,
+    rows: Iterable[Any],
+    settings: Mapping[str, Any],
+    *,
+    now: float | None = None,
+    spend: Any = _CAPACITY_SPEND_UNREAD,
+    quota: Any = None,
+) -> Any:
+    """The control room from one reading, the way the worker builds it (SPEC-CAPACITY 13.7).
+
+    The same :func:`control.build` over the fleet rows, the Capacity snapshot of this
+    pass (none while ``capacity_enabled`` is false, as in the panel) and the day's spend
+    index. The quota gate, which this process does not read, is unknown, never yes
+    (counting rooms needs the accounts' usage, which only the panel keeps current): an
+    empty :class:`control.QuotaGate` unless one is given. A row's account is its slot's
+    alias, read by :func:`_capacity_accounts` as the panel's ``account_of`` maps it; a slot
+    with no alias known draws none. The reading is this pass's own, so it is current by
+    construction."""
+    from . import control
+
+    _active, aliases = _capacity_accounts()
+    at = float(_now_ts() if now is None else now)
+    cfg = dict(settings)
+    capacity_on = bool(cfg.get("capacity_enabled", True))
+    reading = snap if capacity_on and snap is not None else None
+    if spend is _CAPACITY_SPEND_UNREAD:
+        spend = _capacity_spend_index(cfg, at)
+    read_at = at if reading is not None and getattr(reading, "ok", False) else None
+    return control.build(
+        tuple(rows),
+        reading,
+        spend,
+        quota if quota is not None else control.QuotaGate(),
+        account_of=lambda slot: aliases.get(slot, "") if slot is not None else "",
+        now=at,
+        settings=cfg,
+        capacity_read_at=read_at,
+    )
+
+
+def _capacity_room_lines(room: Any) -> list[str]:
+    """The joined rows in columns, from :func:`control.row_cells` alone (no figure is
+    formatted here): name, account, spend today, memory, state. Then the helpers line and
+    the room's notes. Plain text, so the TUI and the human output share it."""
+    from . import control
+
+    if room is None:
+        return ["Sessions could not be read."]
+    cells = [control.row_cells(line, at=room.built_at) for line in room.sessions]
+    out: list[str] = []
+    if not cells:
+        out.append("No live Claude Code session.")
+    else:
+        heads = ("session", "account", "today", "memory", "state")
+        widths = [min(28, max(len(heads[i]), *(len(c[i]) for c in cells))) for i in range(4)]
+
+        def row(c: tuple[str, ...]) -> str:
+            name = c[0] if len(c[0]) <= widths[0] else c[0][: widths[0] - 1] + "…"
+            return (f"{name:<{widths[0]}}  {c[1]:<{widths[1]}}  {c[2]:>{widths[2]}}  "
+                    f"{c[3]:>{widths[3]}}  {c[4]}").rstrip()
+
+        out.append(row(heads))
+        out.extend(row(c) for c in cells)
+    helpers = control.helpers_line(room)
+    if helpers:
+        out.append(helpers)
+    out.extend(f"ℹ {note}" for note in room.notes)
+    return out
+
+
+def _print_capacity_room(room: Any) -> None:
+    """``Sessions · N`` and the joined rows (SPEC-CAPACITY 13.7)."""
+    from . import control
+
+    print(f"  {BOLD}{CYAN}{control.sessions_heading(room)}{RESET}")
+    for index, line in enumerate(_capacity_room_lines(room)):
+        dim = index == 0 and room is not None and room.sessions
+        print(f"    {DIM if dim or line.startswith('ℹ') else ''}{line}{RESET}")
+    print()
+
+
+def _capacity_sentence_colour(room: Any) -> str:
+    """The sentence's colour from the model's own tone (``control.sentence_tone``), so the
+    CLI, the menus and the Mac tab colour the same words the same way. No tone is the
+    terminal's own text colour: an empty string, and the line keeps its weight."""
+    from . import control
+
+    tone = control.sentence_tone(None if room is None else room.start)
+    return {"good": GREEN, "warn": GOLD, "crit": RED}.get(tone, "")
+
+
+def _capacity_headline(snap: Any) -> str:
+    """``+4 · swapping · 18.3 GB already in swap``: the token, the state word, the reason."""
+    from . import capacity
+
+    if snap is None or not getattr(snap, "ok", False):
+        return "not measured"
+    token = capacity.headroom_token(snap) or "headroom unknown"
+    parts = [token, capacity.STATE_WORDS.get(snap.state, str(snap.state))]
+    if snap.reason:
+        parts.append(str(snap.reason))
+    return " · ".join(parts)
+
+
+def _capacity_largest(snap: Any) -> tuple[str, str, int] | None:
+    """``(label, kind, footprint)`` of the largest holder among sessions, tools and other apps."""
+    from . import capacity
+
+    if snap is None or not getattr(snap, "ok", False):
+        return None
+    candidates: list[tuple[int, str, str]] = [(int(s.footprint), str(s.name), "session") for s in snap.sessions]
+    candidates += [
+        (int(t.footprint), str(t.label), "container VM" if t.kind == capacity.KIND_VM else "AI tool")
+        for t in snap.tools
+    ]
+    candidates += [(int(t.footprint), str(t.label), "app") for t in snap.other_apps]
+    if not candidates:
+        return None
+    footprint, label, kind = max(candidates, key=lambda c: c[0])
+    return label, kind, footprint
+
+
+def _cap_proc_json(line: Any) -> dict[str, Any] | None:
+    if line is None:
+        return None
+    return {
+        "pid": int(line.pid),
+        "start_us": int(line.start_us),
+        "label": str(line.label),
+        "footprint_bytes": int(line.footprint),
+        "cpu_pct": float(line.cpu_pct),
+        "owner": str(line.owner),
+    }
+
+
+def _cap_session_json(load: Any) -> dict[str, Any]:
+    return {
+        "pid": int(load.pid),
+        "start_us": int(load.start_us),
+        "name": str(load.name),
+        "status": str(load.status),
+        "headless": bool(load.headless),
+        "footprint_bytes": int(load.footprint),
+        "resident_bytes": int(load.resident),
+        "cpu_pct": float(load.cpu_pct),
+        "procs": int(load.procs),
+        "children": [_cap_proc_json(child) for child in load.children],
+        "growth_mb_min": load.growth_mb_min,
+    }
+
+
+def _cap_tool_json(group: Any) -> dict[str, Any]:
+    return {
+        "key": str(group.key),
+        "label": str(group.label),
+        "kind": str(group.kind),
+        "procs": int(group.procs),
+        "footprint_bytes": int(group.footprint),
+        "resident_bytes": int(group.resident),
+        "cpu_pct": float(group.cpu_pct),
+        "top": _cap_proc_json(group.top),
+    }
+
+
+def _cap_runaway_json(run: Any) -> dict[str, Any]:
+    return {
+        "pid": int(run.pid),
+        "start_us": int(run.start_us),
+        "label": str(run.label),
+        "owner": str(run.owner),
+        "rule": str(run.rule),
+        "footprint_bytes": int(run.footprint),
+        "growth_mb_min": float(run.growth_mb_min),
+        "cpu_pct": float(run.cpu_pct),
+    }
+
+
+def _cap_leftover_json(left: Any) -> dict[str, Any]:
+    """One leftover for JSON: the engine's label and evidence, never an argv or a path."""
+    doc = {
+        "token": str(left.token),
+        "pid": int(left.pid),
+        "start_us": int(left.start_us),
+        "label": str(left.label),
+        "class": str(left.klass),
+        "evidence": str(left.evidence),
+        "footprint_bytes": int(left.footprint),
+        "procs": int(left.procs),
+        "age_seconds": round(float(left.age_seconds), 1),
+        "session": str(left.session),
+        "stop_state": str(left.stop_state),
+    }
+    return {key: doc[key] for key in _CAPACITY_LEFTOVER_KEYS}
+
+
+def _cap_leftovers(snap: Any) -> tuple[Any, ...]:
+    """The snapshot's leftovers, or none when the pass did not read (an unread pass lists nothing)."""
+    if snap is None or not getattr(snap, "ok", False):
+        return ()
+    return tuple(getattr(snap, "leftovers", ()) or ())
+
+
+def _cap_leftover_word(left: Any) -> str:
+    from . import capacity
+
+    return capacity.LEFTOVER_WORDS.get(str(left.klass), str(left.klass))
+
+
+def _cap_leftover_why(left: Any) -> str:
+    """The class word and the evidence on one line, with the word said once: a listed one's
+    evidence already begins with it (``detached, 79 h``, not ``detached · detached, 79 h``)."""
+    word, evidence = _cap_leftover_word(left), str(getattr(left, "evidence", "") or "")
+    if not evidence:
+        return word
+    return evidence if evidence.startswith(word) else f"{word} · {evidence}"
+
+
+def _cap_machine_json(machine: Any) -> dict[str, Any]:
+    return {
+        "ram_total_bytes": int(machine.ram_total),
+        "wanted_bytes": int(machine.wanted),
+        "available_bytes": int(machine.available),
+        "swap_used_bytes": int(machine.swap_used),
+        "swap_total_bytes": int(machine.swap_total),
+        "swap_growth_10min_bytes": int(machine.swap_growth_10min),
+        "compressor_occupied_bytes": int(machine.compressor_occupied),
+        "compressor_stored_bytes": int(machine.compressor_stored),
+        "pressure": str(machine.pressure),
+        "cpu_busy_pct": machine.cpu_busy_pct,
+        "load1": float(machine.load1),
+        "load5": float(machine.load5),
+        "ncpu": int(machine.ncpu),
+        "thermal": str(machine.thermal),
+        "disk_free_bytes": int(machine.disk_free),
+        "disk_total_bytes": int(machine.disk_total),
+    }
+
+
+def _capacity_arithmetic(snap: Any, host: Any, settings: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The headroom figure taken apart, for ``bswap capacity why`` (SPEC 3.2).
+
+    ``available = free + purgeable + file-backed``; minus the reserve; divided by
+    the median interactive session; rounded down, never below 0. The parts come
+    from the host sample the engine itself used (``None`` when it was not
+    recorded). ``recomputed_headroom`` is this arithmetic redone here: when it
+    differs from the engine's figure for this reading (``headroom_now``, or
+    ``headroom`` from an engine that reports no separate reading) the output says
+    so instead of hiding it. ``headroom`` is the figure shown, the lowest reading
+    of the last ``HEADROOM_WINDOW_SECONDS`` (SPEC-CAPACITY 12.7), which this one
+    reading's arithmetic need not reach.
+    """
+    from . import capacity
+
+    if snap is None or not getattr(snap, "ok", False) or snap.machine is None:
+        return None
+    try:
+        reserve_gb = int(settings.get("capacity_reserve_gb", 4))
+    except (TypeError, ValueError):
+        reserve_gb = 4
+    reserve = reserve_gb * capacity.GIB
+    per_session = int(snap.per_session)
+    available = int(snap.machine.available)
+    room = available - reserve
+    measured = sum(1 for s in snap.sessions if not s.headless)
+    return {
+        "free_bytes": int(host.free) if host is not None else None,
+        "purgeable_bytes": int(host.purgeable) if host is not None else None,
+        "file_backed_bytes": int(host.file_backed) if host is not None else None,
+        "available_bytes": available,
+        "reserve_gb": reserve_gb,
+        "reserve_bytes": reserve,
+        "room_bytes": room,
+        "per_session_bytes": per_session,
+        "sessions_measured": measured,
+        "per_session_is_default": measured == 0,
+        "headroom": snap.headroom,
+        "headroom_now": getattr(snap, "headroom_now", None),
+        "recomputed_headroom": max(0, room // max(per_session, 1)),
+    }
+
+
+def _capacity_payload(
+    snap: Any,
+    host: Any,
+    settings: Mapping[str, Any],
+    extra_notes: Iterable[str] = (),
+    room: Any = None,
+) -> dict[str, Any]:
+    """``bswap capacity --json``: the keys of :data:`_CAPACITY_JSON_KEYS`, labels and names only.
+
+    With ``ok`` false every figure is ``null`` and every list empty: the default
+    per-session size and the ``calm`` state of an empty snapshot are not
+    measurements and are not printed as if they were.
+    """
+    from . import capacity
+
+    ok = bool(getattr(snap, "ok", False))
+    payload = {
+        "ok": ok,
+        "stale": bool(getattr(snap, "stale", False)),
+        "sampled_at": float(getattr(snap, "sampled_at", 0.0) or 0.0),
+        "token": capacity.headroom_token(snap),
+        "machine": _cap_machine_json(snap.machine) if ok and snap.machine is not None else None,
+        "headroom": snap.headroom if ok else None,
+        # This pass's own reading; "headroom" is the lowest of the last 180 s (SPEC-CAPACITY 12.7).
+        "headroom_now": getattr(snap, "headroom_now", None) if ok else None,
+        "per_session_bytes": int(snap.per_session) if ok else None,
+        "state": str(snap.state) if ok else None,
+        "states": [str(s) for s in snap.states] if ok else [],
+        "reason": str(snap.reason) if ok else "",
+        "sessions": [_cap_session_json(s) for s in snap.sessions] if ok else [],
+        "tools": [_cap_tool_json(t) for t in snap.tools] if ok else [],
+        "other_apps": [_cap_tool_json(t) for t in snap.other_apps] if ok else [],
+        "top_cpu": [_cap_proc_json(p) for p in snap.top_cpu] if ok else [],
+        # null, not []: a single sample cannot measure growth, and "none" would be a claim.
+        "runaways": [_cap_runaway_json(r) for r in snap.runaways] if ok and snap.runaways else None,
+        # null when the pass did not read: an empty list would say "none were found".
+        "leftovers": [_cap_leftover_json(left) for left in _cap_leftovers(snap)] if ok else None,
+        # The running panel's own footprint (the engine was told its pid); null when none runs.
+        "self_footprint_bytes": int(snap.self_footprint) if ok and snap.self_footprint else None,
+        "arithmetic": _capacity_arithmetic(snap, host, settings),
+        "notes": [str(n) for n in (getattr(snap, "notes", ()) or ())] + [str(n) for n in extra_notes],
+        # The model's own allow-list serializer; no field of it is built here.
+        "control": _control_json(room),
+    }
+    if ok and not snap.runaways:
+        payload["notes"].append(_CAPACITY_RUNAWAY_NOTE)
+    return {key: payload[key] for key in _CAPACITY_JSON_KEYS}
+
+
+def _control_json(room: Any) -> dict[str, Any]:
+    from . import control
+
+    return control.to_json(room)
+
+
+def _print_capacity_machine(snap: Any) -> None:
+    from . import capacity
+
+    m = snap.machine
+    if m is None:
+        return
+    print(f"  {BOLD}{CYAN}Machine{RESET}")
+    print(
+        f"    Memory wanted   {BOLD}{capacity.fmt_gb(m.wanted)}{RESET} of {capacity.fmt_gb(m.ram_total)} RAM"
+        f"  ·  {capacity.fmt_gb(m.available)} can be handed out now"
+    )
+    print(f"    {DIM}                (footprints: a compressed page counts at its size before compression){RESET}")
+    growth = f"  ·  {capacity.fmt_size(m.swap_growth_10min)} more in 10 min" if m.swap_growth_10min > 0 else ""
+    print(f"    Swap            {capacity.fmt_gb(m.swap_used)} of {capacity.fmt_gb(m.swap_total)} in use{growth}")
+    print(
+        f"    Compressor      {capacity.fmt_gb(m.compressor_occupied)} of RAM holding "
+        f"{capacity.fmt_gb(m.compressor_stored)}"
+    )
+    print(f"    Pressure        {m.pressure}")
+    busy = f"{m.cpu_busy_pct:.0f}% busy" if m.cpu_busy_pct is not None else "busy share not rated"
+    print(f"    CPU             {busy}  ·  load {m.load1:.1f} / {m.load5:.1f} on {m.ncpu} cores")
+    print(f"    Thermal         {m.thermal}")
+    if m.disk_total > 0:
+        print(f"    Disk            {capacity.fmt_gb(m.disk_free)} free of {capacity.fmt_gb(m.disk_total)}")
+    else:
+        print(f"    Disk            {DIM}not read{RESET}")
+    print()
+
+
+def _print_capacity_sessions(snap: Any) -> None:
+    from . import capacity
+
+    print(f"  {BOLD}{CYAN}Sessions by footprint ({len(snap.sessions)}){RESET}")
+    if not snap.sessions:
+        print(f"    {DIM}No live Claude Code session.{RESET}")
+    for load in snap.sessions:
+        status = f"  {load.status}" if load.status else ""
+        headless = f"  {DIM}headless (not a seat){RESET}" if load.headless else ""
+        print(
+            f"    {BOLD}{str(load.name)[:28]:<28}{RESET} {capacity.fmt_size(load.footprint):>8}"
+            f"  {load.procs} proc{'s' if load.procs != 1 else ''}  {load.cpu_pct:.0f}% CPU{status}{headless}"
+        )
+        for child in load.children:
+            print(f"      {DIM}└ {child.label} {capacity.fmt_size(child.footprint)}{RESET}")
+    print()
+
+
+def _print_capacity_groups(title: str, groups: Iterable[Any], empty: str) -> None:
+    from . import capacity
+
+    groups = list(groups)
+    print(f"  {BOLD}{CYAN}{title}{RESET}")
+    if not groups:
+        print(f"    {DIM}{empty}{RESET}")
+    for group in groups:
+        top = group.top
+        largest = (
+            f"  {DIM}largest: {top.label} {capacity.fmt_size(top.footprint)}{RESET}"
+            if top is not None and group.procs > 1
+            else ""
+        )
+        print(
+            f"    {BOLD}{str(group.label)[:28]:<28}{RESET} {capacity.fmt_size(group.footprint):>8}"
+            f"  {group.procs} proc{'s' if group.procs != 1 else ''}  {group.cpu_pct:.0f}% CPU{largest}"
+        )
+    print()
+
+
+def _print_capacity_busiest_and_runaways(snap: Any) -> None:
+    from . import capacity
+
+    print(f"  {BOLD}{CYAN}Busiest processes{RESET}")
+    if not snap.top_cpu:
+        print(f"    {DIM}Nothing above 1% CPU in this sample.{RESET}")
+    for line in snap.top_cpu:
+        owner = f"  {DIM}{line.owner}{RESET}" if line.owner else ""
+        print(f"    {str(line.label)[:28]:<28} {line.cpu_pct:>5.0f}% CPU  {capacity.fmt_size(line.footprint):>8}{owner}")
+    print()
+    print(f"  {BOLD}{CYAN}Runaways{RESET}")
+    if not snap.runaways:
+        # Never "None.": a single sample cannot see growth, and the word would be a claim.
+        print(f"    {DIM}Not measured here: growth needs minutes of history.{RESET}")
+        print(f"    {DIM}The running panel watches for it and notifies.{RESET}")
+    for run in snap.runaways:
+        print(
+            f"    {RED}⚠ {run.label}{RESET} ({run.owner or 'detached'})  {capacity.fmt_size(run.footprint)}"
+            f"  ·  rule {run.rule}  ·  {run.growth_mb_min:+.0f} MB/min  ·  {run.cpu_pct:.0f}% CPU"
+        )
+    print()
+
+
+def _print_capacity_notes(notes: Iterable[str]) -> None:
+    notes = [str(n) for n in notes]
+    if not notes:
+        return
+    print(f"  {BOLD}{CYAN}Notes{RESET}")
+    for note in notes:
+        print(f"    {GOLD}ℹ {note}{RESET}")
+    print()
+
+
+def _print_capacity_leftovers(leftovers: Iterable[Any]) -> None:
+    """The Leftovers group: one row per leftover (label, tree size, processes, class word,
+    evidence) and the token to stop it by. Labels and evidence are the engine's: never an
+    argv, a path or an environment value (trap 2.9)."""
+    from . import capacity
+
+    leftovers = list(leftovers)
+    print(f"  {BOLD}{CYAN}Leftovers ({len(leftovers)}){RESET}")
+    for left in leftovers:
+        procs_word = f"{left.procs} proc{'s' if left.procs != 1 else ''}"
+        print(
+            f"    {BOLD}{str(left.label)[:28]:<28}{RESET} {capacity.fmt_size(left.footprint):>8}  {procs_word}"
+            f"  {_cap_leftover_why(left)}"
+        )
+        print(f"      {DIM}bswap capacity stop {left.token}{RESET}")
+    print(f"    {DIM}ℹ {_CAPACITY_SINGLE_READING_NOTE[0].upper()}{_CAPACITY_SINGLE_READING_NOTE[1:]}.{RESET}")
+    print()
+
+
+def _print_capacity_why(snap: Any, arith: Mapping[str, Any] | None) -> None:
+    """The headroom figure line by line, so a person can redo the sum by hand."""
+    from . import capacity
+
+    if arith is None:
+        return
+
+    def size(value: int | None) -> str:
+        if value is None:
+            return "not recorded"
+        return capacity.fmt_size(value) if value >= 0 else "-" + capacity.fmt_size(-value)
+
+    print(f"  {BOLD}{CYAN}Why this number (SPEC-CAPACITY 3.2){RESET}")
+    print(f"    {'free (incl. speculative)':<26} {size(arith['free_bytes']):>12}")
+    print(f"    {'+ purgeable':<26} {size(arith['purgeable_bytes']):>12}")
+    print(f"    {'+ file-backed':<26} {size(arith['file_backed_bytes']):>12}")
+    print(f"    {'= available':<26} {size(arith['available_bytes']):>12}")
+    print(
+        f"    {'- reserve':<26} {size(arith['reserve_bytes']):>12}"
+        f"   {DIM}capacity_reserve_gb = {arith['reserve_gb']}{RESET}"
+    )
+    print(f"    {'= room':<26} {size(arith['room_bytes']):>12}")
+    basis = (
+        f"the default: no interactive session to measure"
+        if arith["per_session_is_default"]
+        else f"median of {arith['sessions_measured']} interactive session{'s' if arith['sessions_measured'] != 1 else ''}"
+    )
+    print(f"    {'/ per session':<26} {size(arith['per_session_bytes']):>12}   {DIM}{basis}{RESET}")
+    shown, now = arith["headroom"], arith.get("headroom_now")
+    reading = shown if now is None else now
+    print(
+        f"    {'= headroom':<26} {str(reading):>12}   "
+        f"{DIM}rounded down, never below 0{RESET}"
+    )
+    if arith["recomputed_headroom"] != reading:
+        print(
+            f"    {GOLD}ℹ these lines give {arith['recomputed_headroom']}; the engine reported "
+            f"{reading}{RESET}"
+        )
+    if now is not None and shown != now:
+        # SPEC-CAPACITY 12.7: the figure shown is the window's lowest, so it can sit below this sum.
+        print(
+            f"    {GOLD}ℹ the figure shown is {shown}: the lowest of the readings this command has; "
+            f"this reading alone gives {now}{RESET}"
+        )
+    print(
+        f"    {DIM}Inactive pages are not counted: most can only be freed by compressing or swapping them.{RESET}"
+    )
+    print()
+
+
+def _capacity_help() -> None:
+    keys = ", ".join(_CAPACITY_JSON_KEYS)
+    print(
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap capacity [sessions|tools|why] [--json]{RESET}  {DIM}(aliases: cap, machine){RESET}\n"
+        f"  {DIM}How full this Mac is, who holds the memory, and how many more Claude Code sessions fit.{RESET}\n"
+        f"  {DIM}(no subcommand)  the start-another sentence, headline, machine, sessions, sessions by{RESET}\n"
+        f"  {DIM}                 footprint, AI tools, other heavy apps, busiest processes, runaways and notes{RESET}\n"
+        f"  {DIM}sessions         every live Claude Code session as one row: name, account, spend today,{RESET}\n"
+        f"  {DIM}                 memory, state (a dash is a figure that was not read, never a zero); then{RESET}\n"
+        f"  {DIM}                 every session by the footprint of its process tree{RESET}\n"
+        f"  {DIM}tools            AI tools (desktop apps, Codex, Antigravity, local models, the container VM){RESET}\n"
+        f"  {DIM}                 and any other app tree above 1 GB{RESET}\n"
+        f"  {DIM}why              the headroom arithmetic line by line: available = free + purgeable +{RESET}\n"
+        f"  {DIM}                 file-backed; minus the reserve; divided by the median session; rounded down{RESET}\n"
+        f"  {DIM}--json / -j      ANSI-free JSON with the stable keys: {keys}.{RESET}\n"
+        f"  {DIM}                 Sizes are bytes; a process is a label and a place, never an argv or a path.{RESET}\n"
+        f"  {DIM}                 With \"ok\": false every figure is null and the notes say why.{RESET}\n"
+        f"  {DIM}                 \"runaways\" is null: a single sample cannot measure growth; the running{RESET}\n"
+        f"  {DIM}                 panel watches for it. \"self_footprint_bytes\" is the running panel's own{RESET}\n"
+        f"  {DIM}                 footprint, null when no panel runs.{RESET}\n"
+        f"  {DIM}                 \"headroom\" is the figure shown and \"headroom_now\" this reading's own. Here they{RESET}\n"
+        f"  {DIM}                 are the same: one command has no history. The running panel shows the{RESET}\n"
+        f"  {DIM}                 lowest reading of its last 3 minutes, which can be lower.{RESET}\n"
+        f"  {DIM}                 \"leftovers\" lists every leftover with the keys:{RESET}\n"
+        f"  {DIM}                 {', '.join(_CAPACITY_LEFTOVER_KEYS)};{RESET}\n"
+        f"  {DIM}                 \"class\" is likely, big or listed (never proven here), \"footprint_bytes\" is its{RESET}\n"
+        f"  {DIM}                 whole tree; null when the pass did not read.{RESET}\n"
+        f"  {DIM}                 \"control\" is the control room (schema bswap.control/1): start_another (verdict{RESET}\n"
+        f"  {DIM}                 yes, tight, no or unknown, the number, the reasons, the sentence) and one entry{RESET}\n"
+        f"  {DIM}                 per session. Accounts' quota is not read here, so its half is unknown.{RESET}\n"
+        f"  {DIM}Samples once in this process (about half a second); reads today's spend from the panel's{RESET}\n"
+        f"  {DIM}attribution.json and writes nothing.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap capacity orphans [--json]{RESET}  {DIM}(alias: leftovers){RESET}\n"
+        f"  {DIM}Every developer process nobody is waiting for any more, with its token, label, class,{RESET}\n"
+        f"  {DIM}evidence, tree size and number of processes. --json prints {', '.join(_CAPACITY_ORPHANS_JSON_KEYS)}.{RESET}\n"
+        f"  {DIM}One reading cannot know a leftover came from an ended session (the running panel can),{RESET}\n"
+        f"  {DIM}so nothing here is called proven.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap capacity stop <token> [--force] [--yes]{RESET}\n"
+        f"  {DIM}Stop one leftover by the token `bswap capacity orphans` prints (<pid>.<start>; a bare pid{RESET}\n"
+        f"  {DIM}is refused). Reads it again, says what it is and why, asks [y/N] on a terminal, and wakes{RESET}\n"
+        f"  {DIM}the panel after a stop. Stop asks it to quit and forces nothing; --force ends it and its{RESET}\n"
+        f"  {DIM}children at once, and unsaved work in them is lost. With no terminal, --yes is required.{RESET}\n"
+        f"  {DIM}Exit 0 only when the signal was sent; 1 when refused or declined; 2 on a usage error.{RESET}"
+    )
+
+
+def _cmd_capacity(args: list[str]) -> int:
+    """``bswap capacity``: machine headroom and the live AI fleet (SPEC-CAPACITY.md, phase 0),
+    and the Stop slice's ``orphans`` and ``stop`` (section 12.6)."""
+    action = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
+    if action is not None and args[action].lower() in _CAPACITY_ACTION_SUBCOMMANDS:
+        rest = args[:action] + args[action + 1 :]
+        if args[action].lower() == "stop":
+            return _cmd_capacity_stop(rest)
+        return _cmd_capacity_orphans(rest)
+
+    if any(a in {"-h", "--help", "help"} for a in args):
+        _capacity_help()
+        return 0
+
+    as_json = False
+    sub = ""
+    for arg in args:
+        low = arg.lower()
+        if arg in {"--json", "-j"}:
+            as_json = True
+        elif not sub and low in _CAPACITY_SUBCOMMANDS:
+            sub = low
+        else:
+            hint = ""
+            if not arg.startswith("-"):
+                close = difflib.get_close_matches(low, _CAPACITY_SUBCOMMANDS + _CAPACITY_ACTION_SUBCOMMANDS, n=1, cutoff=0.72)
+                if close:
+                    hint = f" Did you mean `bswap capacity {close[0]}`?"
+            print(
+                f"{RED}Unknown option for `bswap capacity`: {arg!r}.{hint} "
+                f"Usage: bswap capacity [sessions|tools|why|orphans|stop <token>] [--json]{RESET}",
+                file=sys.stderr,
+            )
+            return 2
+
+    settings = _capacity_settings()
+    rows = _capacity_live_fleet_rows()
+    snap, host = _capacity_sample(rows, settings)
+    room = _capacity_control_room(snap, rows, settings)
+    extra_notes: list[str] = []
+    if not bool(settings.get("capacity_enabled", True)):
+        extra_notes.append(
+            "capacity_enabled is false: the panel does not sample; this command sampled once because you asked"
+        )
+
+    if as_json:
+        print(json.dumps(_capacity_payload(snap, host, settings, extra_notes, room), indent=2))
+        return 0
+
+    from . import capacity
+
+    print(f"{BOLD}{ORANGE}━━━ CAPACITY · THIS MAC ━━━{RESET}\n")
+    # SPEC-CAPACITY 13.7: the command opens with the model's start-another sentence.
+    print(f"  {BOLD}{_capacity_sentence_colour(room)}{room.start.sentence}{RESET}")
+    print()
+    if not getattr(snap, "ok", False):
+        print(f"  {GOLD}Not measured.{RESET}")
+        print()
+        if sub in ("", "sessions"):
+            # The sessions keep everything but memory (SPEC-CAPACITY 13.5).
+            _print_capacity_room(room)
+        _print_capacity_notes([*(getattr(snap, "notes", ()) or ()), *extra_notes])
+        return 0
+
+    severity = capacity.STATE_SEVERITY.get(snap.state, "ok")
+    colour = RED if severity == "crit" else (GOLD if severity == "warn" else GREEN)
+    # The engine's sentence already says what the figure means ("room for 8 more sessions of
+    # about 499 MB"); it is the one owner of those words, so nothing is added to it here.
+    print(f"  {BOLD}{colour}{_capacity_headline(snap)}{RESET}")
+    print()
+
+    if sub == "why":
+        _print_capacity_why(snap, _capacity_arithmetic(snap, host, settings))
+    elif sub == "sessions":
+        _print_capacity_room(room)
+        _print_capacity_sessions(snap)
+    elif sub == "tools":
+        _print_capacity_groups("AI tools", snap.tools, "No AI tool running.")
+        _print_capacity_groups("Other heavy apps (1 GB or more)", snap.other_apps, "None.")
+    else:
+        _print_capacity_machine(snap)
+        _print_capacity_room(room)
+        _print_capacity_sessions(snap)
+        _print_capacity_groups("AI tools", snap.tools, "No AI tool running.")
+        _print_capacity_groups("Other heavy apps (1 GB or more)", snap.other_apps, "None.")
+        _print_capacity_busiest_and_runaways(snap)
+        if _cap_leftovers(snap):
+            _print_capacity_leftovers(_cap_leftovers(snap))
+    _print_capacity_notes([*snap.notes, *extra_notes])
+    return 0
+
+
+def _cmd_capacity_orphans(args: list[str]) -> int:
+    """``bswap capacity orphans`` (alias ``leftovers``): every leftover of one reading, with the
+    token ``bswap capacity stop`` takes (SPEC-CAPACITY 12.6).
+
+    One quick pass: a leftover needs no CPU share. One pass also means no session root can
+    be seen to disappear, so no row is ever *proven* here; the output says so once."""
+    as_json = False
+    for arg in args:
+        if arg in {"-h", "--help", "help"}:
+            _capacity_help()
+            return 0
+        if arg in {"--json", "-j"}:
+            as_json = True
+            continue
+        print(
+            f"{RED}Unknown option for `bswap capacity orphans`: {arg!r}. "
+            f"Usage: bswap capacity orphans [--json]{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+
+    settings = _capacity_settings()
+    snap, _host = _capacity_sample(None, settings, quick=True)
+    ok = bool(getattr(snap, "ok", False))
+    leftovers = _cap_leftovers(snap)
+    notes = [str(n) for n in (getattr(snap, "notes", ()) or ())]
+    if as_json:
+        payload = {
+            "ok": ok,
+            "sampled_at": float(getattr(snap, "sampled_at", 0.0) or 0.0),
+            # null, not []: an unread pass found nothing, which is not "none".
+            "leftovers": [_cap_leftover_json(left) for left in leftovers] if ok else None,
+            "notes": notes + ([_CAPACITY_SINGLE_READING_NOTE] if ok else []),
+        }
+        print(json.dumps({key: payload[key] for key in _CAPACITY_ORPHANS_JSON_KEYS}, indent=2))
+        return 0
+
+    print(f"{BOLD}{ORANGE}━━━ CAPACITY · LEFTOVERS ━━━{RESET}\n")
+    if not ok:
+        print(f"  {GOLD}Not measured.{RESET}")
+        print()
+        _print_capacity_notes(notes)
+        return 0
+    if not leftovers:
+        print(f"  {GREEN}No leftover developer process in this reading.{RESET}")
+        print(f"  {DIM}ℹ {_CAPACITY_SINGLE_READING_NOTE[0].upper()}{_CAPACITY_SINGLE_READING_NOTE[1:]}.{RESET}")
+        print()
+    else:
+        _print_capacity_leftovers(leftovers)
+    _print_capacity_notes(notes)
+    return 0
+
+
+def _capacity_default_waker() -> None:
+    """Wake the running panel so its Capacity rows redraw now; a no-op under the test flag."""
+    _notify_panel_wake(("capacity",))
+
+
+def _capacity_ask(prompt: str) -> str:
+    return input(prompt)
+
+
+def _capacity_stdin_is_terminal() -> bool:
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _cmd_capacity_stop(
+    args: list[str],
+    *,
+    table: Any = None,
+    killer: Callable[[int, int], None] | None = None,
+    ask: Callable[[str], str] | None = None,
+    is_terminal: Callable[[], bool] | None = None,
+    waker: Callable[[], Any] | None = None,
+) -> int:
+    """``bswap capacity stop <token> [--force] [--yes]`` (SPEC-CAPACITY 4.10, 12.6).
+
+    A token is ``<pid>.<start in microseconds>`` from ``bswap capacity orphans``; a bare pid is
+    a usage error, because a pid alone may belong to another process by now (trap 2.2). The
+    command builds its own engine, takes one sample with the fleet's rows (so a live
+    session's root is known and refused), judges the identity, says what it is and why, asks,
+    and only then calls :func:`capacity_stop.stop` or :func:`capacity_stop.force_stop`, which
+    judge again at the moment they signal. Exit 0 only when the signal was sent.
+
+    The keyword arguments are seams for tests and default to the real thing: ``table`` (the
+    live process table), ``killer`` (``None`` lets :mod:`capacity_stop` choose, which signals
+    nothing under ``CC_USAGE_WIDGET_NO_REVEAL``), ``ask`` (``input``), ``is_terminal``
+    (whether stdin is a terminal) and ``waker`` (the ``capacity`` wake of the running panel).
+    """
+    from . import capacity, capacity_stop
+
+    force = yes = False
+    tokens: list[str] = []
+    for arg in args:
+        if arg in {"-h", "--help", "help"}:
+            _capacity_help()
+            return 0
+        if arg in {"--force", "-f"}:
+            force = True
+        elif arg in {"--yes", "-y"}:
+            yes = True
+        elif arg.startswith("-") and not arg[1:2].isdigit():
+            print(
+                f"{RED}Unknown option for `bswap capacity stop`: {arg!r}. "
+                f"Usage: bswap capacity stop <token> [--force] [--yes]{RESET}",
+                file=sys.stderr,
+            )
+            return 2
+        else:
+            tokens.append(arg)
+    usage_hint = "Take the token from `bswap capacity orphans` (it reads <pid>.<start>)."
+    if len(tokens) != 1:
+        print(
+            f"{RED}`bswap capacity stop` takes one token. {usage_hint}{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+    ident = capacity_stop.parse_token(tokens[0])
+    if ident is None:
+        print(
+            f"{RED}{tokens[0]!r} is not a token: a process number alone may belong to another "
+            f"process by now. {usage_hint}{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+    pid, start_us = ident
+    token = capacity_stop.format_token(pid, start_us)
+
+    if table is None:
+        if not _capacity_live_reads_allowed():
+            print(
+                f"{GOLD}Nothing was stopped: process readings are not taken under CC_USAGE_WIDGET_NO_REVEAL.{RESET}",
+                file=sys.stderr,
+            )
+            return 1
+        table = capacity.default_table()
+        if table is None:
+            print(f"{GOLD}Nothing was stopped: process readings are not available on this system.{RESET}", file=sys.stderr)
+            return 1
+    try:
+        panel_pid, _stale = _probe_lock_pid()
+    except Exception:
+        panel_pid = None
+    try:
+        engine = capacity.CapacityEngine(table, self_pid=int(panel_pid) if panel_pid else 0)
+        engine.sample(_capacity_fleet_rows(), _capacity_settings())
+        verdict = engine.judge(pid, start_us)
+    except Exception as exc:
+        # The type only: an exception's message could carry a path.
+        print(f"{GOLD}Nothing was stopped: the reading failed ({type(exc).__name__}).{RESET}", file=sys.stderr)
+        return 1
+
+    if not verdict.stoppable:
+        print(
+            f"{RED}✗ {verdict.label or token}: {capacity_stop.refusal_sentence(verdict.refusal)}{RESET}",
+            file=sys.stderr,
+        )
+        return 1
+
+    count = len(verdict.members) or 1
+    print(f"{BOLD}{'Force stop' if force else 'Stop'} {verdict.label}{RESET}  {DIM}({token}){RESET}")
+    print(f"  Why:   {_cap_leftover_why(verdict)}")
+    print(f"  Size:  {capacity.fmt_size(verdict.footprint)} in {count} process{'es' if count != 1 else ''}")
+    if force:
+        print(f"  {GOLD}Force stop ends it and its children at once. Unsaved work in them is lost.{RESET}")
+    else:
+        print(f"  {DIM}Stop asks it to quit and forces nothing; its children are left to it.{RESET}")
+
+    if not yes:
+        terminal = (is_terminal or _capacity_stdin_is_terminal)()
+        if not terminal:
+            print(
+                f"{GOLD}Nothing was stopped: there is no terminal to ask on. "
+                f"Run it again with --yes to {'force stop' if force else 'stop'} it without asking.{RESET}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            answer = (ask or _capacity_ask)(f"{'Force stop' if force else 'Stop'} it? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if str(answer or "").strip().lower() not in {"y", "yes"}:
+            print("Nothing was stopped.")
+            return 1
+
+    if force:
+        result = capacity_stop.force_stop(pid, start_us, judge=engine.judge, identity=engine.identity, killer=killer)
+    else:
+        result = capacity_stop.stop(pid, start_us, judge=engine.judge, killer=killer)
+
+    label = result.label or verdict.label or token
+    if result.outcome == capacity_stop.OUTCOME_REFUSED:
+        print(f"{RED}✗ {label}: {capacity_stop.refusal_sentence(result.refusal)}{RESET}", file=sys.stderr)
+        return 1
+    if result.outcome != capacity_stop.OUTCOME_SENT:
+        print(f"{GOLD}{label}: {result.message}{RESET}", file=sys.stderr)
+        return 1
+    extra = f" ({len(result.signalled)} signalled, {len(result.skipped)} already gone)" if force and result.skipped else ""
+    print(f"{GREEN}✓ {label}: {result.message}{extra}{RESET}")
+    try:
+        (waker or _capacity_default_waker)()
+    except Exception:
+        pass  # best effort: the panel redraws on its own next pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Worktrees (SPEC-CAPACITY.md section 14): `bswap worktrees`, `why`, `trash`, and the doctor's
+# line. Everything here goes through the engine's public names (:mod:`worktrees`) and the
+# move's (:mod:`worktrees_trash`). What is printed names a worktree by its repository's folder
+# name, its own folder name and its token: never a path, a branch name or a file name (14.2).
+# A full read took 242 s on a busy Mac (probe of 4 Dec 2026), so a plain run reads for a
+# bounded time and says plainly when it stopped early.
+# ---------------------------------------------------------------------------
+
+_WORKTREES_SCHEMA = "bswap.worktrees/1"
+
+_WORKTREES_WAIT_S: float = 20.0
+"""How long ``bswap worktrees`` reads by default before it prints what it has."""
+
+_WORKTREES_ALL_CAP_S: float = 3600.0
+"""``--all`` reads to the end; this backstop only ends a read that never finishes."""
+
+_WORKTREES_PROGRESS_S: float = 5.0
+"""``--all`` writes a progress line on stderr this often."""
+
+_WORKTREES_SUBCOMMANDS: tuple[str, ...] = ("why", "trash")
+
+_WORKTREES_JSON_KEYS: tuple[str, ...] = (
+    "schema",
+    "ok",
+    "read_at",
+    "partial",
+    "repos",
+    "repos_holding",
+    "sources",
+    "total",
+    "counts",
+    "rows",
+    "notes",
+)
+"""The top-level keys of ``bswap worktrees --json`` (schema ``bswap.worktrees/1``), in order."""
+
+_WORKTREES_ROW_KEYS: tuple[str, ...] = (
+    "token",
+    "repo",
+    "name",
+    "maker",
+    "state",
+    "evidence",
+    "age_seconds",
+    "size_min",
+    "size_partial",
+    "offered",
+    "refusal",
+)
+"""The keys of one row of ``bswap worktrees --json``. No path and no branch name: a row is the
+repository's folder name, the worktree's own folder name and its token."""
+
+_WORKTREES_AT_RISK: tuple[str, ...] = ("only_here", "changes", "unmerged")
+"""What could be lost, in the order the view leads with (SPEC 14.8)."""
+
+_WORKTREES_STATE_WORDS: dict[str, str] = {
+    "in_use": "in use",
+    "leased": "kept by the app",
+    "locked": "locked",
+    "recent": "changed in the last 2 hours",
+    "changes": "uncommitted changes",
+    "only_here": "commits only this folder holds",
+    "unmerged": "commits not in main",
+    "merged": "merged, kept",
+    "gone": "folder gone",
+    "unknown": "could not be read",
+}
+
+_WORKTREES_MAKER_WORDS: dict[str, str] = {
+    "claude_code": "Claude Code",
+    "codex": "Codex",
+    "app": "the app",
+    "unknown": "you, or unknown",
+}
+"""Who made it, as SPEC 14.3 words it; never guessed."""
+
+_WORKTREES_SOURCE_WORDS: dict[str, str] = {
+    "sessions": "live sessions' folders",
+    "processes": "your processes' folders",
+    "codex": "Codex's worktree folder",
+    "root": "the worktree_root folder",
+    "app": "the desktop app's list",
+}
+
+_WORKTREES_RULE_WORDS: dict[str, str] = {
+    "registered": "a registered worktree, not the main checkout: a real folder whose .git points back to its own record",
+    "maker": "made by Claude Code (it sits in the repository's .claude/worktrees folder)",
+    "unlocked": "not locked, and not kept by the app for a session",
+    "status_clean": "git status is clean: no uncommitted or untracked file",
+    "merged": "its commit is already in the default branch (as of the last fetch)",
+    "ignored_caches": "every ignored file is a cache that can be rebuilt (node_modules, .next and the like)",
+    "not_nested": "nothing else lives inside it: no other worktree, repository or mounted disk",
+    "no_process": "no process of yours works inside it",
+    "untouched": "nothing in it, or in git's record of it, changed in the last 2 hours",
+    "same_volume": "it is on the same disk as the Trash it would go to",
+}
+"""One line per rule of SPEC 14.4, in the order of ``worktrees.TRASH_RULES``."""
+
+_WORKTREES_OUTCOME_WORDS: dict[Any, str] = {True: "held", False: "did not hold", None: "could not be read"}
+
+_WORKTREES_TOKEN_RE = re.compile(r"wt:[0-9a-f]{10}")
+"""The shape of a token (``worktrees.token_for``), checked before anything is read."""
+
+_WORKTREES_TOKEN_HINT = "Take the token from `bswap worktrees` (it reads wt: and ten letters or digits)."
+
+_WORKTREES_NO_REVEAL_NOTE = "worktrees are not read under CC_USAGE_WIDGET_NO_REVEAL"
+
+_WORKTREES_COSTS: tuple[str, ...] = (
+    "Its branch stays reserved: git still lists this worktree, so that branch cannot be checked out "
+    "anywhere else until git's record of it is pruned.",
+    "Putting it back works only until something prunes that record (git worktree prune, or a tool "
+    "that runs it); after that the folder would no longer be a worktree.",
+)
+"""The two costs of a move, in plain words (SPEC 14.5)."""
+
+_WORKTREES_NOTHING_DELETED = (
+    "Nothing is deleted: the folder goes to the Trash, and git's record and the branch are left alone."
+)
+
+
+def _worktrees_settings() -> dict[str, Any]:
+    """The settings, with the two worktree keys read by name and their defaults when absent."""
+    cfg = _capacity_settings()
+    cfg.setdefault("worktrees_enabled", True)
+    cfg.setdefault("worktree_root", "")
+    return cfg
+
+
+def _worktrees_root(settings: Mapping[str, Any]) -> str:
+    """``worktree_root`` as an absolute folder, or empty, by the setting's own rule
+    (:func:`contracts.normalize_worktree_root`): a second, hand-written copy of that rule
+    would drift from it, and a value the settings store refuses must not be walked here."""
+    from .contracts import normalize_worktree_root
+
+    return normalize_worktree_root(settings.get("worktree_root", ""))
+
+
+def _worktrees_engine() -> Any:
+    """The real engine, discovered over the live sources: the fleet rows' session folders, the
+    folder of every process of the user, ``~/.codex/worktrees`` and ``worktree_root``.
+
+    ``None`` under ``CC_USAGE_WIDGET_NO_REVEAL``: a test never reads this Mac's repositories.
+    The flag ``BELKINS_TEST_CAPACITY`` does not open this gate (a full read takes minutes)."""
+    from . import procs, worktrees
+
+    if os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") == "1":
+        return None
+    settings = _worktrees_settings()
+    table = procs.default_table()
+    session_dirs = _worktrees_session_dirs()
+    process_dirs: list[str | None] = []
+    if table is not None:
+        try:
+            for pid in table.pids():
+                process_dirs.append(table.cwd(pid))
+        except Exception:
+            pass  # a table that fails mid-read leaves the folders found so far
+    engine = worktrees.WorktreeEngine(table=table, root=_worktrees_root(settings))
+    engine.discover(session_dirs, process_dirs)
+    return engine
+
+
+def _worktrees_session_dirs() -> list[str | None]:
+    """The working folders of the live sessions, read now."""
+    return [getattr(row, "cwd", None) for row in _capacity_fleet_rows()]
+
+
+def _worktrees_open(engine_factory: Callable[[], Any] | None) -> tuple[Any, str]:
+    """``(engine, note)``: the engine, or ``None`` and the reason in plain words. Never raises:
+    an exception's text could carry a path, so only its type is kept."""
+    try:
+        engine = (engine_factory or _worktrees_engine)()
+    except Exception as exc:
+        return None, f"the worktrees could not be searched ({type(exc).__name__})"
+    if engine is None:
+        return None, _WORKTREES_NO_REVEAL_NOTE
+    return engine, ""
+
+
+def _worktrees_unread(snap: Any) -> int:
+    from . import worktrees
+
+    return sum(1 for item in getattr(snap, "items", ()) if item.evidence == worktrees.EVIDENCE_NOT_READ)
+
+
+def _worktrees_read(
+    engine: Any,
+    wait: float | None,
+    *,
+    progress: Callable[[str], None] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> tuple[Any, float]:
+    """Read in the engine's own slices until the read is complete or *wait* seconds pass
+    (``None``: to the end). Returns ``(the last snapshot, seconds spent)``. Each slice is at
+    most the engine's slice (2 s), so a run stops close to *wait*; a slice that a short wait
+    cuts leaves its rows ``not read yet``, never guessed."""
+    from . import worktrees
+
+    start = monotonic()
+    limit = _WORKTREES_ALL_CAP_S if wait is None else max(0.0, float(wait))
+    last_note = start
+    while True:
+        spent = monotonic() - start
+        budget = min(worktrees.SLICE_SECONDS, max(0.0, limit - spent))
+        snap = engine.read_slice(budget)
+        spent = monotonic() - start
+        if not getattr(snap, "ok", False) or not getattr(snap, "partial", False) or spent >= limit:
+            return snap, spent
+        if progress is not None and monotonic() - last_note >= _WORKTREES_PROGRESS_S:
+            last_note = monotonic()
+            total = len(getattr(snap, "items", ()))
+            progress(f"worktrees: {total - _worktrees_unread(snap)} of {total} read, {spent:.0f} s so far")
+
+
+def _wt_age(seconds: float | None) -> str:
+    """``34 min``, ``5 h``, ``12 d``; a dash when the age could not be read (never a zero)."""
+    if seconds is None:
+        return "—"
+    value = max(0.0, float(seconds))
+    if value < 3600:
+        return f"{int(value // 60)} min"
+    if value < 48 * 3600:
+        return f"{int(value // 3600)} h"
+    return f"{int(value // 86400)} d"
+
+
+def _wt_oldest(items: Iterable[Any]) -> float | None:
+    ages = [float(i.age_seconds) for i in items if i.age_seconds is not None]
+    return max(ages) if ages else None
+
+
+def _wt_size_words(items: Iterable[Any]) -> str:
+    """SPEC 14.7's words for the offered folders: ``at least X in these folders, released when
+    you empty the Trash, possibly less``; ``(partial)`` when a walk or a size did not finish."""
+    from . import capacity
+
+    items = list(items)
+    known = [int(i.size_min) for i in items if i.size_min is not None]
+    if not known:
+        return "size not read"
+    partial = any(i.size_partial for i in items) or len(known) < len(items)
+    text = f"at least {capacity.fmt_size(sum(known))} in these folders, released when you empty the Trash, possibly less"
+    return text + (" (partial)" if partial else "")
+
+
+def _wt_row_json(item: Any) -> dict[str, Any]:
+    row = {
+        "token": str(item.token),
+        "repo": str(item.repo),
+        "name": str(item.name),
+        "maker": str(item.maker),
+        "state": str(item.state),
+        "evidence": str(item.evidence),
+        "age_seconds": None if item.age_seconds is None else round(float(item.age_seconds), 1),
+        "size_min": None if item.size_min is None else int(item.size_min),
+        "size_partial": bool(item.size_partial),
+        "offered": bool(item.offered),
+        "refusal": str(item.refusal or ""),
+    }
+    return {key: row[key] for key in _WORKTREES_ROW_KEYS}
+
+
+def _worktrees_payload(snap: Any, notes: Iterable[str]) -> dict[str, Any]:
+    from . import worktrees
+
+    ok = bool(getattr(snap, "ok", False)) if snap is not None else False
+    items = tuple(getattr(snap, "items", ()) or ()) if ok else ()
+    payload = {
+        "schema": _WORKTREES_SCHEMA,
+        "ok": ok,
+        "read_at": float(getattr(snap, "read_at", 0.0) or 0.0) if snap is not None else None,
+        "partial": bool(getattr(snap, "partial", False)) if ok else None,
+        "repos": int(snap.repos) if ok else None,
+        "repos_holding": int(getattr(snap, "repos_holding", 0) or 0) if ok else None,
+        "sources": [str(s) for s in snap.sources] if ok else [],
+        "total": len(items) if ok else None,
+        # Every state, zeros included, so a reader can tell "none" from "not a state"; null when
+        # nothing was read, since a count of an unread view would be a claim.
+        "counts": {state: sum(1 for i in items if i.state == state) for state in worktrees.WORKTREE_STATES} if ok else None,
+        "rows": [_wt_row_json(i) for i in items] if ok else None,
+        "notes": [str(n) for n in notes],
+    }
+    return {key: payload[key] for key in _WORKTREES_JSON_KEYS}
+
+
+def _wt_name(item: Any) -> str:
+    return f"{item.repo} / {item.name}"
+
+
+def _print_wt_rows(items: Iterable[Any], *, offered: bool = False) -> None:
+    from . import capacity, worktrees_trash
+
+    for item in items:
+        maker = _WORKTREES_MAKER_WORDS.get(item.maker, _WORKTREES_MAKER_WORDS["unknown"])
+        print(f"      {BOLD}{_wt_name(item)[:44]:<44}{RESET} {maker:<16} {item.evidence}  {DIM}{_wt_age(item.age_seconds)}{RESET}")
+        if offered:
+            size = (
+                f"at least {capacity.fmt_size(item.size_min)}{' (partial)' if item.size_partial else ''}"
+                if item.size_min is not None
+                else "size not read"
+            )
+            print(f"        {DIM}{size} · bswap worktrees trash {item.token}{RESET}")
+        elif item.state == "merged" and item.refusal:
+            print(f"        {DIM}kept: {worktrees_trash.refusal_sentence(item.refusal)} · {item.token}{RESET}")
+        elif item.state == "merged" and item.maker != "claude_code":
+            # Rule 2 is read from where it lives, so it is known without a judge (SPEC 14.4).
+            print(f"        {DIM}kept: {worktrees_trash.refusal_sentence('maker')} · {item.token}{RESET}")
+        elif item.state == "merged":
+            print(f"        {DIM}not judged yet: `bswap worktrees why {item.token}` · {item.token}{RESET}")
+        else:
+            print(f"        {DIM}{item.token}{RESET}")
+
+
+def _worktrees_help() -> None:
+    from . import worktrees
+
+    print(
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees [--json] [--wait SECONDS] [--all]{RESET}\n"
+        f"  {DIM}Every git worktree the panel can find, by what could be lost first. It looks in the folders of{RESET}\n"
+        f"  {DIM}live sessions and of every process of yours, in Codex's worktree folder and in the folder the{RESET}\n"
+        f"  {DIM}worktree_root setting names; a repository none of these lead to is not counted.{RESET}\n"
+        f"  {DIM}It reads for {_WORKTREES_WAIT_S:.0f} s and prints what it has, saying when the read is partial.{RESET}\n"
+        f"  {DIM}--wait SECONDS  read for this long instead{RESET}\n"
+        f"  {DIM}--all           read to the end (minutes on a busy Mac), with a progress line on stderr{RESET}\n"
+        f"  {DIM}--json / -j     schema {_WORKTREES_SCHEMA}: {', '.join(_WORKTREES_JSON_KEYS)};{RESET}\n"
+        f"  {DIM}                \"counts\" has every state ({', '.join(worktrees.WORKTREE_STATES)}),{RESET}\n"
+        f"  {DIM}                each row has {', '.join(_WORKTREES_ROW_KEYS)}.{RESET}\n"
+        f"  {DIM}                No path and no branch name. With \"ok\": false the counts and rows are null.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees why <token>{RESET}\n"
+        f"  {DIM}Every rule for the Trash, in order, with its outcome for that folder now (held, did not hold,{RESET}\n"
+        f"  {DIM}could not be read), and why it is kept.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees trash <token>{RESET}\n"
+        f"  {DIM}Moves one folder that every rule allows to the Trash, after saying what it is, why it may go and{RESET}\n"
+        f"  {DIM}what it costs, and asking [y/N] on a terminal. There is no --yes: with no terminal nothing moves.{RESET}\n"
+        f"  {DIM}Nothing is deleted and git's record is left alone. Exit 0 only when the folder moved.{RESET}"
+    )
+
+
+def _wt_usage_error(message: str) -> int:
+    print(f"{RED}{message}{RESET}", file=sys.stderr)
+    return 2
+
+
+def _cmd_worktrees(
+    args: list[str],
+    *,
+    engine_factory: Callable[[], Any] | None = None,
+    trasher: Callable[[str], str] | None = None,
+    ask: Callable[[str], str] | None = None,
+    is_terminal: Callable[[], bool] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    sessions_now: Callable[[], Iterable[str | None]] | None = None,
+) -> int:
+    """``bswap worktrees [--json] [--wait SECONDS] [--all]``, ``why <token>``, ``trash <token>``
+    (SPEC-CAPACITY 14.8).
+
+    The keyword arguments are seams that default to the real thing, so a test reaches neither a
+    real repository nor the real Trash: ``engine_factory`` returns a discovered
+    :class:`worktrees.WorktreeEngine` (``None`` for "not read"), ``trasher`` is handed to
+    :func:`worktrees_trash.trash` (``None`` lets it choose, which moves nothing under
+    ``CC_USAGE_WIDGET_NO_REVEAL``), ``ask`` reads the answer and ``is_terminal`` says whether
+    stdin is a terminal; ``monotonic`` paces the bounded read."""
+    action = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
+    if action is not None and args[action].lower() in _WORKTREES_SUBCOMMANDS:
+        rest = args[:action] + args[action + 1 :]
+        if args[action].lower() == "why":
+            return _cmd_worktrees_why(rest, engine_factory=engine_factory)
+        return _cmd_worktrees_trash(
+            rest, engine_factory=engine_factory, trasher=trasher, ask=ask, is_terminal=is_terminal, sessions_now=sessions_now
+        )
+
+    as_json = read_all = False
+    wait = _WORKTREES_WAIT_S
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        low = arg.lower()
+        if arg in {"-h", "--help", "help"}:
+            _worktrees_help()
+            return 0
+        if arg in {"--json", "-j"}:
+            as_json = True
+        elif arg == "--all":
+            read_all = True
+        elif arg == "--wait" or arg.startswith("--wait="):
+            value = arg.split("=", 1)[1] if "=" in arg else (args[i + 1] if i + 1 < len(args) else "")
+            if "=" not in arg:
+                i += 1
+            try:
+                wait = float(value)
+            except ValueError:
+                wait = -1.0
+            if not 0 <= wait <= _WORKTREES_ALL_CAP_S:
+                return _wt_usage_error(
+                    f"`--wait` takes a number of seconds from 0 to {_WORKTREES_ALL_CAP_S:.0f}, not {value!r}."
+                )
+        else:
+            hint = ""
+            if not arg.startswith("-"):
+                close = difflib.get_close_matches(low, _WORKTREES_SUBCOMMANDS, n=1, cutoff=0.6)
+                if close:
+                    hint = f" Did you mean `bswap worktrees {close[0]}`?"
+            return _wt_usage_error(
+                f"Unknown option for `bswap worktrees`: {arg!r}.{hint} "
+                f"Usage: bswap worktrees [--json] [--wait SECONDS] [--all] | why <token> | trash <token>"
+            )
+        i += 1
+
+    settings = _worktrees_settings()
+    notes: list[str] = []
+    if not bool(settings.get("worktrees_enabled", True)):
+        notes.append("worktrees_enabled is false: the panel does not look; this command looked once because you asked")
+    engine, why_not = _worktrees_open(engine_factory)
+    snap: Any = None
+    spent = 0.0
+    if engine is not None:
+        progress = (lambda line: print(f"{DIM}{line}{RESET}", file=sys.stderr, flush=True)) if read_all else None
+        try:
+            snap, spent = _worktrees_read(engine, None if read_all else wait, progress=progress, monotonic=monotonic)
+        except Exception as exc:
+            snap, why_not = None, f"the read failed ({type(exc).__name__})"
+    if why_not:
+        notes.insert(0, why_not)
+    ok = bool(getattr(snap, "ok", False)) if snap is not None else False
+    if ok:
+        notes = [*(str(n) for n in snap.notes), *notes]
+        if snap.partial:
+            unread = _worktrees_unread(snap)
+            notes.insert(
+                0,
+                f"partial read: {len(snap.items) - unread} of {len(snap.items)} read in {spent:.0f} s; "
+                "run `bswap worktrees --all` to read to the end (it can take minutes), or give --wait SECONDS",
+            )
+    elif snap is not None:
+        notes = [*(str(n) for n in snap.notes), *notes]
+
+    if as_json:
+        print(json.dumps(_worktrees_payload(snap if ok else None, notes), indent=2))
+        return 0
+
+    print(f"{BOLD}{ORANGE}━━━ WORKTREES ━━━{RESET}\n")
+    if not ok:
+        print(f"  {GOLD}Not read.{RESET}")
+        print()
+        _print_capacity_notes(notes)
+        return 0
+    _print_worktrees_view(snap)
+    _print_capacity_notes(notes)
+    return 0
+
+
+def _print_worktrees_view(snap: Any) -> None:
+    """The header, what could be lost first, what may go to the Trash, then the rest by state."""
+    from . import worktrees
+
+    items = list(snap.items)
+    sources = ", ".join(_WORKTREES_SOURCE_WORDS.get(s, s) for s in snap.sources) or "no source"
+    noun = "worktree" if len(items) == 1 else "worktrees"
+    partial = f"  {GOLD}(partial){RESET}" if snap.partial else ""
+    # "in 23 of 85 repositories": most repositories a source leads to hold no worktree.
+    print(f"  {BOLD}{len(items)} {noun} in {worktrees.repos_phrase(snap)}{RESET}{partial}")
+    print(f"  {DIM}Looked in: {sources}. A repository none of these lead to is not counted.{RESET}")
+    print()
+
+    by_state: dict[str, list[Any]] = {state: [] for state in worktrees.WORKTREE_STATES}
+    for item in items:
+        by_state.setdefault(item.state, []).append(item)
+    at_risk = [s for s in _WORKTREES_AT_RISK if by_state.get(s)]
+    print(f"  {BOLD}{CYAN}Could be lost{RESET}")
+    if not at_risk:
+        print(f"    {DIM}Nothing read so far holds commits or changes that only a worktree holds.{RESET}")
+    for state in _WORKTREES_AT_RISK:
+        rows = by_state.get(state) or []
+        print(
+            f"    {RED if rows else DIM}{_WORKTREES_STATE_WORDS[state]:<32} {len(rows):>4}{RESET}"
+            f"  {DIM}oldest {_wt_age(_wt_oldest(rows)) if rows else '—'}{RESET}"
+        )
+    for state in at_risk:
+        print()
+        print(f"    {BOLD}{_WORKTREES_STATE_WORDS[state].capitalize()} ({len(by_state[state])}){RESET}")
+        rows = sorted(by_state[state], key=lambda w: (-(w.age_seconds or 0.0), w.repo, w.name))
+        _print_wt_rows(rows)
+    print()
+
+    offered = [i for i in items if i.offered]
+    print(f"  {BOLD}{CYAN}May go to the Trash ({len(offered)}){RESET}")
+    if not offered:
+        print(f"    {DIM}None: every rule must hold (`bswap worktrees why <token>` shows which did not).{RESET}")
+    else:
+        print(f"    {DIM}{_wt_size_words(offered)}{RESET}")
+        _print_wt_rows(offered, offered=True)
+    print()
+
+    rest_states = [s for s in worktrees.WORKTREE_STATES if s not in _WORKTREES_AT_RISK]
+    rest = {s: [i for i in by_state.get(s, []) if not i.offered] for s in rest_states}
+    # A row this read did not reach is "not read yet", which is not the same as a failed read.
+    not_read = [i for i in rest.get("unknown", []) if i.evidence == worktrees.EVIDENCE_NOT_READ]
+    rest["unknown"] = [i for i in rest.get("unknown", []) if i.evidence != worktrees.EVIDENCE_NOT_READ]
+    groups = [(_WORKTREES_STATE_WORDS[s].capitalize(), rest[s]) for s in rest_states if rest[s]]
+    if not_read:
+        groups.append(("Not read yet", not_read))
+    print(f"  {BOLD}{CYAN}The rest{RESET}")
+    if not groups:
+        print(f"    {DIM}None.{RESET}")
+    for heading, rows in groups:
+        print(f"    {BOLD}{heading} ({len(rows)}){RESET}")
+        _print_wt_rows(sorted(rows, key=lambda w: (w.repo, w.name)))
+    print()
+
+
+def _wt_parse_token(args: list[str], verb: str) -> tuple[str | None, int]:
+    """``(token, 0)``, or ``(None, exit code)`` after printing the usage error or the help."""
+    tokens: list[str] = []
+    for arg in args:
+        if arg in {"-h", "--help", "help"}:
+            _worktrees_help()
+            return None, 0
+        if arg in {"--yes", "-y"} and verb == "trash":
+            return None, _wt_usage_error(
+                "`bswap worktrees trash` has no --yes: it moves a folder only after a yes typed on a terminal."
+            )
+        if arg.startswith("-"):
+            return None, _wt_usage_error(
+                f"Unknown option for `bswap worktrees {verb}`: {arg!r}. Usage: bswap worktrees {verb} <token>"
+            )
+        tokens.append(arg)
+    if len(tokens) != 1:
+        return None, _wt_usage_error(f"`bswap worktrees {verb}` takes one token. {_WORKTREES_TOKEN_HINT}")
+    token = tokens[0].strip().lower()
+    if not _WORKTREES_TOKEN_RE.fullmatch(token):
+        return None, _wt_usage_error(f"{tokens[0]!r} is not a worktree token. {_WORKTREES_TOKEN_HINT}")
+    return token, 0
+
+
+def _wt_engine_for_token(token: str, verb: str, engine_factory: Callable[[], Any] | None) -> tuple[Any, int]:
+    """``(engine, 0)`` when *token* names a worktree found now; otherwise ``(None, exit code)``."""
+    engine, why_not = _worktrees_open(engine_factory)
+    if engine is None:
+        print(f"{GOLD}Nothing was read: {why_not}.{RESET}", file=sys.stderr)
+        return None, 1
+    try:
+        repo, name = engine.names_of(token)
+    except Exception:
+        repo, name = "", ""
+    if not repo and not name:
+        return None, _wt_usage_error(
+            f"{token} names no worktree found now. {_WORKTREES_TOKEN_HINT} "
+            f"It may have moved or gone since that list was printed."
+        )
+    return engine, 0
+
+
+def _print_wt_verdict(verdict: Any) -> None:
+    from . import worktrees
+
+    for n, rule in enumerate(worktrees.TRASH_RULES, start=1):
+        outcome = verdict.check(rule)
+        colour = GREEN if outcome is True else (RED if outcome is False else GOLD)
+        print(f"  {n:>2}. {colour}{_WORKTREES_OUTCOME_WORDS[outcome]:<17}{RESET} {_WORKTREES_RULE_WORDS.get(rule, rule)}")
+
+
+def _cmd_worktrees_why(args: list[str], *, engine_factory: Callable[[], Any] | None = None) -> int:
+    """``bswap worktrees why <token>``: every rule of SPEC 14.4 in order, from a fresh judge."""
+    from . import worktrees_trash
+
+    token, rc = _wt_parse_token(args, "why")
+    if token is None:
+        return rc
+    engine, rc = _wt_engine_for_token(token, "why", engine_factory)
+    if engine is None:
+        return rc
+    verdict = engine.judge(token)
+    print(f"{BOLD}{verdict.repo} / {verdict.name}{RESET}  {DIM}({token}){RESET}")
+    print(f"  {DIM}The ten rules for the Trash, read now; all must hold.{RESET}")
+    _print_wt_verdict(verdict)
+    if verdict.offered:
+        print(f"  {GREEN}✓ It may go to the Trash: `bswap worktrees trash {token}`.{RESET}")
+    else:
+        print(f"  {GOLD}Kept: {worktrees_trash.refusal_sentence(verdict.refusal)}{RESET}")
+    return 0
+
+
+def _cmd_worktrees_trash(
+    args: list[str],
+    *,
+    engine_factory: Callable[[], Any] | None = None,
+    trasher: Callable[[str], str] | None = None,
+    ask: Callable[[str], str] | None = None,
+    is_terminal: Callable[[], bool] | None = None,
+    sessions_now: Callable[[], Iterable[str | None]] | None = None,
+) -> int:
+    """``bswap worktrees trash <token>`` (SPEC 14.5, 14.8): says what it is, why it may go and the
+    two costs, asks ``[y/N]`` on a terminal, and only then calls :func:`worktrees_trash.trash`,
+    which judges every rule again at the moment of the move. No ``--yes``. Exit 0 only when the
+    folder moved."""
+    from . import worktrees_trash
+
+    token, rc = _wt_parse_token(args, "trash")
+    if token is None:
+        return rc
+    engine, rc = _wt_engine_for_token(token, "trash", engine_factory)
+    if engine is None:
+        return rc
+    verdict = engine.judge(token)
+    label = f"{verdict.repo} / {verdict.name}"
+    if not verdict.offered:
+        print(f"{RED}✗ {label}: kept. {worktrees_trash.refusal_sentence(verdict.refusal)}{RESET}", file=sys.stderr)
+        print(f"{DIM}  `bswap worktrees why {token}` shows every rule.{RESET}", file=sys.stderr)
+        return 1
+
+    print(f"{BOLD}Move to the Trash: {label}{RESET}  {DIM}({token}){RESET}")
+    print(f"  Why it may go: made by Claude Code, clean, already in the default branch (as of the last fetch),")
+    print(f"  only caches among its ignored files, nobody works in it, untouched for 2 hours: all ten rules held.")
+    print(f"  {_WORKTREES_NOTHING_DELETED}")
+    for cost in _WORKTREES_COSTS:
+        print(f"  {GOLD}{cost}{RESET}")
+    terminal = (is_terminal or _capacity_stdin_is_terminal)()
+    if not terminal:
+        print(
+            f"{GOLD}Nothing was moved: there is no terminal to ask on, and this command has no --yes.{RESET}",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        answer = (ask or _capacity_ask)("Move it to the Trash? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if str(answer or "").strip().lower() not in {"y", "yes"}:
+        print("Nothing was moved.")
+        return 1
+
+    # The verdict printed above may be minutes old by now: the one that moves the folder is
+    # taken inside trash(), after the yes (SPEC 14.5). Never call the trasher on `verdict`.
+    # The live sessions are read again for it too: one that opened in this folder while the
+    # question waited must be seen (rule 8 reads sessions as well as processes).
+    if sessions_now is None and engine_factory is None:
+        sessions_now = _worktrees_session_dirs
+    if sessions_now is not None:
+        engine.set_session_dirs([d for d in sessions_now() if d])
+    result = worktrees_trash.trash(token, engine=engine, trasher=trasher)
+    name = result.name or verdict.name
+    if result.outcome == worktrees_trash.OUTCOME_MOVED:
+        print(f"{GREEN}✓ {result.repo or verdict.repo} / {name}: {result.message}{RESET}")
+        print(
+            f"  To put it back, drag the folder {name} out of the Trash to where it was, in "
+            f"{result.repo or verdict.repo}'s .claude/worktrees folder. This command does not remember "
+            f"where the Trash put it."
+        )
+        return 0
+    if result.outcome == worktrees_trash.OUTCOME_REFUSED:
+        # Read again after the yes, a rule no longer held: kept, with that rule's sentence.
+        print(f"{RED}✗ {label}: kept, read again after your answer. {result.message}{RESET}", file=sys.stderr)
+        print(f"{DIM}  `bswap worktrees why {token}` shows every rule.{RESET}", file=sys.stderr)
+        return 1
+    print(f"{GOLD}✗ {label}: {result.message}{RESET}", file=sys.stderr)
+    return 1
+
+
+def _worktrees_doctor_view(
+    settings: Mapping[str, Any] | None = None,
+    *,
+    engine_factory: Callable[[], Any] | None = None,
+) -> dict[str, Any] | None:
+    """The doctor's worktree finding: ``None`` when the feature is off, else ``{"snap",
+    "note"}``. It raises no issue: a worktree that could lose work is the owner's to judge.
+
+    It discovers and reads no worktree's state: no ``git status``, no slice with a budget.
+    Measured on a real Mac (4 December 2026) the doctor took 0.9 s without this line and
+    5.6 s with a 4 s read, and the line still said partial (20 of 141 read). The one slice
+    taken has a zero budget, which runs no git call and only counts what discovery found;
+    ``bswap worktrees`` reads what could be lost."""
+    cfg = dict(settings) if settings is not None else _worktrees_settings()
+    if not bool(cfg.get("worktrees_enabled", True)):
+        return None
+    engine, note = _worktrees_open(engine_factory)
+    if engine is None:
+        return {"snap": None, "note": note}
+    try:
+        snap = engine.read_slice(0.0)
+    except Exception as exc:
+        return {"snap": None, "note": f"the search failed ({type(exc).__name__})"}
+    return {"snap": snap, "note": ""}
+
+
+def _worktrees_doctor_line(view: Mapping[str, Any] | None) -> str | None:
+    """One line, ANSI-free: how many worktrees were found, in the engine's own phrase for the
+    repositories, and where to look for what could be lost. ``None`` when the feature is off
+    (no line at all)."""
+    from . import worktrees
+
+    if view is None:
+        return None
+    snap = view.get("snap")
+    if snap is None or not getattr(snap, "ok", False):
+        return f"Worktrees: not read ({view.get('note') or 'nothing was found'})"
+    found = len(tuple(getattr(snap, "items", ())))
+    return (f"Worktrees: {found} found in {worktrees.repos_phrase(snap)} "
+            f"(bswap worktrees reads what could be lost)")
+
+
+def _print_worktrees_doctor_line(view: Mapping[str, Any] | None) -> None:
+    line = _worktrees_doctor_line(view)
+    if line is not None:
+        print(f"     {DIM if line.startswith('Worktrees: not read') else ''}{line}{RESET}")
+
+
+def _capacity_doctor_json(view: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``machine`` key of ``bswap doctor --json``: labels, names and bytes only."""
+    from . import capacity
+
+    snap = view["snap"]
+    panel = view["panel"]
+    cap_mb = _capacity_self_cap_mb(view["settings"])
+    ok = bool(getattr(snap, "ok", False)) if snap is not None else False
+    machine = snap.machine if ok else None
+    largest = _capacity_largest(snap) if ok else None
+    footprint = panel.get("footprint")
+    return {
+        "enabled": bool(view["enabled"]),
+        "ok": ok if view["enabled"] else None,
+        "token": capacity.headroom_token(snap) if snap is not None else "",
+        "headline": _capacity_headline(snap) if view["enabled"] else "switched off",
+        "headroom": snap.headroom if ok else None,
+        "state": str(snap.state) if ok else None,
+        "reason": str(snap.reason) if ok else "",
+        "wanted_bytes": int(machine.wanted) if machine is not None else None,
+        "ram_total_bytes": int(machine.ram_total) if machine is not None else None,
+        "swap_used_bytes": int(machine.swap_used) if machine is not None else None,
+        "swap_total_bytes": int(machine.swap_total) if machine is not None else None,
+        "largest": (
+            {"label": largest[0], "kind": largest[1], "footprint_bytes": int(largest[2])}
+            if largest is not None
+            else None
+        ),
+        "runaways": [_cap_runaway_json(r) for r in snap.runaways] if ok else [],
+        # null when the pass did not read; a list (maybe empty) when it did.
+        "leftovers": (
+            {
+                "count": len(_cap_leftovers(snap)),
+                "footprint_bytes": sum(int(left.footprint) for left in _cap_leftovers(snap)),
+                "items": [_cap_leftover_json(left) for left in _cap_leftovers(snap)],
+            }
+            if ok
+            else None
+        ),
+        "panel": {
+            "running": panel.get("running"),
+            "pid": panel.get("pid"),
+            "footprint_bytes": footprint,
+            "self_cap_mb": cap_mb,
+            "over_cap": bool(footprint is not None and int(footprint) > cap_mb * capacity.MIB),
+        },
+        "issues": list(view["issues"]),
+        "notes": [str(n) for n in (getattr(snap, "notes", ()) or ())] if snap is not None else [],
+    }
+
+
+def _capacity_panel_text(view: Mapping[str, Any]) -> str:
+    from . import capacity
+
+    panel = view["panel"]
+    if panel.get("running") is None:
+        return "not read"
+    if not panel.get("running"):
+        return "not running"
+    footprint = panel.get("footprint")
+    if footprint is None:
+        return f"PID {panel.get('pid')} · footprint could not be read"
+    return (
+        f"PID {panel.get('pid')} · {capacity.fmt_size(footprint)} "
+        f"(cap {_capacity_self_cap_mb(view['settings'])} MB)"
+    )
+
+
+def _print_capacity_doctor_section(view: Mapping[str, Any]) -> None:
+    """Section 5 of ``bswap doctor``: one pass, the headline, memory, swap, the largest holder, the panel."""
+    from . import capacity
+
+    print(f"  {BOLD}{CYAN}5. Machine (Capacity){RESET}")
+    if not view["enabled"]:
+        print(f"     {DIM}Switched off (capacity_enabled is false in settings.json).{RESET}")
+        return
+    snap = view["snap"]
+    if snap is None or not getattr(snap, "ok", False):
+        print(f"     {GOLD}Not measured.{RESET}")
+    else:
+        severity = capacity.STATE_SEVERITY.get(snap.state, "ok")
+        colour = RED if severity == "crit" else (GOLD if severity == "warn" else GREEN)
+        print(f"     {colour}{_capacity_headline(snap)}{RESET}  {DIM}(more sessions that fit; `bswap capacity why`){RESET}")
+        m = snap.machine
+        if m is not None:
+            print(
+                f"     Memory wanted {capacity.fmt_gb(m.wanted)} of {capacity.fmt_gb(m.ram_total)} RAM"
+                f"  │  swap {capacity.fmt_gb(m.swap_used)} of {capacity.fmt_gb(m.swap_total)}"
+            )
+        largest = _capacity_largest(snap)
+        if largest is not None:
+            print(f"     Largest holder: {largest[0]} ({largest[1]}) {capacity.fmt_size(largest[2])}")
+        leftovers = _cap_leftovers(snap)
+        if leftovers:
+            total = sum(int(left.footprint) for left in leftovers)
+            print(
+                f"     Leftovers: {len(leftovers)} · {capacity.fmt_size(total)} together  "
+                f"{DIM}(`bswap capacity orphans`){RESET}"
+            )
+    print(f"     Panel footprint: {_capacity_panel_text(view)}")
+    for note in (getattr(snap, "notes", ()) or ()) if snap is not None else ():
+        print(f"     {DIM}ℹ {note}{RESET}")
+    for issue in view["issues"]:
+        print(f"     {RED}⚠ {issue}{RESET}")
+    if not view["issues"] and snap is not None and getattr(snap, "ok", False):
+        # Not "no runaway": one sample cannot see growth, and the doctor must not vouch for it.
+        print(f"     {GREEN}✓ No critical pressure, panel within its cap{RESET}")
+        print(f"     {DIM}ℹ Runaway growth is watched by the running panel, not by this check{RESET}")
+
+
+def _capacity_menu_entries(view: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """The Mission Control Capacity submenu, from one Machine view (the doctor's).
+
+    Returns rows without the trailing Back entry: ``_BACK`` belongs to the
+    claude_swap TUI, which this module imports only inside the TUI builder.
+    """
+    from . import capacity
+
+    entries: list[tuple[str, str]] = []
+    room = view.get("room")
+
+    def room_entries() -> None:
+        # SPEC-CAPACITY 13.7: the same joined rows as the panel's menus, from control.row_cells.
+        entries.append(("SESSIONS", "__section__:capacity-sessions"))
+        entries.extend((f"  {line}", "capacity-refresh") for line in _capacity_room_lines(room))
+
+    if not view["enabled"]:
+        entries.append(("Capacity is switched off (capacity_enabled: false in settings.json)", "capacity-refresh"))
+        if room is not None:
+            entries.append((str(room.start.sentence), "capacity-refresh"))
+            room_entries()
+    else:
+        snap = view["snap"]
+        entries.append((f"Headroom: {_capacity_headline(snap)}", "capacity-refresh"))
+        if room is not None:
+            entries.append((str(room.start.sentence), "capacity-refresh"))
+        if snap is None or not getattr(snap, "ok", False):
+            room_entries()
+        if snap is not None and getattr(snap, "ok", False):
+            m = snap.machine
+            if m is not None:
+                entries.append(
+                    (
+                        f"Memory {capacity.fmt_gb(m.wanted)} wanted of {capacity.fmt_gb(m.ram_total)} RAM  │  "
+                        f"swap {capacity.fmt_gb(m.swap_used)}  │  pressure {m.pressure}  │  {m.thermal}",
+                        "capacity-refresh",
+                    )
+                )
+            entries.append((f"Panel footprint: {_capacity_panel_text(view)}", "capacity-refresh"))
+            room_entries()
+            entries.append(("AI TOOLS & HEAVY APPS", "__section__:capacity-tools"))
+            groups = list(snap.tools) + list(snap.other_apps)
+            if not groups:
+                entries.append(("No AI tool or heavy app running", "capacity-refresh"))
+            for group in groups:
+                entries.append(
+                    (
+                        f"  {str(group.label)[:24]:<24} {capacity.fmt_size(group.footprint):>8}  {group.procs} procs",
+                        "capacity-refresh",
+                    )
+                )
+            if snap.runaways:
+                entries.append(("RUNAWAYS", "__section__:capacity-runaways"))
+                for run in snap.runaways:
+                    entries.append(
+                        (
+                            f"  ⚠ {run.label} ({run.owner or 'detached'}) {capacity.fmt_size(run.footprint)} · rule {run.rule}",
+                            "capacity-refresh",
+                        )
+                    )
+            leftovers = _cap_leftovers(snap)
+            if leftovers:
+                # Display only: a stop is asked and signalled by `bswap capacity stop`, never from a keypress here.
+                entries.append(("LEFTOVERS", "__section__:capacity-leftovers"))
+                for left in leftovers:
+                    entries.append(
+                        (
+                            f"  {str(left.label)[:24]:<24} {capacity.fmt_size(left.footprint):>8}  "
+                            f"{_cap_leftover_why(left)}  [{left.token}]",
+                            "capacity-refresh",
+                        )
+                    )
+                entries.append(("  To stop one: bswap capacity stop <token> (it asks first)", "capacity-refresh"))
+        for note in (getattr(snap, "notes", ()) or ()) if snap is not None else ():
+            entries.append((f"Note: {note}", "capacity-refresh"))
+        for issue in view["issues"]:
+            entries.append((f"⚠ {issue}", "capacity-refresh"))
+    entries.append(("ACTIONS", "__section__:capacity-actions"))
+    entries.append(("Refresh now (one new sample)", "capacity-refresh"))
+    return entries
+
+
 def _cmd_status(args: list[str]) -> int:
-    """Print Companion HUD + Claude status + compact 2-line Reset Radar summary."""
-    if "--json" in args:
-        return _run_cswap(["status", *args], show_banner=False)
+    """Print Companion HUD + Claude + Codex + Reset Radar + Antigravity + Panel & Policy summary."""
+    now_ts = _now_ts()
+    if "--json" in args or "-j" in args:
+        from . import antigravity as agy_mod
+
+        raw_buf = io.StringIO()
+        with contextlib.redirect_stdout(raw_buf):
+            rc = _run_cswap(["status", *args], show_banner=False)
+        raw_text = raw_buf.getvalue().strip()
+        base_payload: dict[str, Any] = {}
+        if raw_text:
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, Mapping):
+                    base_payload = dict(parsed)
+                else:
+                    sys.stdout.write(raw_text + "\n")
+                    return rc
+            except Exception:
+                sys.stdout.write(raw_text + "\n")
+                return rc
+
+        codex_rows: list[AccountRow] = []
+        try:
+            codex_rows = _collect_codex_quota_rows(now=now_ts)
+        except Exception:
+            codex_rows = []
+
+        radar_json: Any = None
+        try:
+            radar = _load_live_reset_radar(now=now_ts)
+            radar_json = _radar_to_json(radar, now_ts=now_ts)
+        except Exception:
+            radar_json = None
+
+        agy_json: Any = None
+        try:
+            agy_snap = _load_antigravity_snapshot(
+                live=False,
+                respect_disabled=True,
+                probe_gcp=False,
+            )
+            if agy_snap is not None:
+                agy_json = agy_mod.snapshot_to_dict(agy_snap)
+        except Exception:
+            agy_json = None
+
+        rt = _probe_panel_runtime()
+        policy, _ = _read_autoswitch_policy(_backup_dir())
+        base_payload["codex"] = _codex_rows_to_json(codex_rows)
+        base_payload["antigravity"] = agy_json
+        base_payload["reset_radar"] = radar_json
+        base_payload["panel"] = {
+            "brand": APP_BRAND,
+            "version": WIDGET_VERSION,
+            "runtime_version": rt["runtime_version"],
+            "status": rt["status"],
+            "running": bool(rt["running"]),
+            "pid": rt["pid"],
+            "update_available": bool(rt["update_available"]),
+            "latest_version": rt["latest_version"],
+        }
+        base_payload["policy"] = {
+            "fable_guard": bool(rt["fable_guard"]),
+            "autoswitch_enabled": bool(policy.get("enabled", False)),
+            "strategy": str(policy.get("strategy") or "best"),
+            "threshold": policy.get("threshold"),
+            "weekly_threshold": policy.get("weeklyThreshold"),
+            "model": policy.get("model"),
+        }
+        print(json.dumps(base_payload, indent=2))
+        return rc
+
     rc = _run_cswap(["status", *args], show_banner=True)
     try:
-        radar = _load_live_reset_radar()
+        codex_rows = _collect_codex_quota_rows(now=now_ts)
+        codex_lines = _format_status_codex_lines(codex_rows, now_ts=now_ts)
+        if codex_lines:
+            print()
+            for ln in codex_lines:
+                print(ln)
+    except Exception:
+        pass
+    try:
+        radar = _load_live_reset_radar(now=now_ts)
         line1, line2 = _format_status_radar_lines(radar)
         print()
         print(line1)
         print(line2)
     except Exception:
         pass
+    try:
+        agy_snap = _load_antigravity_snapshot(
+            live=False,
+            respect_disabled=True,
+            probe_gcp=False,
+        )
+        agy_line = _format_status_antigravity_line(agy_snap)
+        if agy_line:
+            print(agy_line)
+    except Exception:
+        pass
+    try:
+        rt = _probe_panel_runtime()
+        policy, _ = _read_autoswitch_policy(_backup_dir())
+        print(_format_status_panel_footer(rt, policy))
+    except Exception:
+        pass
     return rc
 
 
+def _cmd_version(args: list[str]) -> int:
+    """Print Belkins Usage Panel version (and underlying runtime engine version when present)."""
+    as_json = any(a in {"--json", "-j"} for a in args)
+    raw_cswap = _installed_claude_swap_version()
+    cswap_ver = updater.normalize_version(raw_cswap) if raw_cswap else None
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "brand": APP_BRAND,
+                    "version": WIDGET_VERSION,
+                    "runtime_version": cswap_ver,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if cswap_ver:
+        print(f"{APP_BRAND} v{WIDGET_VERSION} (runtime v{cswap_ver})")
+    else:
+        print(f"{APP_BRAND} v{WIDGET_VERSION}")
+    return 0
+
+
+def _maybe_print_update_notice(args: list[str]) -> None:
+    """Print a single Belkins Usage Panel update notice to stderr on normal CLI runs."""
+    try:
+        if any(a in {"--json", "-j", "--raw", "-h", "--help"} for a in args):
+            return
+        cmd = args[0].lower() if args else ""
+        if cmd in _UPDATE_NOTICE_SKIP_COMMANDS:
+            return
+        enabled = True
+        try:
+            enabled = bool(_widget_settings_store().get("update_check_enabled", True))
+        except Exception:
+            enabled = True
+        cache_env = (os.environ.get("CC_USAGE_WIDGET_UPDATE_CHECK") or "").strip()
+        cache_override = None if cache_env else (_data_home() / "update_check.json")
+        info = updater.check_for_updates(
+            enabled=enabled,
+            cache_path=cache_override,
+        )
+        notice = updater.format_cli_update_notice(info)
+        if notice:
+            print(f"\n{DIM}{GOLD}{notice}{RESET}", file=sys.stderr)
+    except Exception:
+        pass
+
+
+_COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
+    "bar": ("status", "on", "start", "off", "stop", "restart", "reload", "refresh", "logs", "open", "check-update"),
+    "widget": ("status", "on", "start", "off", "stop", "restart", "reload", "refresh", "logs", "open", "check-update"),
+    "menubar": ("status", "on", "start", "off", "stop", "restart", "reload", "refresh", "logs", "open", "check-update"),
+    "codex": ("list", "status", "switch", "login", "add", "adopt", "enable", "disable", "alias", "best", "probe", "probe-refresh", "link"),
+    "agy": ("status", "models", "key", "hook"),
+    "antigravity": ("status", "models", "key", "hook"),
+    "gemini": ("status", "models", "key", "hook"),
+    "strategy": KNOWN_AUTOSWITCH_STRATEGIES,
+    "strat": KNOWN_AUTOSWITCH_STRATEGIES,
+    "fable-guard": ("on", "off", "status"),
+    "fable": ("on", "off", "status"),
+    "shim": ("on", "off", "status"),
+    "doctor": ("--fix", "--json", "--strict"),
+    "capacity": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "--json", "--force", "--yes"),
+    "cap": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "--json", "--force", "--yes"),
+    "machine": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "--json", "--force", "--yes"),
+    "worktrees": ("why", "trash", "--json", "--wait", "--all"),
+    "dashboard": ("--no-open", "--path"),
+    "update": ("--force", "--no-runtime"),
+    "upgrade": ("--force", "--no-runtime"),
+    "completions": ("zsh", "bash", "fish"),
+    "uninstall": ("--purge-data",),
+    "status": ("--json",),
+    "resets": ("--json",),
+    "version": ("--json",),
+    "best": ("--dry-run",),
+    "priority": ("--unset",),
+    "claude": ("--no-share-history", "--share-history"),
+}
+
+
+def _render_completions(shell: str) -> str:
+    """Generate clean shell completion script for ``zsh``, ``bash``, or ``fish``."""
+    top_cmds = " ".join(_ALL_KNOWN_COMMANDS)
+    if shell == "zsh":
+        sub_cases = []
+        for cmd_name, subs in sorted(_COMPLETION_SUBCOMMANDS.items()):
+            joined = " ".join(subs)
+            sub_cases.append(f"      {cmd_name}) compadd -- {joined} ;;")
+        case_body = "\n".join(sub_cases)
+        return "\n".join(
+            [
+                f"#compdef bswap belkins",
+                f"# {APP_BRAND} ({WIDGET_VERSION}) zsh completions — eval \"$(bswap completions zsh)\"",
+                "_bswap_complete() {",
+                "  local -a top_cmds",
+                f"  top_cmds=({top_cmds})",
+                "  if (( CURRENT == 2 )); then",
+                "    compadd -- $top_cmds",
+                "    return",
+                "  fi",
+                "  case $words[2] in",
+                case_body,
+                "  esac",
+                "}",
+                "compdef _bswap_complete bswap belkins",
+                "",
+            ]
+        )
+    if shell == "bash":
+        sub_cases = []
+        for cmd_name, subs in sorted(_COMPLETION_SUBCOMMANDS.items()):
+            joined = " ".join(subs)
+            sub_cases.append(f'      {cmd_name}) COMPREPLY=( $(compgen -W "{joined}" -- "$cur") ); return 0 ;;')
+        case_body = "\n".join(sub_cases)
+        return "\n".join(
+            [
+                f"# {APP_BRAND} ({WIDGET_VERSION}) bash completions — eval \"$(bswap completions bash)\"",
+                "_bswap_complete() {",
+                '  local cur="${COMP_WORDS[COMP_CWORD]}"',
+                '  if [[ $COMP_CWORD -eq 1 ]]; then',
+                f'    COMPREPLY=( $(compgen -W "{top_cmds}" -- "$cur") )',
+                "    return 0",
+                "  fi",
+                '  case "${COMP_WORDS[1]}" in',
+                case_body,
+                "  esac",
+                "}",
+                "complete -F _bswap_complete bswap belkins",
+                "",
+            ]
+        )
+    # fish
+    lines = [
+        f"# {APP_BRAND} ({WIDGET_VERSION}) fish completions — bswap completions fish | source",
+    ]
+    for bin_name in ("bswap", "belkins"):
+        lines.append(
+            f"complete -c {bin_name} -f -n '__fish_use_subcommand' -a '{top_cmds}'"
+        )
+        for cmd_name, subs in sorted(_COMPLETION_SUBCOMMANDS.items()):
+            joined = " ".join(subs)
+            lines.append(
+                f"complete -c {bin_name} -f -n '__fish_seen_subcommand_from {cmd_name}' -a '{joined}'"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _cmd_completions(args: list[str]) -> int:
+    """Emit shell completion definitions for ``zsh``, ``bash``, or ``fish``."""
+    if any(a in {"-h", "--help", "help"} for a in args):
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap completions [zsh|bash|fish]{RESET}\n"
+            f"  {DIM}Example (zsh):  eval \"$(bswap completions zsh)\"{RESET}\n"
+            f"  {DIM}Example (bash): eval \"$(bswap completions bash)\"{RESET}\n"
+            f"  {DIM}Example (fish): bswap completions fish | source{RESET}"
+        )
+        return 0
+    if args:
+        shell = args[0].strip().lower()
+    else:
+        shell_env = Path(os.environ.get("SHELL") or "zsh").name.lower()
+        shell = shell_env if shell_env in {"zsh", "bash", "fish"} else "zsh"
+    if shell not in {"zsh", "bash", "fish"}:
+        print(
+            f"{RED}✗ Unsupported shell {shell!r}. Choose from: zsh, bash, fish{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+    sys.stdout.write(_render_completions(shell))
+    return 0
+
+
+def _cmd_uninstall(args: list[str]) -> int:
+    """Delegate cleanly to ``uninstall.sh`` (supporting ``--purge-data``)."""
+    if any(a in {"-h", "--help", "help"} for a in args):
+        print(
+            f"{BOLD}Usage:{RESET} {ORANGE}bswap uninstall [--purge-data]{RESET}\n"
+            f"  {DIM}Removes LaunchAgent, venv, launchers, shims & runtime caches via uninstall.sh.{RESET}\n"
+            f"  {DIM}--purge-data  Also delete credentials, history.sqlite & backups.{RESET}"
+        )
+        return 0
+    forward: list[str] = []
+    for arg in args:
+        if arg == "--purge-data":
+            forward.append(arg)
+        else:
+            print(
+                f"{RED}✗ Unknown option for `bswap uninstall`: {arg!r}. Usage: bswap uninstall [--purge-data]{RESET}",
+                file=sys.stderr,
+            )
+            return 2
+    script = WIDGET_DIR / "uninstall.sh"
+    if not script.is_file():
+        print(f"{RED}✗ Uninstaller not found at {script}.{RESET}", file=sys.stderr)
+        return 1
+    return subprocess.run(["bash", str(script), *forward]).returncode
+
+
 def _cmd_help() -> int:
+    lo_5h = int(round(_threshold_floor("autoswitch.threshold")))
     _print_banner()
     print(f"{BOLD}Usage:{RESET} {ORANGE}bswap{RESET} [command]   (or {ORANGE}belkins{RESET} [command])")
     print()
-    print(f"{BOLD}Interactive TUI & Companion Commands:{RESET}")
-    print(f"  {ORANGE}bswap{RESET} / {ORANGE}bswap tui{RESET}          Launch interactive arrow-key TUI (Switch, Watch, Spark Vault, Boss Raid)")
-    print(f"  {ORANGE}bswap update{RESET}               Pull latest Belkins Usage Bar from GitHub & restart menu bar")
-    print(f"  {ORANGE}bswap watch{RESET}                Launch live multi-account Watch monitor in TUI (with Reset Radar)")
-    print(f"  {ORANGE}bswap status{RESET}               Print Companion HUD + Claude & Codex fleet status + Reset Radar")
+    print(f"{BOLD}Fleet (Claude · Codex · Antigravity · Reset Radar):{RESET}")
+    print(f"  {ORANGE}bswap status [--json]{RESET}      Unified Claude + Codex + Reset Radar + AGY + Panel & Policy status")
     print(f"  {ORANGE}bswap resets [--json]{RESET}      Unified Claude + Codex reset timeline, banked credits & advisor (aliases: schedule, calendar, unlocks)")
+    print(f"  {ORANGE}bswap agy [status|models|key|hook]{RESET} Antigravity & Gemini models availability, 0600 API key & hook (aliases: antigravity, gemini)")
+    print(f"  {ORANGE}bswap codex{RESET} [list|switch|login|add|enable|disable|alias|adopt|best|probe] Manage Codex accounts")
+    print(f"  {ORANGE}bswap <slot|alias>{RESET}         Switch active Claude account to slot number or alias")
+    print(f"  {ORANGE}bswap best [--dry-run]{RESET}     Switch to the healthiest Fable-safe, same-org & perishable-quota account")
+    print(f"  {ORANGE}bswap list{RESET}                 List all registered Claude accounts")
+    print(f"  {ORANGE}bswap login [slot]{RESET}         Sign in to a Claude account in an isolated profile without switching active login")
+    print(f"  {ORANGE}bswap add{RESET} / {ORANGE}bswap remove <slot>{RESET} Register or remove a Claude slot from rotation")
+    print(f"  {ORANGE}bswap enable|disable <s|a>{RESET} Enable or disable a Claude slot for auto-switch")
+    print()
+    print(f"{BOLD}Panel & System:{RESET}")
+    print(f"  {ORANGE}bswap bar{RESET} [status|on|off|restart|reload|refresh|logs|open|check-update]  Control {APP_BRAND}")
+    print(f"  {ORANGE}bswap dashboard [--no-open] [--path <file>]{RESET} Build fresh HTML Command Center & open in browser")
+    print(f"  {ORANGE}bswap doctor [--fix] [--json] [--strict]{RESET}   Diagnose & auto-heal fleet, permissions, LaunchAgent & sessions")
+    print(f"  {ORANGE}bswap capacity [sessions|tools|why] [--json]{RESET} How full this Mac is, who holds it & how many more sessions fit (aliases: cap, machine)")
+    print(f"  {ORANGE}bswap capacity orphans [--json]{RESET} Developer processes nobody is waiting for, each with its token (alias: leftovers)")
+    print(f"  {ORANGE}bswap capacity stop <token> [--force] [--yes]{RESET} Stop one leftover by its token, after it says what and why and asks")
+    print(f"  {ORANGE}bswap worktrees [--json] [--wait SECONDS] [--all]{RESET} Git worktrees by what could be lost, and which may go to the Trash")
+    print(f"  {ORANGE}bswap worktrees why <token>{RESET} Every rule for the Trash with its outcome for one folder")
+    print(f"  {ORANGE}bswap worktrees trash <token>{RESET} Move one folder every rule allows to the Trash, after asking (no --yes)")
+    print(f"  {ORANGE}bswap update{RESET} / {ORANGE}bswap upgrade{RESET} Pull latest {APP_BRAND} & runtime engine, refresh launchers/plist & restart")
+    print(f"  {ORANGE}bswap version [--json]{RESET}     Show {APP_BRAND} & runtime version (aliases: --version, -V)")
+    print(f"  {ORANGE}bswap completions [zsh|bash|fish]{RESET} Print shell completion script")
+    print(f"  {ORANGE}bswap uninstall [--purge-data]{RESET} Uninstall {APP_BRAND} cleanly via uninstall.sh")
+    print()
+    print(f"{BOLD}Auto-Switch & Safety:{RESET}")
+    print(f"  {ORANGE}bswap fable-guard [on|off|status]{RESET} Inspect or toggle Fable Guard (skip non-Fable Team/Pro seats)")
+    print(f"  {ORANGE}bswap threshold [{lo_5h}..99]{RESET}   View or set live Claude 5h & weekly/Fable auto-switch threshold %")
+    print(f"  {ORANGE}bswap model [all|Fable|off]{RESET} Configure per-model weekly auto-switch limits (default: `all`)")
+    print(f"  {ORANGE}bswap strategy [best|weekly-first|consume-first|priority-consume-first]{RESET} Set auto-switch rotation strategy")
+    print(f"  {ORANGE}bswap priority [slot] [0..1000|--unset]{RESET} List or set per-account priority tiers (auto-switch policy)")
+    print(f"  {ORANGE}bswap claude [slot] [--no-share-history] [args]{RESET} Launch Claude Code in a Fable-safe org-locked profile")
+    print(f"  {ORANGE}bswap shim [on|off|status]{RESET} Install/remove auto-isolating `claude` & `codex` CLI shims")
+    print(f"  {ORANGE}bswap sessions{RESET} / {ORANGE}bswap fix-thinking{RESET} Inspect & restore live Claude Preserved-Thinking orgs")
+    print(f"  {ORANGE}bswap unpin [dir]{RESET}          Remove workspace directory pin (defaults to current directory)")
+    print()
+    print(f"{BOLD}Companion & Cyber-Forge:{RESET}")
+    print(f"  {ORANGE}bswap{RESET} / {ORANGE}bswap tui{RESET}          Launch interactive Mission Control TUI (Fleet, Codex, AGY, Panel, Vault, Raid)")
+    print(f"  {ORANGE}bswap watch{RESET}                Launch live multi-account Watch monitor in TUI (with Reset Radar & AGY)")
     print(f"  {ORANGE}bswap evo{RESET} / {ORANGE}bswap dex{RESET}      Inspect 8-Stage Cyber-Forms, Boss Raid Arena & 14 Hall of Fame Trophies")
     print(f"  {ORANGE}bswap claim{RESET}                Claim your Daily Supply Crate (+150..300 CR & +15K..45K XP)")
     print(f"  {ORANGE}bswap raid [strikes]{RESET}       Attack the active Raid Boss for SparkCoins & Bonus XP")
     print(f"  {ORANGE}bswap morph <1..8|auto>{RESET}    Morph your active Companion into any unlocked Cyber-Form")
-    print(f"  {ORANGE}bswap vault{RESET} / {ORANGE}bswap shop{RESET}   Open the 12-item Belkins Spark Vault (Relics, Serums, Skins & Bots)")
-    print(f"  {ORANGE}bswap buy <item>{RESET}           Buy, equip, or inject a Vault relic (e.g. serum, blade, core, arcade)")
-    print(f"  {ORANGE}bswap dashboard{RESET}            Open the interactive Belkins HTML Dashboard in browser")
+    print(f"  {ORANGE}bswap vault{RESET} / {ORANGE}bswap buy <item>{RESET} Open the 12-item Spark Vault & buy/equip/inject relics")
     print(f"  {ORANGE}bswap roi [monthly_usd]{RESET}    Show 30-day Subscription ROI & Prompt-Cache Scorecard")
-    print(f"  {ORANGE}bswap bar{RESET} [on|off|restart|status|logs]  Control the Belkins menu-bar app")
-    print(f"  {ORANGE}bswap codex{RESET} [list|switch|best|adopt|probe] Manage & switch Codex accounts")
-    print()
-    print(f"{BOLD}Claude Fleet & Preserved-Thinking Commands:{RESET}")
-    print(f"  {ORANGE}bswap doctor [--fix]{RESET}       Diagnose & auto-heal Fable autoswitch, seats, latched sessions & LaunchAgent")
-    print(f"  {ORANGE}bswap fable-guard [on|off|status]{RESET} Inspect or toggle Fable Guard (skip non-Fable Team/Pro seats)")
-    print(f"  {ORANGE}bswap claude [slot] [args]{RESET} Launch Claude Code in a Fable-safe org-locked profile (never drops thinking!)")
-    print(f"  {ORANGE}bswap shim [on|off|status]{RESET} Install/remove auto-isolating `claude` & `codex` CLI shims")
-    print(f"  {ORANGE}bswap fix-thinking{RESET}         Diagnose & restore session orgs + set 88% weekly/Fable guard")
-    print(f"  {ORANGE}bswap sessions{RESET}             Inspect live Claude sessions, latched credits & Preserved-Thinking orgs")
-    print(f"  {ORANGE}bswap unpin [dir]{RESET}          Remove workspace directory pin (defaults to current directory)")
-    print(f"  {ORANGE}bswap threshold [50..99]{RESET}   View or set live Claude 5h & weekly/Fable auto-switch threshold %")
-    print(f"  {ORANGE}bswap model [all|Fable|off]{RESET} Configure per-model weekly auto-switch limits (default: `all`)")
-    print(f"  {ORANGE}bswap strategy [best|consume-first]{RESET} Set auto-switch rotation strategy")
-    print(f"  {ORANGE}bswap <slot|alias>{RESET}         Switch active Claude account to slot number or alias")
-    print(f"  {ORANGE}bswap best [--dry-run]{RESET}     Switch to the healthiest Fable-safe, same-org & perishable-quota account")
-    print(f"  {ORANGE}bswap list{RESET}                 List all registered Claude accounts")
-    print(f"  {ORANGE}bswap add{RESET}                  Register current Claude credentials into a slot")
-    print(f"  {ORANGE}bswap remove <slot>{RESET}        Remove a slot from the rotation")
-    print(f"  {ORANGE}bswap enable|disable <s|a>{RESET} Enable or disable a slot for auto-switch")
     return 0
+
+
+def _run_prompt_interactive(cmd: list[str]) -> int:
+    """Run an interactive prompt command with inherited stdin/stdout and filtered stderr."""
+    err_stream = sys.stderr
+    proc = subprocess.Popen(
+        cmd,
+        stdin=None,
+        stdout=None,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        bufsize=1,
+    )
+
+    def _drain_stderr() -> None:
+        pipe = proc.stderr
+        if pipe is None:
+            return
+        pending_blank: list[str] = []
+        saw_notice = False
+        try:
+            for line in pipe:
+                plain = _ANSI_RE.sub("", line).strip()
+                if _UPSTREAM_UPDATE_NOTICE_RE.match(plain):
+                    saw_notice = True
+                    pending_blank.clear()
+                    continue
+                if not plain:
+                    pending_blank.append(line)
+                    continue
+                if pending_blank:
+                    for b_line in pending_blank:
+                        err_stream.write(b_line)
+                    pending_blank.clear()
+                cleaned = sanitize_cswap_output(line, is_json=False)
+                if cleaned:
+                    err_stream.write(cleaned)
+                err_stream.flush()
+            if pending_blank and not saw_notice:
+                for b_line in pending_blank:
+                    err_stream.write(b_line)
+                err_stream.flush()
+        except Exception:
+            pass
+
+    reader = threading.Thread(
+        target=_drain_stderr,
+        name="bswap-stderr-filter",
+        daemon=True,
+    )
+    reader.start()
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        rc = proc.wait()
+    finally:
+        reader.join(timeout=2.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+    return int(rc)
 
 
 def _run_cswap(args: list[str], *, show_banner: bool = False) -> int:
@@ -4073,24 +11550,172 @@ def _run_cswap(args: list[str], *, show_banner: bool = False) -> int:
         _print_banner()
     cswap_bin = _find_cswap()
     if cswap_bin is None:
-        print(f"{RED}cswap backend not found. Install with: uv tool install claude-swap{RESET}", file=sys.stderr)
+        print(
+            f"{RED}{APP_BRAND} runtime (`cswap`) not found. Install with: uv tool install claude-swap{RESET}",
+            file=sys.stderr,
+        )
         return 1
 
-    interactive = {"tui", "watch", "add", "run"}
-    if args and args[0] in interactive:
-        real_args = [] if args[0] == "tui" else args
+    cmd0 = args[0].lower() if args else ""
+    if cmd0 in _TTY_PASSTHROUGH_COMMANDS:
+        real_args = [] if cmd0 == "tui" else args
         return subprocess.run([str(cswap_bin), *real_args]).returncode
 
+    if cmd0 in _PROMPT_INTERACTIVE_COMMANDS or cmd0 in _PROMPT_INTERACTIVE_FLAGS:
+        return _run_prompt_interactive([str(cswap_bin), *args])
+
+    is_json = "--json" in args
     proc = subprocess.run(
         [str(cswap_bin), *args],
         capture_output=True,
         text=True,
     )
     if proc.stdout:
-        sys.stdout.write(_rebrand_text(proc.stdout))
+        sys.stdout.write(sanitize_cswap_output(proc.stdout, is_json=is_json))
     if proc.stderr:
-        sys.stderr.write(_rebrand_text(proc.stderr))
+        cleaned_err = sanitize_cswap_output(proc.stderr, is_json=False)
+        if cleaned_err:
+            sys.stderr.write(cleaned_err)
     return proc.returncode
+
+
+_PASSTHROUGH_ACCOUNT_MUTATIONS: frozenset[str] = frozenset(
+    {
+        "enable",
+        "disable",
+        "add",
+        "login",
+        "add-token",
+        "remove",
+        "rm",
+        "alias",
+        "map",
+        "swap",
+        "move",
+        "import",
+        "import-usage",
+    }
+)
+
+
+def _dispatch_command(args: list[str]) -> tuple[int, bool]:
+    """Dispatch parsed CLI *args* and return ``(exit_code, allow_update_notice)``."""
+    raw_cmd = args[0]
+    cmd = raw_cmd.lower()
+
+    if raw_cmd in {"-V", "--version"} or cmd == "version":
+        return _cmd_version(args[1:]), True
+    if cmd == "tui":
+        return _run_belkins_tui(start="dashboard"), False
+    if cmd == "watch" and len(args) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
+        return _run_belkins_tui(start="watch"), False
+    if cmd == "status":
+        return _cmd_status(args[1:]), True
+    if cmd in {"resets", "schedule", "calendar", "unlocks"}:
+        return _cmd_resets(args[1:]), True
+    if cmd in {"agy", "antigravity", "gemini"}:
+        return _cmd_agy(args[1:]), True
+    if cmd == "best":
+        return _cmd_best(args[1:]), True
+    if cmd in {"doctor", "diag", "diagnose", "health"}:
+        return _cmd_doctor(args[1:]), True
+    if cmd in {"capacity", "cap", "machine"}:
+        return _cmd_capacity(args[1:]), True
+    if cmd == "worktrees":
+        return _cmd_worktrees(args[1:]), True
+    if cmd in {"fable-guard", "fable_guard", "fableguard", "fable"}:
+        return _cmd_fable_guard(args[1:]), True
+    if cmd.isdigit():
+        from . import accounts
+
+        accounts.record_cli_switch_marker(_backup_dir(), args[0])
+        rc = _run_cswap(["switch", args[0], *args[1:]], show_banner=True)
+        if rc == 0:
+            _notify_panel_wake(("accounts",))
+        return rc, True
+    if cmd == "switch":
+        from . import accounts
+
+        target_hint = args[1] if len(args) > 1 and args[1].isdigit() else "*"
+        accounts.record_cli_switch_marker(_backup_dir(), target_hint)
+        rc = _run_cswap(["switch", *args[1:]], show_banner=True)
+        if rc == 0:
+            _notify_panel_wake(("accounts",))
+        return rc, True
+    if cmd in {"-h", "--help", "help"}:
+        return _cmd_help(), False
+    if cmd in {"completions", "completion"}:
+        return _cmd_completions(args[1:]), False
+    if cmd == "uninstall":
+        return _cmd_uninstall(args[1:]), False
+    if cmd in {"evo", "dex", "trophies", "companion", "badges", "pokedex", "forms"}:
+        return _cmd_dex(), True
+    if cmd in {"claim", "daily", "crate", "drop"}:
+        ok, msg = belkins_game.claim_daily_supply_drop()
+        if ok:
+            _notify_panel_wake(("game",))
+        print(f"{GREEN if ok else GOLD}{msg}{RESET}\n")
+        _print_banner()
+        return 0, True
+    if cmd in {"raid", "attack", "strike", "boss", "battle"}:
+        return _cmd_raid(args[1:]), True
+    if cmd in {"morph", "evolve", "stage"}:
+        return _cmd_morph(args[1:]), True
+    if cmd in {"vault", "shop", "mart", "store", "armory"}:
+        return _cmd_shop(args[1:]), True
+    if cmd in {"buy", "equip", "unequip", "feed", "inject", "use"}:
+        return _cmd_shop(args), True
+    if cmd in {"dashboard", "dash"}:
+        return _cmd_dashboard(args[1:]), True
+    if cmd in {"bar", "widget", "menubar"}:
+        return _cmd_bar(args[1:]), True
+    if cmd in {"update", "upgrade", "self-update"}:
+        return _cmd_update(args[1:]), False
+    if cmd == "codex":
+        return _cmd_codex(args[1:]), True
+    if cmd in {"claude", "isolate", "locked"}:
+        return _cmd_claude_session(args[1:]), False
+    if cmd in {"shim", "shims"}:
+        return _cmd_shim(args[1:]), True
+    if cmd in {"roi", "value", "savings"}:
+        return _cmd_roi(args[1:]), True
+    if cmd in {"threshold", "thresh"}:
+        return _cmd_threshold(args[1:]), True
+    if cmd in {"model", "models"}:
+        return _cmd_model(args[1:]), True
+    if cmd in {"strategy", "strat"}:
+        return _cmd_strategy(args[1:]), True
+    if cmd in {"priority", "prio"}:
+        return _cmd_priority(args[1:]), True
+    if cmd in {"unpin", "unmap"}:
+        return _cmd_unpin(args[1:]), True
+    if cmd in {"sessions", "session", "thinking"}:
+        return _cmd_sessions(args[1:]), True
+    if cmd in {"fix-thinking", "sync-org", "restore-org"}:
+        return _cmd_sessions(["--fix", *args[1:]]), True
+
+    # Friendly typo suggestions before falling through to underlying cswap
+    if cmd not in _ALL_KNOWN_COMMANDS and not raw_cmd.startswith("-"):
+        matches = difflib.get_close_matches(cmd, _ALL_KNOWN_COMMANDS, n=2, cutoff=0.72)
+        if matches:
+            if matches[0] == "upgrade" and "update" not in matches:
+                matches = ["upgrade", "update"]
+            suggestions = " or ".join(f"`bswap {m}`" for m in matches[:2])
+            print(
+                f"{RED}✗ Unknown command '{raw_cmd}'. Did you mean {suggestions}?{RESET}",
+                file=sys.stderr,
+            )
+            return 2, False
+
+    rc = _run_cswap(args, show_banner=False)
+    if rc == 0:
+        if cmd in _PASSTHROUGH_ACCOUNT_MUTATIONS:
+            _notify_panel_wake(("accounts",))
+        elif cmd == "config" and len(args) >= 2 and args[1].lower() in {"set", "unset", "reset", "enable", "disable"}:
+            _notify_panel_wake(("accounts", "settings"))
+        elif cmd == "auto" and len(args) >= 2 and args[1].lower() in {"on", "off", "enable", "disable"}:
+            _notify_panel_wake(("accounts", "settings"))
+    return rc, True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -4101,79 +11726,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args:
         if sys.stdin.isatty() and sys.stdout.isatty():
             return _run_belkins_tui(start="dashboard")
-        return _cmd_status([])
+        rc = _cmd_status([])
+        _maybe_print_update_notice(["status"])
+        return rc
 
-    cmd = args[0].lower()
-    if cmd == "tui":
-        return _run_belkins_tui(start="dashboard")
-    if cmd == "watch" and len(args) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
-        return _run_belkins_tui(start="watch")
-    if cmd == "status":
-        return _cmd_status(args[1:])
-    if cmd in {"resets", "schedule", "calendar", "unlocks"}:
-        return _cmd_resets(args[1:])
-    if cmd == "best":
-        return _cmd_best(args[1:])
-    if cmd in {"doctor", "diag", "diagnose", "health"}:
-        return _cmd_doctor(args[1:])
-    if cmd in {"fable-guard", "fable_guard", "fableguard", "fable"}:
-        return _cmd_fable_guard(args[1:])
-    if cmd.isdigit():
-        from . import accounts
-
-        accounts.record_cli_switch_marker(_backup_dir(), args[0])
-        return _run_cswap(["switch", args[0], *args[1:]], show_banner=True)
-    if cmd == "switch":
-        from . import accounts
-
-        target_hint = args[1] if len(args) > 1 and args[1].isdigit() else "*"
-        accounts.record_cli_switch_marker(_backup_dir(), target_hint)
-        return _run_cswap(["switch", *args[1:]], show_banner=True)
-    if cmd in {"-h", "--help", "help"}:
-        return _cmd_help()
-    if cmd in {"evo", "dex", "trophies", "companion", "badges", "pokedex", "forms"}:
-        return _cmd_dex()
-    if cmd in {"claim", "daily", "crate", "drop"}:
-        ok, msg = belkins_game.claim_daily_supply_drop()
-        print(f"{GREEN if ok else GOLD}{msg}{RESET}\n")
-        _print_banner()
-        return 0
-    if cmd in {"raid", "attack", "strike", "boss", "battle"}:
-        return _cmd_raid(args[1:])
-    if cmd in {"morph", "evolve", "stage"}:
-        return _cmd_morph(args[1:])
-    if cmd in {"vault", "shop", "mart", "store", "armory"}:
-        return _cmd_shop(args[1:])
-    if cmd in {"buy", "equip", "unequip", "feed", "inject", "use"}:
-        return _cmd_shop(args)
-    if cmd in {"dashboard", "dash"}:
-        return _cmd_dashboard()
-    if cmd in {"bar", "widget", "menubar"}:
-        return _cmd_bar(args[1:])
-    if cmd in {"update", "upgrade", "self-update"}:
-        return _cmd_update(args[1:])
-    if cmd == "codex":
-        return _cmd_codex(args[1:])
-    if cmd in {"claude", "isolate", "locked"}:
-        return _cmd_claude_session(args[1:])
-    if cmd in {"shim", "shims"}:
-        return _cmd_shim(args[1:])
-    if cmd in {"roi", "value", "savings"}:
-        return _cmd_roi(args[1:])
-    if cmd in {"threshold", "thresh"}:
-        return _cmd_threshold(args[1:])
-    if cmd in {"model", "models"}:
-        return _cmd_model(args[1:])
-    if cmd in {"strategy", "strat"}:
-        return _cmd_strategy(args[1:])
-    if cmd in {"unpin", "unmap"}:
-        return _cmd_unpin(args[1:])
-    if cmd in {"sessions", "session", "thinking"}:
-        return _cmd_sessions(args[1:])
-    if cmd in {"fix-thinking", "sync-org", "restore-org"}:
-        return _cmd_sessions(["--fix", *args[1:]])
-
-    return _run_cswap(args, show_banner=False)
+    rc, allow_notice = _dispatch_command(args)
+    if allow_notice:
+        _maybe_print_update_notice(args)
+    return rc
 
 
 if __name__ == "__main__":

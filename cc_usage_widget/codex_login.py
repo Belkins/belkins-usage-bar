@@ -64,7 +64,7 @@ from .codex_accounts import (
     RegistryEntry,
     decode_jwt_claims,
 )
-from .contracts import CODEX_ACCOUNTS_DIR, CODEX_ACCOUNTS_REGISTRY_PATH
+from .contracts import APP_BRAND, CODEX_ACCOUNTS_DIR, CODEX_ACCOUNTS_REGISTRY_PATH
 
 __all__ = [
     "ADD_ACCOUNT_LABEL",
@@ -443,17 +443,23 @@ def write_login_command(
         who = f"Codex login for account {account_id[:8]}: pick THAT workspace in the browser."
     else:
         who = "Codex login for a new account: pick its workspace in the browser."
+    wake_snippet = (
+        "from cc_usage_widget.wake import notify_widget_wake; "
+        'notify_widget_wake(("codex",))'
+    )
     body = "\n".join(
         [
             "#!/bin/bash",
-            "# Belkins Usage Bar - Codex login. Written by the widget; holds paths only.",
+            f"# {APP_BRAND} - Codex login. Written by the panel; holds paths only.",
             f"echo {q(who)}",
             f"cd {q(str(_package_root()))} || exit 1",
             f"mkdir -p -m 700 {q(str(home))} || exit 1",
             f"CODEX_HOME={q(str(home))} {q(codex)} login"
             f" && {q(python)} -m cc_usage_widget.codex_login adopt --replace"
             f" --accounts-dir {q(str(root))} --registry {q(str(registry))}"
-            ' && rm -f -- "$0" && echo "Done - the Usage Bar picks it up on its next poll."',
+            f" && ({q(python)} -c {q(wake_snippet)} >/dev/null 2>&1 || true)"
+            f' && rm -f -- "$0"'
+            f' && echo "Done - {APP_BRAND} has been notified and will refresh immediately."',
             "",
         ]
     )
@@ -561,6 +567,22 @@ def _flag_value(args: list[str], name: str) -> str | None:
     return None
 
 
+def _notify_codex_wake(*, widget_home: Path | None = None) -> bool:
+    """Best-effort live wake for ``Belkins Usage Panel`` after Codex adoption.
+
+    Skipped in headless test runs (``CC_USAGE_WIDGET_NO_REVEAL=1``) unless a
+    caller passes an explicit *widget_home*. Never raises.
+    """
+    if widget_home is None and os.environ.get("CC_USAGE_WIDGET_NO_REVEAL") == "1":
+        return False
+    try:
+        from . import wake as _wake_mod
+
+        return bool(_wake_mod.notify_widget_wake(("codex",), widget_home=widget_home))
+    except Exception:
+        return False
+
+
 def main(
     argv: Sequence[str],
     *,
@@ -600,6 +622,8 @@ def main(
         write(f"nothing to adopt in {directory} (expected new-*/auth.json)\n")
     elif result.added:
         write(f"set aliases in {registry.path}\n")
+    if result.added or result.replaced:
+        _notify_codex_wake()
     return 0 if result.ok else 1
 
 

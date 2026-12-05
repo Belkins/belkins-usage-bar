@@ -59,6 +59,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -812,8 +813,10 @@ class AttributionStore:
         # still owed under the old scope (``AttributionCollector.remember``)
         # follows it to where the tokens are now. Bounded like session rows.
         self._aliases: dict[str, tuple[DayKey, str, str]] = {}
+        self._pruned_today: DayKey | None = None
         self._lock = threading.RLock()
         self._dirty = False
+        self._file_read = False
         self._logger = logger
 
     # -- introspection ----------------------------------------------------
@@ -833,6 +836,14 @@ class AttributionStore:
     def __len__(self) -> int:
         with self._lock:
             return len(self._projects)
+
+    @property
+    def file_read(self) -> bool:
+        """Whether the last :meth:`load` read the file and parsed it as a store. False before
+        any load, and when the file was missing, unreadable or corrupt: the store then starts
+        empty, which a reader must not report as a day with nothing recorded."""
+        with self._lock:
+            return self._file_read
 
     # -- persistence ------------------------------------------------------
 
@@ -910,6 +921,7 @@ class AttributionStore:
             self._workflows = workflows
             self._aliases = aliases
             self._dirty = bool((projects or sessions) and version != _VERSION)
+            self._file_read = isinstance(parsed, Mapping)
         if folded or kept:
             self._log(
                 f"attribution: version-1 cache migrated; folded {folded} "
@@ -931,16 +943,30 @@ class AttributionStore:
                     key: list(self._aliases[key]) for key in sorted(self._aliases)
                 },
             }
+            tmp_path: Path | None = None
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self._path.with_name(self._path.name + ".tmp")
-                tmp.write_text(
-                    json.dumps(payload, separators=(",", ":"), sort_keys=True),
-                    encoding="utf-8",
+                raw_bytes = json.dumps(
+                    payload, separators=(",", ":"), sort_keys=True
+                ).encode("utf-8")
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{self._path.name}.",
+                    suffix=".tmp",
+                    dir=str(self._path.parent),
                 )
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, self._path)
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(raw_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self._path)
             except OSError as exc:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 self._log(f"attribution: save failed: {exc}")
                 return
             self._dirty = False
@@ -992,8 +1018,19 @@ class AttributionStore:
         """
         clamped = 0
         with self._lock:
+            ref_today: DayKey | None = self._pruned_today
+            if ref_today is None:
+                all_days = (
+                    set(self._projects) | set(self._sessions) | set(self._workflows)
+                )
+                if all_days:
+                    ref_today = max(all_days)
             for scope, rollup in entries:
                 parse_day_key(rollup.day)
+                session_pruned_day = (
+                    ref_today is not None
+                    and not _in_window(rollup.day, ref_today, self._session_keep_days)
+                )
                 session_key, workflow_key = scope.session_key, scope.workflow_key
                 alias = None if workflow_key else self._aliases.get(session_key)
                 if alias is not None:
@@ -1001,14 +1038,28 @@ class AttributionStore:
                     # parent: take the tokens back out of where they are now.
                     _day, session_key, workflow_key = alias
                 for model, usage in rollup.models.items():
-                    targets = [
-                        (self._projects, scope.project_key),
+                    model_str = str(model)
+                    if self._retract_locked(
+                        self._projects, rollup.day, scope.project_key, model_str, usage
+                    ):
+                        clamped += 1
+                    session_targets: list[tuple[dict[DayKey, dict[str, dict[ModelKey, list[int]]]], str]] = [
                         (self._sessions, session_key),
                     ]
                     if workflow_key:
-                        targets.append((self._workflows, workflow_key))
-                    for target, key in targets:
-                        if self._retract_locked(target, rollup.day, key, str(model), usage):
+                        session_targets.append((self._workflows, workflow_key))
+                    for target, key in session_targets:
+                        # Sessions & workflows are pruned to SESSION_KEEP_DAYS (2d) while
+                        # projects live for 30d. A missing row on an older >2d day was
+                        # intentionally pruned and is not a clamping anomaly.
+                        if (
+                            session_pruned_day
+                            and target.get(rollup.day, {}).get(key, {}).get(model_str) is None
+                        ):
+                            continue
+                        if self._retract_locked(
+                            target, rollup.day, key, model_str, usage
+                        ):
                             clamped += 1
                     self._dirty = True
         if clamped:
@@ -1028,6 +1079,7 @@ class AttributionStore:
         window = self._keep_days if keep_days is None else max(1, int(keep_days))
         with self._lock:
             self._keep_days = window
+            self._pruned_today = today
             before = (
                 sum(len(rows) for rows in self._projects.values()),
                 sum(len(rows) for rows in self._sessions.values()),
@@ -1163,7 +1215,13 @@ class AttributionStore:
         start_date = today_date - dt.timedelta(days=window_days - 1)
         with self._lock:
             selected = [
-                (d, {k: dict(m) for k, m in self._projects[d].items()})
+                (
+                    d,
+                    {
+                        k: {model: list(vals) for model, vals in m.items()}
+                        for k, m in self._projects[d].items()
+                    },
+                )
                 for d in sorted(self._projects)
                 if start_date <= parse_day_key(d) <= today_date
             ]
@@ -1213,6 +1271,65 @@ class AttributionStore:
         )
         rows.workflow_runs = self.top_workflows(day, pricing, limit=limit)
         return rows
+
+    def session_index(self, day: DayKey, pricing: PricingTable | None = None) -> Any:
+        """Every Claude session of *day* as a :class:`~cc_usage_widget.control.SpendToday`,
+        keyed by the FULL session id (SPEC-CAPACITY 13.2).
+
+        :meth:`top_sessions` publishes five rows, so a join against it left most live
+        sessions blank (measured 4 December). Here one id is summed over every project
+        key it sits under and every model; a model with no price adds tokens to
+        ``unpriced_tokens`` and no dollar (with no pricing table at all, every token is
+        unpriced: the figure is a lower bound, never a ``$0`` that reads as free); and
+        ``workflow_runs`` counts the distinct runs stored under the session that day.
+
+        Never raises into the worker: a failure is ``None``, which the control room
+        draws as spend off, never as zero."""
+        from .control import SessionSpend, SpendToday
+
+        try:
+            day_date = parse_day_key(day)
+            with self._lock:
+                sessions = {
+                    key: {model: tuple(values) for model, values in models.items()}
+                    for key, models in self._sessions.get(day, {}).items()
+                }
+                workflow_keys = tuple(self._workflows.get(day, {}))
+            totals: dict[str, list[Any]] = {}  # sid -> [usd Decimal, tokens, unpriced]
+            for key, models in sessions.items():
+                vendor, _project, session = _split_key(key)
+                if vendor != VENDOR_CLAUDE or not session:
+                    continue
+                cell = totals.setdefault(session, [Decimal(0), 0, 0])
+                for model, counters in models.items():
+                    usage = ModelUsage.from_counters(counters)
+                    tokens = usage.total_tokens
+                    cell[1] += tokens
+                    if pricing is None:
+                        cell[2] += tokens
+                        continue
+                    usd, unpriced = _cell_cost(pricing, model, usage, day_date)
+                    cell[0] += usd
+                    cell[2] += unpriced
+            runs: dict[str, set[str]] = {}
+            for key in workflow_keys:
+                vendor, _project, session, workflow, _agent = _split_workflow_key(key)
+                if vendor == VENDOR_CLAUDE and session and workflow:
+                    runs.setdefault(session, set()).add(workflow)
+            index = {
+                session: SessionSpend(
+                    usd=_quantise(usd),
+                    tokens=int(tokens),
+                    unpriced_tokens=int(unpriced),
+                    workflow_runs=len(runs.get(session, ())),
+                )
+                for session, (usd, tokens, unpriced) in totals.items()
+                if tokens > 0
+            }
+            return SpendToday(day=str(day), by_session=index)
+        except Exception as exc:
+            self._log(f"session index failed: {type(exc).__name__}")
+            return None
 
     def top_workflows(
         self,
@@ -1401,7 +1518,10 @@ class AttributionStore:
         parse_day_key(day)
         day_date = parse_day_key(day)
         with self._lock:
-            bucket = {key: dict(models) for key, models in store.get(day, {}).items()}
+            bucket = {
+                key: {model: list(vals) for model, vals in models.items()}
+                for key, models in store.get(day, {}).items()
+            }
         rows: list[AttributionRow] = []
         for key, models in bucket.items():
             vendor, project, session = _split_key(key)

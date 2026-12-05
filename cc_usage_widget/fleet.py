@@ -38,14 +38,21 @@ the SPEC 2.1 per-tick budget.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
+import math
 import os
 import re
+import shutil
+import subprocess
+import sys
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 LOGGER = logging.getLogger("cc_usage_widget.fleet")
 
@@ -57,7 +64,7 @@ INTERACTIVE_KIND = "interactive"
 Claude's own helpers, not seats at the fleet."""
 
 PIN_HINT = (
-    "Pins apply to the next 'cswap run --share-history' in that directory; "
+    "Pins apply to the next 'bswap run --share-history' in that directory; "
     "running sessions keep their login"
 )
 
@@ -105,6 +112,23 @@ class SessionRow:
     hit_rate_limit: bool = False
     """True when the live session's recent transcript tail hit a hard rate-limit
     without a subsequent successful assistant response."""
+    status_since: float | None = None
+    """When :attr:`status` was last set (epoch seconds), from the registry's
+    ``statusUpdatedAt`` only; ``None`` when it is missing, not a millisecond
+    stamp, or in the future. ``updatedAt`` is no fallback: it moves for other
+    reasons, and a duration drawn from it would be a guess (SPEC-CAPACITY 13.2)."""
+    entrypoint: str = ""
+    """The registry's ``entrypoint`` verbatim: ``cli`` for a person's session,
+    ``sdk-…`` for another tool's helper, which writes no transcript we read."""
+    proc_start: float | None = None
+    """The registry's ``procStart`` (local time) as epoch seconds, or ``None``
+    when it cannot be parsed. With Capacity's ``start_us`` it makes the
+    (pid, process start) identity the control room joins on."""
+    limit_since: float | None = None
+    """When the stop at a limit or on credits that :attr:`hit_rate_limit` or
+    :attr:`latched_credits` reports was written: the stop record's own
+    ``timestamp`` (epoch seconds), ``None`` when it has none or no flag is set.
+    Never the status stamp, which moves for other reasons (SPEC-CAPACITY 13.10)."""
 
 
 SessionInfo = SessionRow
@@ -211,19 +235,123 @@ def _pid_matches_proc_start(pid: int, proc_start: Any) -> bool:
     return matched
 
 
+_REAL_SUBPROCESS = subprocess
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+_SPAWN_PASS_THROUGH = frozenset(
+    {
+        "close_fds",
+        "cwd",
+        "executable",
+        "extra_groups",
+        "group",
+        "pass_fds",
+        "preexec_fn",
+        "process_group",
+        "shell",
+        "start_new_session",
+        "umask",
+        "user",
+    }
+)
+
+
+def _inheritable_fds_above_stdio() -> bool:
+    """Return True if any FD above stdio (0..2) is inheritable (or unreadable)."""
+    try:
+        names = os.listdir("/dev/fd")
+    except OSError:
+        return True
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd <= 2:
+            continue
+        try:
+            if os.get_inheritable(fd):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_spawn_executable(name: Any, env: Any = None) -> str | None:
+    if not isinstance(name, str) or not name:
+        return None
+    if os.path.dirname(name):
+        return name
+    found = shutil.which(name, path=os.pathsep.join(os.get_exec_path(env)))
+    return None if found is None else os.path.abspath(found)
+
+
+def _stdlib_spawn_run(cmd: Sequence[str], *, _runner: Any = None, **kwargs: Any) -> Any:
+    """Stdlib Darwin fork-free ``posix_spawn`` fallback for ``subprocess.run``."""
+    runner = subprocess.run if _runner is None else _runner
+    if (
+        sys.platform == "darwin"
+        and isinstance(cmd, (list, tuple))
+        and bool(cmd)
+        and not (_SPAWN_PASS_THROUGH & kwargs.keys())
+    ):
+        executable = _resolve_spawn_executable(cmd[0], kwargs.get("env"))
+        if executable is not None and not _inheritable_fds_above_stdio():
+            return runner([executable, *cmd[1:]], close_fds=False, **kwargs)
+    return runner(cmd, **kwargs)
+
+
+def _spawn_run(cmd: Sequence[str], **kwargs: Any) -> Any:
+    """Fork-free macOS ``subprocess.run`` wrapper (upstream claude-swap #518).
+
+    Avoids ``fork()`` on macOS so libmalloc's ``MallocStackLogging`` fork hook
+    cannot spam ``widget.log`` in a long-lived AppKit process. Prefers
+    ``claude_swap.spawn.run`` when importable, falls back to CPython's
+    ``posix_spawn`` path (absolute executable + ``close_fds=False`` when no
+    inheritable FDs > 2 exist), and preserves test monkeypatches on
+    ``subprocess``.
+    """
+    if subprocess is not _REAL_SUBPROCESS or getattr(subprocess, "run", None) is not _REAL_SUBPROCESS_RUN:
+        return subprocess.run(cmd, **kwargs)
+    try:
+        cswap_spawn = importlib.import_module("claude_swap.spawn")
+        cswap_run = getattr(cswap_spawn, "run", None)
+    except Exception:
+        cswap_run = None
+    if callable(cswap_run):
+        try:
+            return cswap_run(cmd, **kwargs)
+        except TypeError:
+            pass
+    return _stdlib_spawn_run(cmd, **kwargs)
+
+
 def _stdlib_pid_matches_proc_start(pid: int, proc_start: str) -> bool:
     """Fallback ``ps -p <pid> -o lstart=,comm=`` check when ``claude_swap`` is absent."""
     import datetime as dt
-    import subprocess
 
-    if proc_start.isdigit():
+    cleaned = " ".join(str(proc_start or "").split())
+    if not cleaned:
+        return True
+    rec_dt: dt.datetime | None = None
+    if cleaned.isdigit():
+        try:
+            raw_val = float(cleaned)
+            if raw_val > 1e11:
+                raw_val /= 1000.0
+            if raw_val > 0:
+                rec_dt = dt.datetime.fromtimestamp(raw_val)
+        except (OSError, OverflowError, ValueError):
+            rec_dt = None
+    else:
+        try:
+            rec_dt = dt.datetime.strptime(cleaned, "%a %b %d %H:%M:%S %Y")
+        except ValueError:
+            rec_dt = None
+    if rec_dt is None:
         return True
     try:
-        rec_dt = dt.datetime.strptime(" ".join(proc_start.split()), "%a %b %d %H:%M:%S %Y")
-    except ValueError:
-        return True
-    try:
-        proc = subprocess.run(
+        proc = _spawn_run(
             ["ps", "-p", str(pid), "-o", "lstart=,comm="],
             env={**os.environ, "LC_ALL": "C"},
             capture_output=True,
@@ -247,6 +375,46 @@ def _stdlib_pid_matches_proc_start(pid: int, proc_start: str) -> bool:
     return "claude" in comm
 
 
+_OWNER_NEEDLES: tuple[bytes, ...] = (b'"credential_org"', b'"session-owner"', b'"organizationUuid"')
+"""What marks a record that may name the session's organization, in the order the
+owner lookup trusts them: the first needle with an org in the tail wins."""
+
+
+def _org_of_line(line: bytes) -> str | None:
+    """The ``organizationUuid`` one transcript record names (its attachment's first),
+    or ``None`` when the line is not a whole record or names none."""
+    try:
+        obj = json.loads(line.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(obj, Mapping):
+        return None
+    att = obj.get("attachment")
+    org = (att.get("organizationUuid") if isinstance(att, Mapping) else None) or obj.get("organizationUuid")
+    if isinstance(org, str) and org.strip():
+        return org.strip()
+    return None
+
+
+def _extract_owner_org_from_tail(data: bytes, *, start: int) -> str | None:
+    """Extract the most recent ``organizationUuid`` from a bounded transcript tail buffer."""
+    for needle in _OWNER_NEEDLES:
+        pos = data.rfind(needle)
+        while pos != -1:
+            line_start = data.rfind(b"\n", 0, pos) + 1
+            line_end = data.find(b"\n", pos)
+            if line_end == -1:
+                line_end = len(data)
+            if start == 0 or line_start > 0:
+                org = _org_of_line(data[line_start:line_end])
+                if org is not None:
+                    return org
+            if line_start <= 0:
+                break
+            pos = data.rfind(needle, 0, line_start - 1)
+    return None
+
+
 def detect_jsonl_owner_org(jsonl_path: Path) -> str | None:
     """Read at most the trailing 256 KiB of *jsonl_path* and return the most recent
     ``organizationUuid`` recorded in ``credential_org``, ``session-owner``, or turn metadata."""
@@ -261,30 +429,7 @@ def detect_jsonl_owner_org(jsonl_path: Path) -> str | None:
             data = fh.read(_TRANSCRIPT_TAIL_BYTES)
     except OSError:
         return None
-    for needle in (b'"credential_org"', b'"session-owner"', b'"organizationUuid"'):
-        pos = data.rfind(needle)
-        while pos != -1:
-            line_start = data.rfind(b"\n", 0, pos) + 1
-            line_end = data.find(b"\n", pos)
-            if line_end == -1:
-                line_end = len(data)
-            if start == 0 or line_start > 0:
-                try:
-                    obj = json.loads(data[line_start:line_end].decode("utf-8", errors="replace"))
-                    if isinstance(obj, Mapping):
-                        att = obj.get("attachment")
-                        org = (
-                            (att.get("organizationUuid") if isinstance(att, Mapping) else None)
-                            or obj.get("organizationUuid")
-                        )
-                        if isinstance(org, str) and org.strip():
-                            return org.strip()
-                except Exception:
-                    pass
-            if line_start <= 0:
-                break
-            pos = data.rfind(needle, 0, line_start - 1)
-    return None
+    return _extract_owner_org_from_tail(data, start=start)
 
 
 def detect_workspace_owner_slot(
@@ -295,6 +440,7 @@ def detect_workspace_owner_slot(
     session_id: str | None = None,
     pid: int | None = None,
     projects_root: Path | None = None,
+    tail_cache: Mapping[Path, tuple[bytes, int]] | None = None,
 ) -> tuple[int | None, bool]:
     """Return ``(owner_slot, org_shifted)`` for *cwd* using bounded 256 KiB tail reads.
 
@@ -348,6 +494,15 @@ def detect_workspace_owner_slot(
     if sid:
         for pdir in pdirs:
             cand = pdir / f"{sid}.jsonl"
+            cached_tail = tail_cache.get(cand) if tail_cache is not None else None
+            if cached_tail is not None:
+                org = _extract_owner_org_from_tail(cached_tail[0], start=cached_tail[1])
+                if org and org in org_to_slots:
+                    owner_org = org
+                    break
+                if cached_tail[1] == 0:
+                    # Entire file was already read into tail_cache; no second read needed.
+                    continue
             if cand.is_file():
                 org = detect_jsonl_owner_org(cand)
                 if org and org in org_to_slots:
@@ -584,24 +739,155 @@ def _match_interruption_signatures(line_bytes: bytes) -> tuple[bool, bool]:
     return latched, rate_limited
 
 
-def _analyze_interruption_tail(raw_tail: bytes, *, truncated: bool) -> tuple[bool, bool]:
-    """Scan bounded transcript tail bytes in chronological order.
+_STOP = "stop"
+_RELEASE = "release"
+_NEUTRAL = ""
 
-    A later successful assistant response clears any earlier latch or rate-limit
-    flag in the tail. User prompts and tool results are ignored to prevent false
-    positives when editing code or discussing errors.
-    """
-    if not raw_tail:
-        return False, False
-    if truncated:
-        nl = raw_tail.find(b"\n")
-        if nl == -1:
-            return False, False
-        raw_tail = raw_tail[nl + 1 :]
+_WRAPPER_TAG = re.compile(r"^\s*<[a-z][a-z0-9_-]{0,40}>")
+"""A user record whose text opens with a tag (``<command-name>``,
+``<local-command-stdout>``, ``<task-notification>``) was written by Claude Code
+around a slash command or a background task, not typed by the person. That the
+person never starts a prompt this way is a judgment, not a measurement."""
 
-    latched = False
-    rate_limited = False
-    for raw_line in raw_tail.splitlines():
+
+def _record_timestamp(obj: Mapping[str, Any]) -> float | None:
+    """A record's ``timestamp`` (ISO 8601 with a zone) as epoch seconds, else ``None``.
+    A stamp with no zone is not guessed into one."""
+    value = obj.get("timestamp")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    seconds = stamp.timestamp()
+    return seconds if math.isfinite(seconds) else None
+
+
+def _is_persons_text(obj: Mapping[str, Any]) -> bool:
+    """True for a ``user`` record the person typed: not a tool result, not a meta
+    record, not a wrapper Claude Code writes around a command or a task notice."""
+    if obj.get("isMeta") or obj.get("toolUseResult") is not None or obj.get("tool_use_id"):
+        return False
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, Mapping) else obj.get("content")
+    text = ""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        for item in content:
+            if isinstance(item, Mapping):
+                kind = str(item.get("type") or "").strip().lower()
+                if kind == "tool_result":
+                    return False
+                if kind == "text" and isinstance(item.get("text"), str) and not text:
+                    text = item["text"]
+                elif kind == "image" and not text:
+                    text = "[image]"
+            elif isinstance(item, str) and not text:
+                text = item
+    if not text.strip():
+        return False
+    return not _WRAPPER_TAG.match(text)
+
+
+def _classify_record(obj: Mapping[str, Any], line_bytes: bytes) -> tuple[str, bool, bool]:
+    """What one transcript record means for a stop: ``(kind, credits, rate)``.
+
+    ``kind`` is :data:`_STOP` for a record that carries a credits or rate-limit
+    signature where an error can be (never a prompt, a tool result or a
+    progress line, which can quote the words), :data:`_RELEASE` for the person's
+    own text or an assistant reply that is not an error, and :data:`_NEUTRAL` for
+    everything else: queued notices, scheduled-task and system records,
+    snapshots, hook records (SPEC-CAPACITY 13.10)."""
+    rec_type = str(obj.get("type") or "").strip().lower()
+    if rec_type == "user":
+        return (_RELEASE if _is_persons_text(obj) else _NEUTRAL), False, False
+    if rec_type == "assistant":
+        msg = obj.get("message")
+        msg_map = msg if isinstance(msg, Mapping) else {}
+        model = str(msg_map.get("model") or "").strip().lower()
+        usage = msg_map.get("usage")
+        usage_map = usage if isinstance(usage, Mapping) else {}
+        has_real_tokens = (
+            (
+                _int_or_zero(usage_map.get("input_tokens")) > 0
+                or _int_or_zero(usage_map.get("output_tokens")) > 0
+                or _int_or_zero(usage_map.get("cache_read_input_tokens")) > 0
+                or _int_or_zero(usage_map.get("cache_creation_input_tokens")) > 0
+            )
+            and bool(model)
+            and model != "<synthetic>"
+        )
+        is_err_obj = bool(
+            obj.get("isApiErrorMessage")
+            or obj.get("is_error")
+            or obj.get("error")
+            or msg_map.get("error")
+            or model == "<synthetic>"
+        )
+        if not is_err_obj and has_real_tokens:
+            return _RELEASE, False, False
+        m_latch, m_rl = _match_interruption_signatures(line_bytes)
+        if m_latch or m_rl:
+            return _STOP, m_latch, m_rl
+        if not is_err_obj and _has_assistant_content(msg_map):
+            return _RELEASE, False, False
+        return _NEUTRAL, False, False
+
+    subtype = str(obj.get("subtype") or "").strip().lower()
+    is_explicit_err = bool(obj.get("isApiErrorMessage") or obj.get("is_error") or obj.get("error"))
+    # Skip tool-result records (bash/test stderr mentioning rate limits) and
+    # multi-line traceback payloads inside generic `result` records.
+    if obj.get("tool_use_id") or obj.get("toolUseResult"):
+        return _NEUTRAL, False, False
+    is_result_err = False
+    if rec_type == "result" and is_explicit_err:
+        res_text = obj.get("result")
+        if res_text is None:
+            res_text = obj.get("error")
+        if isinstance(res_text, str):
+            low_res = res_text.lower()
+            if (
+                len(res_text) <= 400
+                and "traceback (most recent call last)" not in low_res
+                and "assertionerror" not in low_res
+                and "\n  file \"" not in low_res
+            ):
+                is_result_err = True
+        else:
+            is_result_err = True
+    is_error_candidate = (
+        rec_type in ("error", "api_error")
+        or (rec_type == "system" and (subtype in ("", "api_error", "error", "rate_limit") or is_explicit_err))
+        or is_result_err
+        or (rec_type == "" and is_explicit_err)
+    )
+    if not is_error_candidate:
+        return _NEUTRAL, False, False
+    m_latch, m_rl = _match_interruption_signatures(line_bytes)
+    if m_latch or m_rl:
+        return _STOP, m_latch, m_rl
+    return _NEUTRAL, False, False
+
+
+_StopState = tuple[bool, bool, "float | None"]
+"""``(latched_credits, hit_rate_limit, limit_since)``."""
+
+_NO_STOP: _StopState = (False, False, None)
+
+
+def _fold_records(lines: Iterable[bytes], state: _StopState) -> _StopState:
+    """Apply transcript records in order to a stop state. A stop sets its flag and,
+    when no stop is already held, its own time; the person's text or a good reply
+    clears both; any other record leaves the state as it was."""
+    credits, rate, since = state
+    for raw_line in lines:
         line_bytes = raw_line.strip()
         if not line_bytes:
             continue
@@ -611,71 +897,286 @@ def _analyze_interruption_tail(raw_tail: bytes, *, truncated: bool) -> tuple[boo
             continue
         if not isinstance(obj, Mapping):
             continue
-        rec_type = str(obj.get("type") or "").strip().lower()
-        if rec_type == "user":
-            continue
-        if rec_type == "assistant":
-            msg = obj.get("message")
-            msg_map = msg if isinstance(msg, Mapping) else {}
-            model = str(msg_map.get("model") or "").strip().lower()
-            usage = msg_map.get("usage")
-            usage_map = usage if isinstance(usage, Mapping) else {}
-            has_real_tokens = (
-                (
-                    _int_or_zero(usage_map.get("input_tokens")) > 0
-                    or _int_or_zero(usage_map.get("output_tokens")) > 0
-                    or _int_or_zero(usage_map.get("cache_read_input_tokens")) > 0
-                    or _int_or_zero(usage_map.get("cache_creation_input_tokens")) > 0
-                )
-                and bool(model)
-                and model != "<synthetic>"
-            )
-            is_err_obj = bool(
-                obj.get("isApiErrorMessage")
-                or obj.get("is_error")
-                or obj.get("error")
-                or msg_map.get("error")
-                or model == "<synthetic>"
-            )
-            if not is_err_obj and has_real_tokens:
-                latched = False
-                rate_limited = False
-                continue
-            m_latch, m_rl = _match_interruption_signatures(line_bytes)
-            if m_latch or m_rl:
-                if m_latch:
-                    latched = True
-                if m_rl:
-                    rate_limited = True
-                continue
-            if not is_err_obj and _has_assistant_content(msg_map):
-                latched = False
-                rate_limited = False
-            continue
+        kind, m_latch, m_rl = _classify_record(obj, line_bytes)
+        if kind == _RELEASE:
+            credits, rate, since = False, False, None
+        elif kind == _STOP:
+            held = credits or rate
+            credits, rate = credits or m_latch, rate or m_rl
+            if not held or since is None:
+                since = _record_timestamp(obj)
+    return credits, rate, since
 
-        subtype = str(obj.get("subtype") or "").strip().lower()
-        is_explicit_err = bool(
-            obj.get("isApiErrorMessage")
-            or obj.get("is_error")
-            or obj.get("error")
-        )
-        is_error_candidate = (
-            rec_type in ("error", "api_error")
-            or (
-                rec_type == "system"
-                and (subtype in ("", "api_error", "error", "rate_limit") or is_explicit_err)
-            )
-            or (rec_type == "result" and is_explicit_err)
-            or (rec_type == "" and is_explicit_err)
-        )
-        if not is_error_candidate:
-            continue
-        m_latch, m_rl = _match_interruption_signatures(line_bytes)
-        if m_latch:
-            latched = True
-        if m_rl:
-            rate_limited = True
-    return latched, rate_limited
+
+def _analyze_interruption_tail(raw_tail: bytes, *, truncated: bool) -> tuple[bool, bool]:
+    """Scan bounded transcript tail bytes in chronological order.
+
+    A later successful assistant response, or the person's own text, clears any
+    earlier latch or rate-limit flag in the tail. Prompts and tool results never
+    raise a flag, so editing code or discussing errors is no false positive.
+    """
+    credits, rate, _since = _analyze_tail_state(raw_tail, truncated=truncated)
+    return credits, rate
+
+
+def _analyze_tail_state(raw_tail: bytes, *, truncated: bool) -> _StopState:
+    """:func:`_analyze_interruption_tail` with the stop's own time."""
+    if not raw_tail:
+        return _NO_STOP
+    if truncated:
+        nl = raw_tail.find(b"\n")
+        if nl == -1:
+            return _NO_STOP
+        raw_tail = raw_tail[nl + 1 :]
+    return _fold_records(raw_tail.splitlines(), _NO_STOP)
+
+
+LIMIT_LATCH_MAX_ENTRIES = 4096
+"""Hard cap on the latch's memory. A pass prunes it to the processes still running;
+the cap holds even for a caller that never prunes (a session per entry, a few
+hundred bytes: no transcript text, at most three org ids)."""
+
+_LATCH_CATCHUP_BYTES = 256 * 1024
+"""While a stop is held, a pass reads at most this much of what the transcript grew
+by since the last pass, so a release written among a burst of records is not
+missed. More than this unseen means the pass lost track: the state is then
+derived again from what it read, as on a first sighting."""
+
+
+@dataclass
+class _LatchEntry:
+    """What the latch remembers about one (pid, session id): where its transcript
+    was read up to, and the stop it holds."""
+
+    path: str
+    offset: int
+    """Bytes of the transcript already applied: the end of the last whole record read."""
+    seen_size: int
+    seen_mtime_ns: int
+    credits: bool = False
+    rate: bool = False
+    since: float | None = None
+    proc_start: str | None = None
+    """The registry's ``procStart`` for this pid when the entry was made: a pid that
+    later shows another start is another process, and the entry is not its."""
+    owner_marks: tuple[tuple[int, str] | None, ...] = (None, None, None)
+    """Per :data:`_OWNER_NEEDLES`, the latest whole record read that carries the
+    needle and names an org: ``(offset of the record's line, org)``. Enough for the
+    owner lookup to get, with no read, the answer it would get from the last 16 KiB
+    (:func:`_owner_hint`); no transcript text is kept, only an org id."""
+
+
+_OWNER_ORG_MAX_CHARS = 128
+"""An org longer than this is no identity's org (those are UUIDs) and is not kept,
+so a strange record cannot make a latch entry large."""
+
+
+def _latest_owner_marks(
+    data: bytes, base: int, marks: tuple[tuple[int, str] | None, ...]
+) -> tuple[tuple[int, str] | None, ...]:
+    """*marks* moved forward by *data*: whole records starting at transcript offset
+    *base* (on a line boundary). Searched from the end, as the owner lookup does."""
+    out = list(marks)
+    for index, needle in enumerate(_OWNER_NEEDLES):
+        pos = data.rfind(needle)
+        while pos != -1:
+            line_start = data.rfind(b"\n", 0, pos) + 1
+            line_end = data.find(b"\n", pos)
+            if line_end == -1:
+                line_end = len(data)
+            org = _org_of_line(data[line_start:line_end])
+            if org is not None and len(org) <= _OWNER_ORG_MAX_CHARS:
+                out[index] = (base + line_start, org)
+                break
+            if line_start <= 0:
+                break
+            pos = data.rfind(needle, 0, line_start - 1)
+    return tuple(out)
+
+
+def _owner_hint(entry: "_LatchEntry", size: int) -> tuple[bytes, int]:
+    """A ``tail_cache`` value from which :func:`detect_workspace_owner_slot` gets the
+    answer it would get from the transcript's last 16 KiB, without reading it.
+
+    The window starts at ``size - 16 KiB``; a record counts when its line starts
+    inside it (any record when the window holds the whole file), as in
+    :func:`_extract_owner_org_from_tail`. No org in the window gives an empty buffer
+    with the window's start, so the lookup falls back to its 256 KiB read exactly
+    when it did with the bytes in hand."""
+    window = max(0, size - _INTERRUPTION_TAIL_BYTES)
+    for mark in entry.owner_marks:
+        if mark is not None and (window == 0 or mark[0] > window):
+            return b"\n" + json.dumps({"organizationUuid": mark[1]}).encode("utf-8"), window
+    return b"", window
+
+
+def _registry_process_running(pid: int, proc_start: str | None) -> bool:
+    """The check :func:`read_registry` makes for a record, and no other: the pid is
+    alive and its start is the one the record gave."""
+    return _pid_alive(pid) and _pid_matches_proc_start(pid, proc_start)
+
+
+class LimitLatch:
+    """A stop at a limit or on credits, held for as long as its process lives.
+
+    Measured over 900 transcripts (SPEC-CAPACITY 13.10): a stopped session goes on
+    writing queued notices of background tasks, scheduled-task and system records
+    while it waits, and the person comes back after a median of 1,180 s. So once a
+    stop is seen for a (pid, session id) its flag holds until a later record is the
+    person's own text or an assistant reply that is not an error; no time window
+    ends it, and growth alone does not. Each pass reads only what a transcript grew
+    by (bounded), and :meth:`prune` keeps the memory to the sessions that are live.
+    Safe to share between threads."""
+
+    def __init__(self, max_entries: int = LIMIT_LATCH_MAX_ENTRIES) -> None:
+        self._max = max(1, int(max_entries))
+        self._entries: dict[tuple[int, str], _LatchEntry] = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def _get(self, key: tuple[int, str]) -> _LatchEntry | None:
+        with self._lock:
+            return self._entries.get(key)
+
+    def _put(self, key: tuple[int, str], entry: _LatchEntry) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+            while len(self._entries) >= self._max:
+                self._entries.pop(next(iter(self._entries)))
+            self._entries[key] = entry
+
+    def prune(
+        self,
+        live: Iterable[tuple[int, str]],
+        *,
+        running: Callable[[int, str | None], bool] | None = None,
+    ) -> None:
+        """Forget the stop of every process that ended: a new process starts from
+        what its transcript says.
+
+        *live* are the (pid, session id) pairs this pass read; they are kept. With no
+        *running*, every other entry is forgotten (the caller vouches that *live* is
+        the whole fleet). With *running* (what :func:`collect` passes), an entry this
+        pass did not read is kept while ``running(pid, proc_start)`` says that same
+        process still runs: a registry record unreadable for one pass, or pinned
+        profiles not scanned, must not drop a held stop (SPEC-CAPACITY 13.10). It is
+        forgotten when the process is gone, when the pid now has another start, or
+        when this pass read the pid's record and it names another session."""
+        keep = {(int(pid), str(sid)) for pid, sid in live}
+        live_pids = {pid for pid, _sid in keep}
+        with self._lock:
+            absent = [(key, entry.proc_start) for key, entry in self._entries.items() if key not in keep]
+        drop = [
+            key
+            for key, proc_start in absent
+            if running is None or key[0] in live_pids or not running(key[0], proc_start)
+        ]
+        with self._lock:
+            for key in drop:
+                self._entries.pop(key, None)
+
+
+_LIMIT_LATCH = LimitLatch()
+"""The latch :func:`collect` uses: one per process, so a stop outlives the pass that saw it."""
+
+
+def _read_span(path: Path, start: int, size: int) -> bytes | None:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            return fh.read(max(0, size - start))
+    except OSError:
+        return None
+
+
+def _latched_state(
+    cand: Path,
+    st: os.stat_result,
+    key: tuple[int, str],
+    latch: LimitLatch,
+    tail_cache: dict[Path, tuple[bytes, int]] | None,
+    proc_start: Any = None,
+) -> _StopState:
+    """The stop state of one live session, reading only what its transcript grew by.
+
+    Also leaves in *tail_cache* what the owner lookup needs (:func:`_owner_hint`),
+    so an unchanged transcript costs no read there either."""
+    path = str(cand)
+    size = int(st.st_size)
+    start_text = str(proc_start).strip() if proc_start else None
+    entry = latch._get(key)
+    if entry is not None and entry.proc_start and start_text and entry.proc_start != start_text:
+        # The pid came back with another start: another process, not this entry's.
+        entry = None
+    if (
+        entry is not None
+        and entry.path == path
+        and entry.seen_size == size
+        and entry.seen_mtime_ns == st.st_mtime_ns
+    ):
+        if tail_cache is not None:
+            tail_cache[cand] = _owner_hint(entry, size)
+        return entry.credits, entry.rate, entry.since
+    grows = entry is not None and entry.path == path and size >= entry.offset
+    if grows:
+        assert entry is not None
+        held = entry.credits or entry.rate
+        bound = _LATCH_CATCHUP_BYTES if held else _INTERRUPTION_TAIL_BYTES
+        start = max(entry.offset, size - bound)
+        lost = start > entry.offset
+        state: _StopState = _NO_STOP if lost else (entry.credits, entry.rate, entry.since)
+        cut_head = lost
+    else:
+        start = max(0, size - _INTERRUPTION_TAIL_BYTES)
+        state = _NO_STOP
+        cut_head = start > 0
+    raw = _read_span(cand, start, size) if size > start else b""
+    if raw is None:
+        return (entry.credits, entry.rate, entry.since) if grows and entry is not None else _NO_STOP
+    body_start = 0
+    if cut_head:
+        nl = raw.find(b"\n")
+        body_start = len(raw) if nl == -1 else nl + 1
+    body = raw[body_start:]
+    last_nl = body.rfind(b"\n")
+    whole, rest = (body[: last_nl + 1], body[last_nl + 1 :]) if last_nl != -1 else (b"", body)
+    lines = whole.splitlines()
+    applied = start + body_start + len(whole)
+    if rest.strip():
+        # A last record with no newline yet is applied only once it parses whole;
+        # half a line still being written waits for the next pass.
+        try:
+            json.loads(rest.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        else:
+            lines.append(rest)
+            applied = size
+    state = _fold_records(lines, state)
+    body_offset = start + body_start
+    marks = _latest_owner_marks(
+        body[: applied - body_offset],
+        body_offset,
+        entry.owner_marks if grows and entry is not None else (None, None, None),
+    )
+    fresh = _LatchEntry(
+        path=path,
+        offset=applied,
+        seen_size=size,
+        seen_mtime_ns=int(st.st_mtime_ns),
+        credits=state[0],
+        rate=state[1],
+        since=state[2],
+        proc_start=start_text,
+        owner_marks=marks,
+    )
+    latch._put(key, fresh)
+    if tail_cache is not None:
+        tail_cache[cand] = _owner_hint(fresh, size)
+    return state
 
 
 def detect_session_interruptions(
@@ -684,20 +1185,31 @@ def detect_session_interruptions(
     *,
     max_age_s: float = 180.0,
     now: float | None = None,
+    records: Sequence[Mapping[str, Any]] | None = None,
+    tail_cache: dict[Path, tuple[bytes, int]] | None = None,
+    latch: LimitLatch | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Detect usage-credits latches and hard rate-limit hits in live sessions.
 
     Reads ``sessionId`` from live interactive ``<pid>.json`` records under
-    *sessions_dir*, locates each ``<sessionId>.jsonl`` across *projects_roots*,
-    checks ``mtime`` against *max_age_s*, and tail-reads at most 16 KiB per
-    qualifying file. Never reads whole transcripts and never logs or returns
-    prompt or transcript text.
+    *sessions_dir* (or reuses pre-read *records*) and locates each
+    ``<sessionId>.jsonl`` across *projects_roots*.
 
-    Returns ``{pid: {"session_id": str, "latched_credits": bool,
-    "hit_rate_limit": bool}}`` for sessions currently in an interrupted state.
+    With a *latch* (what :func:`collect` passes) a stop holds while its process
+    lives, until the person's own text or a good reply follows it; *max_age_s* is
+    not applied, and each pass reads only what a transcript grew by, at most
+    16 KiB, or 256 KiB while a stop is held. Without one, a file older than
+    *max_age_s* is skipped and the 16 KiB tail is judged alone.
+
+    Never reads whole transcripts and never logs or returns prompt or
+    transcript text. Returns ``{pid: {"session_id": str, "latched_credits": bool,
+    "hit_rate_limit": bool, "limit_since": float | None}}`` for sessions
+    currently in an interrupted state; ``limit_since`` is the stop record's own
+    ``timestamp``.
     """
     sess_path = Path(sessions_dir)
-    records, _unreadable = read_registry(sess_path)
+    if records is None:
+        records, _unreadable = read_registry(sess_path)
     if not records:
         return {}
 
@@ -725,20 +1237,27 @@ def detect_session_interruptions(
             st = cand.stat()
         except OSError:
             continue
-        if max_age_s >= 0.0 and (now_ts - st.st_mtime) > max_age_s:
-            continue
-        try:
-            with cand.open("rb") as fh:
-                fh.seek(0, os.SEEK_END)
-                size = fh.tell()
-                if size <= 0:
-                    continue
-                start = max(0, size - _INTERRUPTION_TAIL_BYTES)
-                fh.seek(start)
-                raw_tail = fh.read(_INTERRUPTION_TAIL_BYTES)
-        except OSError:
-            continue
-        latched, rate_limited = _analyze_interruption_tail(raw_tail, truncated=(start > 0))
+        if latch is not None:
+            latched, rate_limited, since = _latched_state(
+                cand, st, (pid, sid), latch, tail_cache, record.get("procStart")
+            )
+        else:
+            if max_age_s >= 0.0 and (now_ts - st.st_mtime) > max_age_s:
+                continue
+            try:
+                with cand.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    if size <= 0:
+                        continue
+                    start = max(0, size - _INTERRUPTION_TAIL_BYTES)
+                    fh.seek(start)
+                    raw_tail = fh.read(_INTERRUPTION_TAIL_BYTES)
+            except OSError:
+                continue
+            if tail_cache is not None:
+                tail_cache[cand] = (raw_tail, start)
+            latched, rate_limited, since = _analyze_tail_state(raw_tail, truncated=(start > 0))
         if latched or rate_limited:
             prev = out.get(pid)
             if prev is not None:
@@ -746,12 +1265,14 @@ def detect_session_interruptions(
                     "session_id": sid,
                     "latched_credits": bool(prev["latched_credits"] or latched),
                     "hit_rate_limit": bool(prev["hit_rate_limit"] or rate_limited),
+                    "limit_since": prev.get("limit_since") if prev.get("limit_since") is not None else since,
                 }
             else:
                 out[pid] = {
                     "session_id": sid,
                     "latched_credits": latched,
                     "hit_rate_limit": rate_limited,
+                    "limit_since": since,
                 }
             LOGGER.debug(
                 "fleet: session interruption pid=%d latched_credits=%s hit_rate_limit=%s",
@@ -762,12 +1283,60 @@ def detect_session_interruptions(
     return out
 
 
+_MONTHS = {
+    name: index
+    for index, name in enumerate(
+        ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), start=1
+    )
+}
+
+
+def _status_since(value: Any, *, now: float) -> float | None:
+    """``statusUpdatedAt`` as epoch seconds. Only a positive number above 1e11
+    (milliseconds) counts; a bool, a text, a seconds-sized number, a value that
+    is not finite or a time after *now* is ``None``, never a guess."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 1e11:
+        return None
+    seconds = number / 1000.0
+    if seconds > now:
+        return None
+    return seconds
+
+
+def _proc_start(value: Any) -> float | None:
+    """``procStart`` (``'Tue Dec  1 09:03:23 2026'``, local time) as epoch seconds.
+
+    Parsed by hand with English month names, so a process locale cannot change
+    the answer; anything else is ``None``."""
+    if not isinstance(value, str):
+        return None
+    parts = value.split()
+    if len(parts) != 5:
+        return None
+    _weekday, month_name, day, clock, year = parts
+    month = _MONTHS.get(month_name)
+    pieces = clock.split(":")
+    if month is None or len(pieces) != 3 or not all(p.isdigit() for p in (day, year, *pieces)):
+        return None
+    hour, minute, second = (int(p) for p in pieces)
+    if not (1 <= int(day) <= 31 and hour < 24 and minute < 60 and second < 61 and 1970 <= int(year) < 3000):
+        return None
+    try:
+        return float(time.mktime((int(year), month, int(day), hour, minute, second, 0, 0, -1)))
+    except (OverflowError, ValueError):
+        return None
+
+
 def _row_from_record(
     record: Mapping[str, Any],
     *,
     slot: int | None,
     pinned: bool,
     interruption: Mapping[str, Any] | None = None,
+    now: float | None = None,
 ) -> SessionRow:
     started = record.get("startedAt", 0)
     try:
@@ -777,11 +1346,15 @@ def _row_from_record(
     sid = str(record.get("sessionId", "") or "").strip()
     latched = False
     hit_rl = False
+    limit_since: float | None = None
     if interruption:
         intr_sid = str(interruption.get("session_id") or "").strip()
         if not intr_sid or not sid or intr_sid == sid:
             latched = bool(interruption.get("latched_credits", False))
             hit_rl = bool(interruption.get("hit_rate_limit", False))
+            stamp = interruption.get("limit_since")
+            if (latched or hit_rl) and isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                limit_since = float(stamp) if math.isfinite(float(stamp)) else None
     return SessionRow(
         pid=int(record["pid"]),
         cwd=str(record.get("cwd", "") or ""),
@@ -793,6 +1366,12 @@ def _row_from_record(
         session_id=sid,
         latched_credits=latched,
         hit_rate_limit=hit_rl,
+        status_since=_status_since(
+            record.get("statusUpdatedAt"), now=time.time() if now is None else float(now)
+        ),
+        entrypoint=str(record.get("entrypoint") or ""),
+        proc_start=_proc_start(record.get("procStart")),
+        limit_since=limit_since,
     )
 
 
@@ -970,6 +1549,7 @@ def collect(
     backup_dir: Path | None,
     active_slot: int | None,
     emails: Mapping[int, str] | None = None,
+    latch: LimitLatch | None = None,
 ) -> FleetSnapshot:
     """One fleet pass. Never raises; anything it could not learn becomes a note.
 
@@ -981,16 +1561,26 @@ def collect(
         emails: ``{slot: email}`` from the widget's own rows, merged with the
             identities on disk so a slot missing from either source is still
             scanned for pinned sessions.
+        latch: where a stop at a limit is remembered between passes; the
+            process's own :data:`_LIMIT_LATCH` by default. At the end of every
+            pass it forgets the processes that ended (or whose pid now has
+            another start); a session this pass did not read, but whose process
+            still runs, keeps its stop.
     """
     notes: list[str] = []
     rows: list[SessionRow] = []
+    stops = _LIMIT_LATCH if latch is None else latch
+    live_keys: set[tuple[int, str]] = set()
 
     default_dir = sessions_dir()
     records, unreadable = read_registry(default_dir)
+    tail_cache: dict[Path, tuple[bytes, int]] = {}
     default_interruptions: dict[int, dict[str, Any]] = {}
     if records:
         try:
-            default_interruptions = detect_session_interruptions(default_dir)
+            default_interruptions = detect_session_interruptions(
+                default_dir, records=records, tail_cache=tail_cache, latch=stops
+            )
         except Exception:
             default_interruptions = {}
     rows.extend(
@@ -1026,7 +1616,9 @@ def collect(
             prof_interruptions: dict[int, dict[str, Any]] = {}
             if profile_records:
                 try:
-                    prof_interruptions = detect_session_interruptions(directory)
+                    prof_interruptions = detect_session_interruptions(
+                        directory, records=profile_records, tail_cache=tail_cache, latch=stops
+                    )
                 except Exception:
                     prof_interruptions = {}
             rows.extend(
@@ -1044,6 +1636,11 @@ def collect(
             )
         else:
             pinned_scanned = True
+
+    for row in rows:
+        if row.session_id:
+            live_keys.add((row.pid, row.session_id))
+    stops.prune(live_keys, running=_registry_process_running)
 
     mappings = load_mappings(backup_dir, identities)
     resolved: list[SessionRow] = []
@@ -1063,18 +1660,17 @@ def collect(
                     current_slot=row.slot,
                     session_id=row.session_id or None,
                     pid=row.pid,
+                    tail_cache=tail_cache,
                 )
             except Exception:
                 owner_slot, org_shifted = None, False
         if pending or own or owner_slot is not None or org_shifted:
-            row = SessionRow(
-                pid=row.pid,
-                cwd=row.cwd,
-                name=row.name,
-                status=row.status,
-                started_at=row.started_at,
-                slot=row.slot,
-                pinned=row.pinned,
+            # ``replace``, never a field-by-field rebuild: the row is the registry's
+            # record plus what this pass learned. A rebuild that listed its fields
+            # dropped ``status_since``, ``entrypoint`` and ``proc_start`` for every
+            # row with a pin or an owner (15 of 15 on the Mac it was built for).
+            row = replace(
+                row,
                 mapped_slot=mapping.slot if pending else None,
                 mapped_email=(
                     mapping.email if pending and mapping.slot is None else ""
@@ -1082,9 +1678,6 @@ def collect(
                 pinned_here=own,
                 owner_slot=owner_slot,
                 org_shifted=org_shifted,
-                session_id=row.session_id,
-                latched_credits=row.latched_credits,
-                hit_rate_limit=row.hit_rate_limit,
             )
         resolved.append(row)
 

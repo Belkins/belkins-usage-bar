@@ -94,8 +94,13 @@ contends with the widget's flock.
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import email.utils
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None  # type: ignore[assignment]
 import hashlib
 import http.client
 import json
@@ -158,12 +163,16 @@ __all__ = [
     "HttpResponse",
     "UsageTransport",
     "UrllibTransport",
+    "best_codex_row",
     "coarse_duration",
     "decode_jwt_claims",
     "fleet_reset_label",
     "main",
     "pace_note",
     "pricing_tier_note",
+    "rename_codex_alias",
+    "safe_switch_codex_auth",
+    "set_codex_enabled",
     "title_reset_suffix",
 ]
 
@@ -1159,15 +1168,22 @@ class CodexAccountQuota:
 
     @property
     def soonest_reset_at(self) -> float | None:
-        """The earliest reset instant this account reports, across every window.
+        """The earliest future reset instant this account reports, across every window.
 
-        ``None`` when no window reported one. Windows the endpoint did not
-        date simply do not compete; nothing is assumed about them.
+        ``None`` when no window reported a reset after ``fetched_at``. Windows
+        the endpoint did not date simply do not compete; already-elapsed resets
+        cannot mask a genuinely upcoming reset on another window.
         """
+        return self.soonest_reset_at_after(self.fetched_at)
+
+    def soonest_reset_at_after(self, now: float) -> float | None:
+        """The earliest reported reset instant strictly after *now*, or ``None``."""
         candidates = [
             sample.reset_at
             for sample in (self.five_hour, self.seven_day, *(s for _n, s in self.scoped))
-            if sample is not None and sample.reset_at is not None
+            if sample is not None
+            and sample.reset_at is not None
+            and sample.reset_at > now
         ]
         return min(candidates) if candidates else None
 
@@ -1319,7 +1335,7 @@ class CodexAccountQuota:
             # so a reading too old to show a percentage is too old to show
             # these either (roadmap 10/11/12 under SPEC 4.3).
             info_notes=() if withheld else self.info_notes(now=now, pace_note=pace_note),
-            soonest_reset_at=None if withheld else self.soonest_reset_at,
+            soonest_reset_at=None if withheld else self.soonest_reset_at_after(now),
             # Read at `fetched_at` like the notes above: withheld with them.
             reset_credits_available=None if withheld else self.reset_credits_available,
             reset_credits_usable=None if withheld else self.reset_credits_usable,
@@ -1520,9 +1536,12 @@ class Registry:
             out.append(entry)
         return tuple(sorted(out, key=lambda e: (e.order, e.account_id)))
 
+    def _lock_path(self) -> Path:
+        return self._path.with_name(f".{self._path.name}.lock")
+
     def upsert(self, entry: RegistryEntry) -> bool:
         """Add *entry*, or replace the one with the same id. Returns success."""
-        with self._lock:
+        with self._lock, _file_lock(self._lock_path()):
             current = [e for e in self._read_for_write() if e.account_id != entry.account_id]
             current.append(entry)
             return self._write(current)
@@ -1534,12 +1553,29 @@ class Registry:
         the snapshot sidecar, so re-enabling shows the last reading with its
         true age instead of an empty row pretending to be new.
         """
-        with self._lock:
+        with self._lock, _file_lock(self._lock_path()):
             current = self._read_for_write()
             if not any(entry.account_id == account_id for entry in current):
                 return False
             updated = [
                 RegistryEntry(e.account_id, e.alias, flag, e.order)
+                if e.account_id == account_id
+                else e
+                for e in current
+            ]
+            return self._write(updated)
+
+    def rename_alias(self, account_id: str, new_alias: str) -> bool:
+        """Update one account's alias cleanly under cross-process lock."""
+        cleaned = str(new_alias or "").strip()
+        if not cleaned:
+            return False
+        with self._lock, _file_lock(self._lock_path()):
+            current = self._read_for_write()
+            if not any(entry.account_id == account_id for entry in current):
+                return False
+            updated = [
+                RegistryEntry(e.account_id, cleaned, e.enabled, e.order)
                 if e.account_id == account_id
                 else e
                 for e in current
@@ -1571,6 +1607,100 @@ class Registry:
         return ok
 
 
+@contextlib.contextmanager
+def _file_lock(lock_path: Path):
+    """Advisory cross-process exclusive flock (best-effort on non-POSIX)."""
+    if _fcntl is None:
+        yield
+        return
+    fd: int | None = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _resolve_registry_entry(
+    entries: Sequence[RegistryEntry], query: str
+) -> tuple[RegistryEntry | None, str]:
+    """Match a Codex account by exact id, alias (case-insensitive), or unique id prefix."""
+    q = str(query or "").strip()
+    if not q:
+        return None, "missing Codex account identifier or alias"
+    ql = q.lower()
+    for entry in entries:
+        if entry.account_id == q:
+            return entry, ""
+    alias_matches = [e for e in entries if e.alias and e.alias.strip().lower() == ql]
+    if len(alias_matches) == 1:
+        return alias_matches[0], ""
+    if len(alias_matches) > 1:
+        return None, f"ambiguous Codex alias {q!r}; pass account id"
+    prefix_matches = [e for e in entries if e.account_id.lower().startswith(ql)]
+    if len(prefix_matches) == 1:
+        return prefix_matches[0], ""
+    if len(prefix_matches) > 1:
+        return None, f"ambiguous Codex account prefix {q!r}"
+    return None, f"unknown Codex account {q!r}"
+
+
+def set_codex_enabled(
+    alias_or_id: str,
+    enabled: bool,
+    *,
+    registry_path: os.PathLike[str] | str = CODEX_ACCOUNTS_REGISTRY_PATH,
+) -> tuple[bool, str]:
+    """Enable or disable a tracked Codex account by alias or account id."""
+    registry = Registry(registry_path)
+    entries = registry.entries()
+    entry, err = _resolve_registry_entry(entries, alias_or_id)
+    if entry is None:
+        return False, err
+    if not registry.set_enabled(entry.account_id, bool(enabled)):
+        return False, registry.last_error or f"failed to update {entry.alias or entry.account_id[:8]}"
+    label = entry.alias or entry.account_id[:8]
+    state_word = "enabled" if enabled else "disabled"
+    return True, f"Codex account {label} ({entry.account_id[:8]}) {state_word}"
+
+
+def rename_codex_alias(
+    old: str,
+    new: str,
+    *,
+    registry_path: os.PathLike[str] | str = CODEX_ACCOUNTS_REGISTRY_PATH,
+) -> tuple[bool, str]:
+    """Rename a tracked Codex account's alias by current alias or account id."""
+    cleaned = str(new or "").strip()
+    if not cleaned or any(ch in cleaned for ch in "\r\n\x00"):
+        return False, "new alias must be a non-empty single-line string"
+    if len(cleaned) > 64:
+        return False, "new alias must be at most 64 characters"
+    registry = Registry(registry_path)
+    entries = registry.entries()
+    entry, err = _resolve_registry_entry(entries, old)
+    if entry is None:
+        return False, err
+    if not registry.rename_alias(entry.account_id, cleaned):
+        return False, registry.last_error or f"failed to rename {entry.alias or entry.account_id[:8]}"
+    prev = entry.alias or entry.account_id[:8]
+    return True, f"renamed Codex account {prev} -> {cleaned} ({entry.account_id[:8]})"
+
+
 def _atomic_write_json(path: Path, payload: Any) -> bool:
     """Temp file + ``os.replace``, 0600. Never raises; returns success.
 
@@ -1594,6 +1724,8 @@ def _atomic_write_json(path: Path, payload: Any) -> bool:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, path)
         except BaseException:
@@ -1849,11 +1981,18 @@ class CredentialStore:
         in ``diagnostics()`` — a refused credential must say why, or the row
         just sits still forever.
         """
-        auth = self._dir / account_id / "auth.json"
+        auth_dir = self._dir / account_id
+        auth = auth_dir / "auth.json"
+        if auth_dir.is_symlink():
+            self.last_error = f"{account_id[:8]}: account dir is a symlink, refusing"
+            return None
         try:
-            st = auth.stat()
+            st = auth.lstat()
         except OSError as exc:
             self.last_error = f"{account_id[:8]}: auth.json unreadable ({type(exc).__name__})"
+            return None
+        if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
+            self.last_error = f"{account_id[:8]}: auth.json is a symlink or non-file, refusing"
             return None
         mode = stat_module.S_IMODE(st.st_mode)
         if mode & 0o077:
@@ -1908,8 +2047,11 @@ class CredentialStore:
         logged in as a different account is not a problem and says nothing.
         """
         try:
-            st = self._auth_path.stat()
+            st = self._auth_path.lstat()
         except OSError:
+            return None
+        if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
+            self.desktop_error = "~/.codex/auth.json is a symlink or non-file, refusing"
             return None
         mode = stat_module.S_IMODE(st.st_mode)
         if mode & 0o077:
@@ -2264,12 +2406,33 @@ runs, because the one it must not touch cannot be named. Not a valid account
 id, so it can never equal one."""
 
 _TERMINAL_REFRESH_ERRORS = frozenset(
-    {"invalid_grant", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"}
+    {
+        "invalid_grant",
+        "invalid_refresh_token",
+        "invalid_token",
+        "token_revoked",
+        "access_denied",
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "refresh_token_invalidated",
+    }
 )
-"""Grant refusals that end the refresh family. The last three are the codes the
-Codex CLI 0.155 binary names (evidence/codex-accounts-lane-codex-refresh-strings.txt);
-OpenAI sends them either flat (``{"error": "invalid_grant"}``) or nested
+"""Grant refusals that end the refresh family. Includes both RFC 6749
+(``invalid_grant``, ``access_denied``) and OpenAI's live ``/oauth/token``
+codes (``invalid_refresh_token``, ``invalid_token``, ``token_revoked``,
+``refresh_token_reused``, ``refresh_token_expired``,
+``refresh_token_invalidated``); OpenAI sends them either flat
+(``{"error": "invalid_refresh_token"}``) or nested
 (``{"error": {"code": "refresh_token_reused"}}``), so both shapes are read."""
+
+_REFRESH_BACKOFF_LADDER: tuple[float, ...] = (300.0, 600.0, 1800.0, 3600.0)
+"""Exponential backoff for transient refresh failures (URLError / 5xx) so an
+offline/degraded OAuth endpoint is not hammered flat every poll interval."""
+
+_DEAD_CREDENTIAL_POLL_SECONDS: float = 3600.0
+"""Parking cadence for accounts with a known-dead refresh family or expired
+access token; ``run_cycle_once`` still watches ``credential_sig`` every cycle
+so a fresh login wakes the account immediately."""
 
 
 def _refresh_error_code(body: Any) -> str:
@@ -2339,10 +2502,14 @@ def _read_auth_for_rotation(auth: Path) -> tuple[dict[str, Any] | None, str]:
     :meth:`CredentialStore.read`: a credential another user can read is one to
     rotate by hand, not one to rotate in place.
     """
+    if auth.parent.is_symlink():
+        return None, "account dir is a symlink, refusing to rotate it"
     try:
-        st = auth.stat()
+        st = auth.lstat()
     except OSError as exc:
         return None, f"auth.json unreadable ({type(exc).__name__})"
+    if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
+        return None, "auth.json is a symlink or non-file, refusing to rotate it"
     if stat_module.S_IMODE(st.st_mode) & 0o077:
         return None, f"auth.json is {stat_module.S_IMODE(st.st_mode):04o}, refusing to rotate it"
     try:
@@ -2475,9 +2642,10 @@ class TokenRefresher:
             now_fp = _auth_fingerprint(auth)
             if now_fp is not None and now_fp[2] != read_fp[2]:
                 return self._raced(account_id, label)
-            if error in _TERMINAL_REFRESH_ERRORS:
-                self._log(f"codex {label}: refresh refused ({error}) - relogin")
-                return RefreshOutcome(REFRESH_RELOGIN, error)
+            if error in _TERMINAL_REFRESH_ERRORS or response.status == 401:
+                reason_code = error or f"HTTP {response.status}"
+                self._log(f"codex {label}: refresh refused ({reason_code}) - relogin")
+                return RefreshOutcome(REFRESH_RELOGIN, reason_code)
             return self._failed(label, f"HTTP {response.status}" + (f" {error}" if error else ""))
         if not isinstance(body, Mapping):
             return self._failed(label, "grant body was not JSON")
@@ -2584,6 +2752,12 @@ class FetchState:
     """The last grant attempt ended ``failed``/``unsupported``. Brings the
     relogin countdown back: a refresh that is not working is no reason to hide
     the deadline. Cleared by a successful (or raced) rotation."""
+    refresh_failures: int = 0
+    """Consecutive transient refresh failures (URLError / 5xx / 4xx), driving
+    exponential backoff so a broken OAuth endpoint is never hammered flat."""
+    refresh_4xx_failures: int = 0
+    """Consecutive non-raced HTTP 400/401 refresh failures; 2 in a row
+    circuit-break into ``dead_refresh_sig`` / ``relogin``."""
     extra_info: str = ""
     """A relogin countdown that could not be the row's note because the plan is
     capped (the ``crit`` note wins); carried as an extra info line instead."""
@@ -3025,6 +3199,10 @@ class CodexAccountsSource:
                         # a fresh login landed. Forget the verdict, read now.
                         state.clear_note()
                         state.credential_sig = sig
+                        state.dead_refresh_sig = None
+                        state.last_refresh_failed = False
+                        state.refresh_failures = 0
+                        state.refresh_4xx_failures = 0
                         state.next_due_wall = 0.0
                 due = state.next_due_wall <= self._clock()
             if not due:
@@ -3222,18 +3400,40 @@ class CodexAccountsSource:
         its backoff on the very next cycle.
         """
         outcome = self._refresher.refresh(account_id, active=guard, label=label)
+        tripped_breaker = False
         with self._lock:
             if outcome.status in (REFRESH_OK, REFRESH_RACED):
                 # Ours or the CLI's, the file moved and this poll has seen it.
                 state.credential_sig = self._credential_sig(account_id)
                 state.last_refresh_failed = False
                 state.dead_refresh_sig = None
+                state.refresh_failures = 0
+                state.refresh_4xx_failures = 0
             elif outcome.status == REFRESH_RELOGIN:
                 # CX-2: terminal until the file changes. The refused grant did
                 # not touch the file, so its signature is the one we read.
                 state.dead_refresh_sig = self._widget_sig(account_id)
+                state.refresh_failures = 0
+                state.refresh_4xx_failures = 0
             else:
                 state.last_refresh_failed = True
+                state.refresh_failures += 1
+                detail = str(outcome.detail or "")
+                if detail.startswith(("HTTP 400", "HTTP 401")):
+                    state.refresh_4xx_failures += 1
+                    if state.refresh_4xx_failures >= 2:
+                        state.dead_refresh_sig = self._widget_sig(account_id)
+                        state.refresh_failures = 0
+                        state.refresh_4xx_failures = 0
+                        outcome = RefreshOutcome(REFRESH_RELOGIN, detail)
+                        tripped_breaker = True
+                else:
+                    state.refresh_4xx_failures = 0
+        if tripped_breaker:
+            self._log(
+                f"codex {label}: refresh circuit-breaker tripped after consecutive "
+                f"4xx ({outcome.detail}) - relogin"
+            )
         if outcome.status not in (REFRESH_OK, REFRESH_RELOGIN, REFRESH_RACED):
             self._note(f"{label}: {reason} refresh failed ({outcome.detail})")
         return outcome
@@ -3401,6 +3601,8 @@ class CodexAccountsSource:
                 # A new login moved the file: the dead family is gone with it.
                 state.dead_refresh_sig = None
                 state.last_refresh_failed = False
+                state.refresh_failures = 0
+                state.refresh_4xx_failures = 0
 
         widget = self._credentials.read(account_id)
         credential, backstop = self._choose_credential(account_id, widget, now)
@@ -3436,7 +3638,8 @@ class CodexAccountsSource:
                     state.credential_exp = credential.exp
                 self._finish(
                     state, account_id, note=NOTE_RELOGIN, kind=KIND_WARN,
-                    next_due=now + interval, reason=f"refresh refused ({outcome.detail})",
+                    next_due=now + max(interval, _DEAD_CREDENTIAL_POLL_SECONDS),
+                    reason=f"refresh refused ({outcome.detail})",
                 )
                 return
             # SMC-1: a refusal while the access token is still in date is not
@@ -3458,12 +3661,25 @@ class CodexAccountsSource:
         if credential.expired(now):
             # No request: an expired token has exactly one outcome and making
             # the call would only teach the endpoint our polling schedule.
+            # Dead refresh families park at 3600s (credential_sig wakes
+            # immediately on re-login); transient refresh failures back off
+            # exponentially along _REFRESH_BACKOFF_LADDER.
+            with self._lock:
+                is_dead = state.dead_refresh_sig is not None
+                ref_fails = state.refresh_failures
+            if is_dead or not attempted_refresh:
+                wait = max(interval, _DEAD_CREDENTIAL_POLL_SECONDS)
+            elif ref_fails > 0:
+                idx = min(ref_fails - 1, len(_REFRESH_BACKOFF_LADDER) - 1)
+                wait = max(interval, _REFRESH_BACKOFF_LADDER[idx])
+            else:
+                wait = interval
             self._finish(
                 state,
                 account_id,
                 note=NOTE_RELOGIN,
                 kind=KIND_WARN,
-                next_due=now + interval,
+                next_due=now + wait,
                 reason=f"access token expired {_format_instant(credential.exp)}",
             )
             return
@@ -3797,6 +4013,28 @@ class CodexAccountsSource:
                 # the file itself changes, or every launch buys one dead POST.
                 state = self._states.setdefault(account_id, FetchState())
                 state.dead_refresh_sig = (dead[0], dead[1])
+            saved_sig = record.get("credential_sig")
+            if isinstance(saved_sig, list) and len(saved_sig) == 2:
+                def _sig_pair(item: Any) -> tuple[int, int] | None:
+                    if (
+                        isinstance(item, list)
+                        and len(item) == 2
+                        and all(isinstance(v, int) and not isinstance(v, bool) for v in item)
+                    ):
+                        return (item[0], item[1])
+                    return None
+
+                w_sig = _sig_pair(saved_sig[0])
+                d_sig = _sig_pair(saved_sig[1])
+                if w_sig is not None or d_sig is not None:
+                    state = self._states.setdefault(account_id, FetchState())
+                    state.credential_sig = (w_sig, d_sig)
+            elif note:
+                # Legacy sidecar without credential_sig: seed from disk on cold
+                # start so run_cycle_once does not treat sig != None as a fresh
+                # login and temporarily wipe NOTE_RELOGIN before its staggered poll.
+                state = self._states.setdefault(account_id, FetchState())
+                state.credential_sig = self._credential_sig(account_id)
 
     def _save(self) -> bool:
         """Persist snapshots + notes (never counters, never a token). 0600."""
@@ -3820,6 +4058,12 @@ class CodexAccountsSource:
                 if state is not None and state.dead_refresh_sig is not None:
                     # [mtime_ns, size] of the refused file - a stat, not a secret.
                     accounts[account_id]["refresh_dead_sig"] = list(state.dead_refresh_sig)
+                if state is not None and state.credential_sig is not None:
+                    w_sig, d_sig = state.credential_sig
+                    accounts[account_id]["credential_sig"] = [
+                        list(w_sig) if w_sig is not None else None,
+                        list(d_sig) if d_sig is not None else None,
+                    ]
             payload: dict[str, Any] = {"version": _SNAPSHOT_VERSION, "accounts": accounts}
             if self._desktop_id:
                 # SEC-1: the last account ~/.codex was read as - an id, not a
@@ -3968,48 +4212,75 @@ def safe_switch_codex_auth(
     *,
     accounts_dir: os.PathLike[str] | str = CODEX_ACCOUNTS_DIR,
     auth_path: os.PathLike[str] | str = CODEX_AUTH_PATH,
+    registry_path: os.PathLike[str] | str | None = None,
 ) -> tuple[bool, str]:
-    """Safely switch ``~/.codex/auth.json`` to *target_account_id*.
+    """Safely switch ``~/.codex/auth.json`` to *target_account_id* (or alias).
 
     Only called by explicit operator switches or opt-in ``codex_autoswitch_enabled``
     — :class:`CodexAccountsSource` itself remains strictly read-only on *auth_path*.
 
     Protections before overwriting *auth_path*:
-    1. If *auth_path* currently holds a **tracked** account whose token was rotated by
+    1. Rejects path-traversal targets (``/``, ``\\``, ``..``), symlinks, leaky
+       credentials (``mode & 0o077``), missing ``access_token``, or mismatched
+       ``tokens.account_id`` before touching *auth_path*.
+    2. Serializes concurrent CLI/widget switches under an exclusive ``flock``.
+    3. If *auth_path* currently holds a **tracked** account whose token was rotated by
        the Codex CLI or ChatGPT app (newer ``exp`` or newer ``mtime_ns``), syncs those
        bytes atomically back to ``<accounts_dir>/<cur_id>/auth.json`` so single-use
        OpenAI refresh tokens are never lost (``refresh_token_reused`` protection).
-    2. If *auth_path* holds an **untracked** OAuth login or API-key config, backs it up
+    4. If *auth_path* holds an **untracked** OAuth login or API-key config, backs it up
        to ``<accounts_dir>/untracked-<id>/auth.json`` (0700/0600) so it is never lost.
-    3. Writes ``<accounts_dir>/<target_account_id>/auth.json`` to *auth_path* via a
-       ``0o600`` temporary file + ``os.replace``. Never logs token contents.
+    5. Writes ``<accounts_dir>/<target_account_id>/auth.json`` to *auth_path* via a
+       unique ``mkstemp`` (``0o600``) + ``fsync`` + ``os.replace``. Never logs tokens.
     """
+    raw_target = str(target_account_id or "").strip()
+    if (
+        not raw_target
+        or "/" in raw_target
+        or "\\" in raw_target
+        or ".." in raw_target
+        or "\x00" in raw_target
+    ):
+        return False, "invalid Codex target identifier"
+
     acct_root = Path(accounts_dir)
     dst = Path(auth_path)
-    src = acct_root / str(target_account_id).strip() / "auth.json"
-    if not src.is_file():
-        return False, f"credential file missing at {src}"
+
+    resolved_id = raw_target
+    if not (acct_root / resolved_id / "auth.json").exists() and registry_path is not None:
+        entry, _err = _resolve_registry_entry(Registry(registry_path).entries(), raw_target)
+        if entry is not None:
+            resolved_id = entry.account_id
+    if (
+        not resolved_id
+        or "/" in resolved_id
+        or "\\" in resolved_id
+        or ".." in resolved_id
+        or Path(resolved_id).name != resolved_id
+    ):
+        return False, "invalid Codex account id"
 
     def _atomic_write_0600(target: Path, payload: bytes) -> None:
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        tmp = Path(tmp_name)
         try:
-            os.write(fd, payload)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
         except BaseException:
             try:
-                os.close(fd)
-            except OSError:
-                pass
-            try:
-                tmp.unlink()
+                tmp.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
-        else:
-            os.close(fd)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
 
     def _token_exp(raw_obj: Any) -> float | None:
         if not isinstance(raw_obj, Mapping):
@@ -4024,85 +4295,119 @@ def safe_switch_codex_auth(
         exp_val = claims.get("exp") if isinstance(claims, Mapping) else None
         return float(exp_val) if isinstance(exp_val, (int, float)) else None
 
-    try:
-        src_bytes = src.read_bytes()
-        src_obj = json.loads(src_bytes.decode("utf-8"))
-        if not isinstance(src_obj, Mapping):
-            return False, f"invalid JSON object in {src}"
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
-        return False, f"unreadable credential at {src}: {type(exc).__name__}"
-
-    if dst.is_file():
+    lock_path = acct_root / ".switch.lock"
+    with _file_lock(lock_path):
+        src_dir = acct_root / resolved_id
+        src = src_dir / "auth.json"
+        if src_dir.is_symlink():
+            return False, f"refusing symlinked account dir for {resolved_id[:8]}"
         try:
-            dst_bytes = dst.read_bytes()
-            dst_stat = dst.stat()
-            dst_obj = json.loads(dst_bytes.decode("utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            dst_bytes = b""
-            dst_stat = None
-            dst_obj = None
+            src_st = src.lstat()
+        except OSError:
+            return False, f"credential file missing at {src}"
+        if stat_module.S_ISLNK(src_st.st_mode) or not stat_module.S_ISREG(src_st.st_mode):
+            return False, f"refusing symlink or non-file credential at {src}"
+        src_mode = stat_module.S_IMODE(src_st.st_mode)
+        if src_mode & 0o077:
+            return (
+                False,
+                f"credential at {src} has insecure permissions ({src_mode:04o}); chmod 600 required",
+            )
+        try:
+            if dst.is_symlink():
+                return False, f"refusing to overwrite symlinked auth path {dst}"
+        except OSError:
+            pass
 
-        if isinstance(dst_obj, Mapping) and dst_bytes:
-            toks = dst_obj.get("tokens")
-            cur_id = (
-                str(toks.get("account_id") or "").strip()
-                if isinstance(toks, Mapping)
-                else ""
+        try:
+            src_bytes = src.read_bytes()
+            src_obj = json.loads(src_bytes.decode("utf-8"))
+            if not isinstance(src_obj, Mapping):
+                return False, f"invalid JSON object in {src}"
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            return False, f"unreadable credential at {src}: {type(exc).__name__}"
+
+        src_tokens = src_obj.get("tokens")
+        if not isinstance(src_tokens, Mapping) or not _to_str(src_tokens.get("access_token")):
+            return False, f"credential at {src} has no access_token"
+        src_claimed_id = _to_str(src_tokens.get("account_id"))
+        if src_claimed_id and src_claimed_id != resolved_id:
+            return (
+                False,
+                f"credential account_id mismatch ({src_claimed_id[:8]} != {resolved_id[:8]})",
             )
-            has_usable_tokens = (
-                isinstance(toks, Mapping)
-                and isinstance(toks.get("access_token"), str)
-                and bool(toks.get("access_token"))
-            )
-            if cur_id:
-                cur_home = acct_root / cur_id
-                cur_tracked = cur_home / "auth.json"
-                if cur_tracked.is_file():
-                    if has_usable_tokens:
+
+        if dst.is_file() and not dst.is_symlink():
+            try:
+                dst_bytes = dst.read_bytes()
+                dst_stat = dst.stat()
+                dst_obj = json.loads(dst_bytes.decode("utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                dst_bytes = b""
+                dst_stat = None
+                dst_obj = None
+
+            if isinstance(dst_obj, Mapping) and dst_bytes:
+                toks = dst_obj.get("tokens")
+                cur_id = (
+                    str(toks.get("account_id") or "").strip()
+                    if isinstance(toks, Mapping)
+                    else ""
+                )
+                has_usable_tokens = (
+                    isinstance(toks, Mapping)
+                    and isinstance(toks.get("access_token"), str)
+                    and bool(toks.get("access_token"))
+                )
+                if cur_id and "/" not in cur_id and "\\" not in cur_id and ".." not in cur_id:
+                    cur_home = acct_root / cur_id
+                    cur_tracked = cur_home / "auth.json"
+                    if cur_tracked.is_file() and not cur_tracked.is_symlink() and not cur_home.is_symlink():
+                        if has_usable_tokens:
+                            try:
+                                tr_bytes = cur_tracked.read_bytes()
+                                tr_stat = cur_tracked.stat()
+                                tr_obj = json.loads(tr_bytes.decode("utf-8"))
+                                dst_exp = _token_exp(dst_obj)
+                                tr_exp = _token_exp(tr_obj)
+                                newer = False
+                                if dst_exp is not None and tr_exp is not None:
+                                    newer = dst_exp > tr_exp or (
+                                        dst_exp == tr_exp
+                                        and dst_stat is not None
+                                        and dst_stat.st_mtime_ns > tr_stat.st_mtime_ns
+                                        and dst_bytes != tr_bytes
+                                    )
+                                elif dst_stat is not None and dst_stat.st_mtime_ns > tr_stat.st_mtime_ns:
+                                    newer = dst_bytes != tr_bytes
+                                if newer:
+                                    _atomic_write_0600(cur_tracked, dst_bytes)
+                                    if cur_id == resolved_id:
+                                        src_bytes = dst_bytes
+                            except (OSError, ValueError, UnicodeDecodeError):
+                                pass
+                    else:
+                        # Preserve untracked OAuth login so switching never destroys it
+                        safe_tag = "".join(ch for ch in cur_id[:12] if ch.isalnum() or ch in "-_") or "unknown"
+                        backup_auth = acct_root / f"untracked-{safe_tag}" / "auth.json"
                         try:
-                            tr_bytes = cur_tracked.read_bytes()
-                            tr_stat = cur_tracked.stat()
-                            tr_obj = json.loads(tr_bytes.decode("utf-8"))
-                            dst_exp = _token_exp(dst_obj)
-                            tr_exp = _token_exp(tr_obj)
-                            newer = False
-                            if dst_exp is not None and tr_exp is not None:
-                                newer = dst_exp > tr_exp or (
-                                    dst_exp == tr_exp
-                                    and dst_stat is not None
-                                    and dst_stat.st_mtime_ns > tr_stat.st_mtime_ns
-                                    and dst_bytes != tr_bytes
-                                )
-                            elif dst_stat is not None and dst_stat.st_mtime_ns > tr_stat.st_mtime_ns:
-                                newer = dst_bytes != tr_bytes
-                            if newer:
-                                _atomic_write_0600(cur_tracked, dst_bytes)
-                                if cur_id == str(target_account_id).strip():
-                                    src_bytes = dst_bytes
-                        except (OSError, ValueError, UnicodeDecodeError):
+                            _atomic_write_0600(backup_auth, dst_bytes)
+                            os.chmod(backup_auth.parent, 0o700)
+                        except OSError:
                             pass
-                else:
-                    # Preserve untracked OAuth login so switching never destroys it
-                    safe_tag = "".join(ch for ch in cur_id[:12] if ch.isalnum() or ch in "-_") or "unknown"
-                    backup_auth = acct_root / f"untracked-{safe_tag}" / "auth.json"
+                elif dst_obj.get("OPENAI_API_KEY"):
+                    backup_auth = acct_root / "untracked-apikey" / "auth.json"
                     try:
                         _atomic_write_0600(backup_auth, dst_bytes)
                         os.chmod(backup_auth.parent, 0o700)
                     except OSError:
                         pass
-            elif dst_obj.get("OPENAI_API_KEY"):
-                backup_auth = acct_root / "untracked-apikey" / "auth.json"
-                try:
-                    _atomic_write_0600(backup_auth, dst_bytes)
-                    os.chmod(backup_auth.parent, 0o700)
-                except OSError:
-                    pass
 
-    try:
-        _atomic_write_0600(dst, src_bytes)
-    except OSError as exc:
-        return False, f"failed to write {dst}: {type(exc).__name__}"
-    return True, f"switched active Codex login to {str(target_account_id)[:8]}"
+        try:
+            _atomic_write_0600(dst, src_bytes)
+        except OSError as exc:
+            return False, f"failed to write {dst}: {type(exc).__name__}"
+    return True, f"switched active Codex login to {resolved_id[:8]}"
 
 
 def best_codex_row(rows: Sequence[AccountRow]) -> AccountRow | None:
@@ -4110,38 +4415,60 @@ def best_codex_row(rows: Sequence[AccountRow]) -> AccountRow | None:
 
     Pure: the ranking ``best`` prints and the menu's ``best:`` line shows, so
     the two cannot disagree. Among LIVE rows (negative slots) that are not
-    disabled and carry no ``warn``/``crit`` verdict, prefers rows whose 5-hour
-    window is below 95% and whose scoped windows are below 100%, picking the
-    lowest KNOWN weekly percentage below 100; when weekly percentages tie and
-    one account resets >= 6h sooner, prefers the sooner reset so expiring
-    quota is harvested first; otherwise ties go to the earlier row. Falls back
-    to any ``< 100%`` weekly row if all candidates have high 5-hour usage.
+    disabled and carry no ``warn``/``crit`` verdict, prefers rows whose live
+    (non-expired) 5-hour window is below 95% and whose live scoped windows are
+    below 100%, picking the lowest KNOWN live weekly percentage below 100 (or
+    live 5-hour percentage for 5h-only plans with no weekly bar). Expired
+    windows count as 0% rather than disqualifying a freshly reset seat. When
+    percentages tie and one account resets >= 6h sooner, prefers the sooner
+    reset so expiring quota is harvested first; otherwise ties go to the
+    earlier row. Falls back to any ``< 100%`` row if all candidates have high
+    5-hour usage.
     """
     _TIE_RESET_GAP_S = 6 * 3600.0
 
+    def _effective_pct(row: AccountRow) -> tuple[float | None, float | None, set[str]]:
+        expired = {str(w).strip().lower() for w in (getattr(row, "expired_windows", ()) or ()) if w}
+        sd_raw = row.seven_day_pct
+        fh_raw = getattr(row, "five_hour_pct", None)
+        sd_live: float | None = None
+        if sd_raw is not None:
+            sd_live = 0.0 if ("seven_day" in expired or "7d" in expired) else float(sd_raw)
+        fh_live: float | None = None
+        if fh_raw is not None:
+            fh_live = 0.0 if ("five_hour" in expired or "5h" in expired) else float(fh_raw)
+        primary = sd_live if sd_live is not None else fh_live
+        return primary, fh_live, expired
+
     def _pick(require_5h_room: bool) -> AccountRow | None:
         best: AccountRow | None = None
+        best_pct: float = 0.0
         for row in rows:
             if row.slot >= 0 or getattr(row, "disabled", False):
                 continue
             if getattr(row, "attention_kind", "") in (KIND_WARN, KIND_CRIT):
                 continue
-            pct = row.seven_day_pct
+            pct, fh_live, expired = _effective_pct(row)
             if pct is None or pct >= 100.0:
                 continue
             if require_5h_room:
-                fh = getattr(row, "five_hour_pct", None)
-                if fh is not None and float(fh) >= 95.0:
+                if fh_live is not None and fh_live >= 95.0:
                     continue
                 scoped = getattr(row, "scoped_windows", ()) or ()
-                if any(sp is not None and float(sp) >= 100.0 for _n, sp in scoped):
+                if any(
+                    sp is not None
+                    and str(name).strip().lower() not in expired
+                    and float(sp) >= 100.0
+                    for name, sp in scoped
+                ):
                     continue
             if best is None:
                 best = row
+                best_pct = pct
                 continue
-            best_pct = best.seven_day_pct or 0.0
             if pct < best_pct:
                 best = row
+                best_pct = pct
             elif pct == best_pct:
                 r_rst = getattr(row, "soonest_reset_at", None)
                 b_rst = getattr(best, "soonest_reset_at", None)
@@ -4151,6 +4478,7 @@ def best_codex_row(rows: Sequence[AccountRow]) -> AccountRow | None:
                     and (float(b_rst) - float(r_rst)) >= _TIE_RESET_GAP_S
                 ):
                     best = row
+                    best_pct = pct
         return best
 
     chosen = _pick(require_5h_room=True)

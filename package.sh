@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build dist/cc-usage-widget-<version>.zip from an explicit ALLOWLIST.
+# Build Belkins Usage Panel release archive dist/cc-usage-widget-<version>.zip
+# from an explicit ALLOWLIST.
 #
 # Why an allowlist and not a denylist: WIDGET_HOME defaults to this directory,
 # so a live install accumulates its own runtime state right here -
@@ -12,16 +13,14 @@
 #                                   your projects and worktrees)
 #   codex_scan_state_quota.json     your ChatGPT subscription used_percent,
 #                                   plan_type and reset time
-#   settings.json, widget.lock
+#   settings.json, widget.lock, credentials, backups, shims, helper scripts
 #
-# - and a hand-built zip from this directory ships all of it. The pre-Codex
-# dist zip omitted them only because it was built before those files existed;
-# the exclusion was manual, undocumented, and already incomplete. Listing what
+# - and a hand-built zip from this directory ships all of it. Listing what
 # goes IN cannot rot the same way: a new state file is excluded by default, and
 # a new source file that is genuinely missing fails the check below loudly.
 #
-# Usage:  ./package.sh [version]        (default: 1.0.0)
-#         ./package.sh --dry-run        print the file list and run the checks;
+# Usage:  ./package.sh [version]        (default: WIDGET_VERSION from contracts.py)
+#         ./package.sh --dry-run [ver]  print the file list and run all checks;
 #                                       build nothing
 
 set -euo pipefail
@@ -32,15 +31,28 @@ if [ "${1:-}" = "--dry-run" ]; then
   DRY_RUN=1
   shift
 fi
-VERSION="${1:-1.0.0}"
+
+DEFAULT_VERSION="$(sed -nE 's/^WIDGET_VERSION[^=]*=[[:space:]]*"([^"]+)".*/\1/p' cc_usage_widget/contracts.py | head -n 1)"
+DEFAULT_VERSION="${DEFAULT_VERSION:-1.0.0}"
+VERSION="${1:-$DEFAULT_VERSION}"
 NAME="cc-usage-widget-${VERSION}"
 OUT="dist/${NAME}.zip"
 
+# Runtime-state & secret leak guard (Rule 12). Applied to BOTH --dry-run and
+# the final zip listing via a here-string (never `cmd | grep -q` under pipefail,
+# where SIGPIPE on early match masks a leak).
+LEAK_GUARD_REGEX='rollups\.json|scan_state|settings\.json|settings\.local\.json|widget\.lock|belkins_shop\.json|\.bswap_last_switch\.json|\.widget_wake\.json|attribution\.json|audit_state\.json|codex_accounts\.json|codex_quota_snapshots\.json|codex-accounts/|notify\.json|notify_state\.json|history\.sqlite|dashboard\.html|antigravity_snapshot\.json|antigravity_statusline\.json|gemini_api_key\.json|update_check\.json|backup-state-|\.tmp|\.command|logs/|widget\.log|shims/|run\.sh'
+
+_check_no_leaks() {
+  local listing="$1"
+  if grep -E "$LEAK_GUARD_REGEX" <<<"$listing" >/dev/null; then
+    echo "PRIVATE RUNTIME STATE LEAKED INTO ${OUT}" >&2
+    exit 1
+  fi
+}
+
 # --- the allowlist ---------------------------------------------------------
 # The code half is DERIVED: every tracked .py in the package and in tests/.
-# A hand-kept list went stale (it had 11 of 20 modules - codex_accounts.py,
-# codex_login.py, fleet.py and the rest were missing, so the check below
-# refused every build) and a new module is the one thing it must never miss.
 # Outside a git checkout (an unpacked release) the .py files on disk are the
 # list. Runtime state never lives under these two directories.
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -88,8 +100,11 @@ for file in "${FILES[@]}"; do
   [ -f "$file" ] || { echo "allowlisted but absent: ${file}" >&2; exit 1; }
 done
 
+FILE_LIST="$(printf '%s\n' "${FILES[@]}")"
+_check_no_leaks "$FILE_LIST"
+
 if [ "$DRY_RUN" = 1 ]; then
-  printf '%s\n' "${FILES[@]}"
+  printf '%s\n' "$FILE_LIST"
   echo "dry run: ${#FILES[@]} files would go into ${OUT}; nothing written" >&2
   exit 0
 fi
@@ -115,15 +130,4 @@ echo "wrote ${OUT}"
 LISTING="$(unzip -l "$OUT")"
 tail -n +4 <<<"$LISTING"
 
-# Fail loudly if any runtime-state file made it in anyway (Rule 12).
-#
-# Read from $LISTING with a here-string, never `unzip -l | grep -q`: under
-# `set -o pipefail` grep -q exits on the first match, unzip dies of SIGPIPE, the
-# PIPELINE status is therefore non-zero, and the `if` concludes "no leak" for
-# exactly the input it was supposed to catch. Verified: the pipe form let a
-# deliberately allowlisted settings.json through with exit 0.
-if grep -E 'rollups\.json|scan_state|settings\.json|widget\.lock|belkins_shop\.json|\.bswap_last_switch\.json|attribution\.json|audit_state\.json|codex_accounts\.json|codex_quota_snapshots\.json|notify\.json|notify_state\.json|history\.sqlite|dashboard\.html' \
-    <<<"$LISTING" >/dev/null; then
-  echo "PRIVATE RUNTIME STATE LEAKED INTO ${OUT}" >&2
-  exit 1
-fi
+_check_no_leaks "$LISTING"

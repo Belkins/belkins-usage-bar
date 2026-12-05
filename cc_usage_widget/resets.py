@@ -148,6 +148,11 @@ _MONTH_MAP: Final[dict[str, int]] = {
     "december": 12,
 }
 
+_RECENT_PAST_RESET_GRACE_SECONDS: Final[float] = 1800.0
+"""Grace window (30 min) for bare local clock / weekday labels (``HH:MM``,
+``Mon HH:MM``) that just passed: keep them in the recent past so they register
+as rolled/elapsed rather than jumping +24h / +7d into a phantom future reset."""
+
 _NUM_RE: Final[re.Pattern[str]] = re.compile(r"^\d+(?:\.\d+)?$")
 _ISO_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 _CLOCK_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
@@ -370,7 +375,7 @@ def parse_reset_epoch(value: Any, *, now: float | None = None) -> float | None:
         if not _valid_hms(hh, mm, ss):
             return None
         cand = dt.datetime(base_dt.year, base_dt.month, base_dt.day, hh, mm, ss)
-        if cand.timestamp() < moment - PAST_RESET_SLACK_SECONDS:
+        if cand.timestamp() < moment - _RECENT_PAST_RESET_GRACE_SECONDS:
             next_day = base_dt.date() + dt.timedelta(days=1)
             cand = dt.datetime(next_day.year, next_day.month, next_day.day, hh, mm, ss)
         return _valid_epoch(cand.timestamp())
@@ -398,7 +403,7 @@ def parse_reset_epoch(value: Any, *, now: float | None = None) -> float | None:
             delta_days = (wd - base_dt.weekday()) % 7
             target_date = base_dt.date() + dt.timedelta(days=delta_days)
             cand = dt.datetime(target_date.year, target_date.month, target_date.day, hh, mm, ss)
-            if delta_days == 0 and cand.timestamp() < moment - PAST_RESET_SLACK_SECONDS:
+            if delta_days == 0 and cand.timestamp() < moment - _RECENT_PAST_RESET_GRACE_SECONDS:
                 target_date = base_dt.date() + dt.timedelta(days=7)
                 cand = dt.datetime(target_date.year, target_date.month, target_date.day, hh, mm, ss)
             return _valid_epoch(cand.timestamp())
@@ -499,15 +504,23 @@ def format_local_reset_label(epoch: float, *, now: float | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _vendor_display(vendor: str) -> str:
+    if str(vendor or "").strip().lower() == "antigravity":
+        return "Antigravity"
+    return vendor_label(vendor)  # type: ignore[arg-type]
+
+
 def _format_plan_label(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     text = raw.strip()
-    if not text:
+    if not text or text.lower() == "auto":
         return ""
-    mapped = _PLAN_LABELS.get(text)
+    mapped = _PLAN_LABELS.get(text.lower()) or _PLAN_LABELS.get(text)
     if mapped is not None:
         return mapped
+    if text.lower() in ("free", "ultra", "enterprise", "plus"):
+        return text.capitalize()
     match = _CLAUDE_PLAN_RE.match(text)
     if match is not None:
         words = " ".join(part.capitalize() for part in match.group(1).split("_"))
@@ -617,6 +630,8 @@ def _row_health_state(
     """
     if bool(getattr(row, "needs_relogin", False)):
         return True, True
+    if bool(getattr(row, "plan_expired", False)):
+        return False, True
 
     status = str(getattr(row, "status", "") or "").strip().lower()
     if status in _LOCKED_STATUSES:
@@ -1007,17 +1022,18 @@ def _codex_effective_used_pct(row: Any, moment: float) -> float | None:
 
 
 def _credit_used_pct(row: Any) -> float | None:
+    expired = _expired_set(row)
     sd = _safe_pct(getattr(row, "seven_day_pct", None))
-    if sd is not None:
+    if sd is not None and not _is_window_expired(expired, "seven_day", "7d"):
         return sd
-    vals = [
-        p
-        for p in (
-            _safe_pct(getattr(row, "five_hour_pct", None)),
-            *(_safe_pct(pct) for _n, pct in (getattr(row, "scoped_windows", ()) or ())),
-        )
-        if p is not None
-    ]
+    vals: list[float] = []
+    fh = _safe_pct(getattr(row, "five_hour_pct", None))
+    if fh is not None and not _is_window_expired(expired, "five_hour", "5h"):
+        vals.append(fh)
+    for name, pct in (getattr(row, "scoped_windows", ()) or ()):
+        p = _safe_pct(pct)
+        if p is not None and not _is_window_expired(expired, str(name)):
+            vals.append(p)
     return max(vals) if vals else None
 
 
@@ -1102,7 +1118,7 @@ def _build_recommendation(
         )
         alias_s = _short_alias(best_perish.alias)
         free_int = int(round(best_perish.free_pct or 0.0))
-        v_name = vendor_label(best_perish.vendor)  # type: ignore[arg-type]
+        v_name = _vendor_display(best_perish.vendor)
         if best_perish.is_active:
             headline = _fit_headline(
                 f"Burn {free_int}% free {best_perish.window} on {alias_s} ({best_perish.countdown_label} left)"
@@ -1176,7 +1192,7 @@ def _build_recommendation(
             )
             detail = (
                 f"{c_locked} Claude and {x_locked} Codex seats are locked behind "
-                f"re-login; refresh them via bswap add / codex login to recover capacity."
+                f"re-login; refresh them via bswap login <N> / bswap codex login to recover capacity."
             )
         elif c_locked >= ADVISOR_RELOGIN_MIN_SEATS:
             target_vendor = VENDOR_CLAUDE
@@ -1184,7 +1200,7 @@ def _build_recommendation(
                 f"Re-login {c_locked} locked Claude seats to recover capacity"
             )
             detail = (
-                f"{c_locked} Claude seats need re-authentication; run bswap add to "
+                f"{c_locked} Claude seats need re-authentication; run bswap login <N> to "
                 f"bring their weekly quota back online."
             )
         else:
@@ -1200,7 +1216,7 @@ def _build_recommendation(
             )
             detail = (
                 f"{x_locked} Codex seats need re-authentication{credit_clause}; "
-                f"run codex login to bring them back online."
+                f"run bswap codex login to bring them back online."
             )
         return FleetRecommendation(
             kind="relogin_capacity",
@@ -1275,6 +1291,100 @@ def _build_recommendation(
 # ---------------------------------------------------------------------------
 
 
+def _extract_antigravity_events(
+    antigravity: Any,
+    *,
+    moment: float,
+) -> list[ResetEvent]:
+    """Extract future ``ResetEvent``s from an optional Antigravity snapshot."""
+    if antigravity is None:
+        return []
+    if isinstance(antigravity, Mapping):
+        raw_buckets = antigravity.get("quota_buckets") or ()
+        raw_plan = antigravity.get("plan_tier")
+    else:
+        raw_buckets = getattr(antigravity, "quota_buckets", None) or ()
+        raw_plan = getattr(antigravity, "plan_tier", None)
+    if not raw_buckets or isinstance(raw_buckets, (str, bytes)):
+        return []
+
+    plan_lbl = _format_plan_label(raw_plan)
+    out: list[ResetEvent] = []
+    seen_windows: set[tuple[int, str]] = set()
+    for bucket in raw_buckets:
+        if bucket is None:
+            continue
+        if isinstance(bucket, Mapping):
+            raw_epoch = (
+                bucket.get("resets_at_epoch")
+                if bucket.get("resets_at_epoch") is not None
+                else bucket.get("reset_time")
+            )
+            raw_used = bucket.get("used_pct")
+            raw_rem_frac = bucket.get("remaining_fraction")
+            raw_label = bucket.get("label") or bucket.get("bucket_id") or "Gemini"
+            disabled = bool(bucket.get("disabled", False))
+        else:
+            raw_epoch = getattr(bucket, "resets_at_epoch", None)
+            if raw_epoch is None:
+                raw_epoch = getattr(bucket, "reset_time", None)
+            raw_used = getattr(bucket, "used_pct", None)
+            raw_rem_frac = getattr(bucket, "remaining_fraction", None)
+            raw_label = (
+                getattr(bucket, "label", None)
+                or getattr(bucket, "bucket_id", None)
+                or "Gemini"
+            )
+            disabled = bool(getattr(bucket, "disabled", False))
+
+        epoch = parse_reset_epoch(raw_epoch, now=moment)
+        if epoch is None or epoch <= moment - PAST_RESET_SLACK_SECONDS:
+            continue
+
+        used_pct = _safe_pct(raw_used)
+        if used_pct is None and isinstance(raw_rem_frac, (int, float)) and not isinstance(raw_rem_frac, bool):
+            if math.isfinite(float(raw_rem_frac)):
+                used_pct = _safe_pct((1.0 - max(0.0, min(1.0, float(raw_rem_frac)))) * 100.0)
+        free_pct = round(max(0.0, 100.0 - used_pct), 4) if used_pct is not None else None
+
+        win_label = _EMAIL_RE.sub("", str(raw_label or "Gemini")).strip() or "Gemini"
+        minute_key = (int(epoch // 60), win_label.lower())
+        if minute_key in seen_windows:
+            continue
+        seen_windows.add(minute_key)
+
+        seconds_until = max(0.0, epoch - moment)
+        kind = _classify_event_kind(
+            window=win_label,
+            used_pct=used_pct,
+            free_pct=free_pct,
+            seconds_until=seconds_until,
+            disabled=disabled,
+            no_fable=False,
+            non_live=False,
+        )
+        out.append(
+            ResetEvent(
+                vendor="antigravity",
+                slot=0,
+                alias="Antigravity",
+                window=win_label,
+                used_pct=used_pct,
+                free_pct=free_pct,
+                resets_at_epoch=epoch,
+                seconds_until=seconds_until,
+                reset_label=format_local_reset_label(epoch, now=moment),
+                countdown_label=format_countdown(seconds_until),
+                kind=kind,
+                is_active=True,
+                disabled=disabled,
+                plan_label=plan_lbl,
+                no_fable=False,
+            )
+        )
+    return out
+
+
 def build_fleet_reset_radar(
     accounts: Iterable[Any],
     quota_rows: Iterable[Any],
@@ -1282,6 +1392,7 @@ def build_fleet_reset_radar(
     account_notes: Mapping[int, str] | None = None,
     now: float | None = None,
     fable_guard: bool = True,
+    antigravity: Any = None,
 ) -> FleetResetRadar:
     """Build the unified :class:`FleetResetRadar` across Claude and Codex seats.
 
@@ -1420,7 +1531,7 @@ def build_fleet_reset_radar(
         raw_plan = getattr(row, "plan_type", None)
         plan_lbl = _format_plan_label(raw_plan) or str(getattr(row, "plan_label", "") or "").strip()
 
-        needs_relogin, is_unavailable = _row_health_state(row, VENDOR_CODEX, slot, notes)
+        needs_relogin, is_unavailable = _row_health_state(row, VENDOR_CODEX, slot, {})
         if needs_relogin and is_live:
             codex_locked_relogin += 1
 
@@ -1472,7 +1583,11 @@ def build_fleet_reset_radar(
                 codex_total += 1
                 codex_free += max(0.0, min(1.0, (100.0 - eff_used) / 100.0))
 
-    # Chronological unified sorting across Claude + Codex
+    # --- Process optional Antigravity quota buckets (events only; never distorts Claude/Codex seats) ---
+    agy_events = _extract_antigravity_events(antigravity, moment=moment)
+    all_events.extend(agy_events)
+
+    # Chronological unified sorting across Claude + Codex + Antigravity
     all_events.sort(key=lambda e: (e.resets_at_epoch, e.vendor, e.slot, e.window))
     events_tuple = tuple(all_events)
     unlocks_tuple = tuple(
@@ -1493,9 +1608,12 @@ def build_fleet_reset_radar(
         accounts=tuple(credit_accounts),
     )
 
-    # Perishable seats <48h (at most 1.0 seat-eq per distinct account)
+    # Perishable seats <48h (at most 1.0 seat-eq per distinct Claude/Codex seat;
+    # Antigravity buckets are intentionally excluded so seat capacity counts stay exact)
     perishable_by_acct: dict[tuple[str, int], ResetEvent] = {}
     for ev in perishable_tuple:
+        if ev.vendor not in (VENDOR_CLAUDE, VENDOR_CODEX):
+            continue
         acct_key = (ev.vendor, ev.slot)
         prev = perishable_by_acct.get(acct_key)
         if prev is None or _window_specificity(ev.window, ev.vendor) > _window_specificity(
@@ -1522,7 +1640,7 @@ def build_fleet_reset_radar(
         perishable_seats_48h=round(perishable_seats, 4),
     )
 
-    has_any_account = bool(claude_rows or codex_rows)
+    has_any_account = bool(claude_rows or codex_rows or agy_events)
     recommendation = _build_recommendation(
         events=events_tuple,
         unlocks=unlocks_tuple,

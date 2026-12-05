@@ -185,7 +185,9 @@ def test_the_orphan_sweep_removes_every_helpers_aged_tmp_and_nothing_else() -> N
             "codex_quota_snapshots.json.tmp.k9",  # codex_accounts mkstemp
             "attribution.json.tmp",  # attribution
             "dashboard.html.tmp",  # dashboard
-            ".audit_state.json.tmp.99998",  # audit
+            # A pid no process can hold: macOS's highest is 99998, and with that number in this
+            # name the test failed whenever a real process happened to have it (4 Dec 2026).
+            ".audit_state.json.tmp.199998",  # audit
         ]
         kept_real = [
             "scan_state_dedup.json",
@@ -889,14 +891,16 @@ CLAUDE_SWAP_CONTRACT: tuple[tuple[str, str], ...] = (
     ("claude_swap.autoswitch", "STATE_FILENAME"),
     ("claude_swap.autoswitch", "AutoSwitchEngine"),
     ("claude_swap.oauth", "fresh_reset_strings"),
+    ("claude_swap.oauth", "window_reset_passed"),  # 1.3+ (#625) replaces menubar._rolled_weekly_window
     ("claude_swap.settings", "SETTINGS_SCHEMA_VERSION"),
     ("claude_swap.settings", "atomic_write_json"),
     ("claude_swap.settings", "load_settings"),
     ("claude_swap.settings", "settings_path"),
+    ("claude_swap.settings", "settings_write_path"),  # 1.3+ (#494) settings.local.json overlay
     ("claude_swap.snapshot_source", "SnapshotSource"),
     ("claude_swap.switcher", "SENTINEL_NOTES"),
+    ("claude_swap.switcher", "sentinel_note"),  # 1.3+ (#628) slot-targeted re-login note
     ("claude_swap.switcher", "ClaudeAccountSwitcher"),
-    ("claude_swap.menubar", "_rolled_weekly_window"),  # PRIVATE upstream name
     # accounts.py elsewhere
     ("claude_swap.settings", "parse_model_names"),
     ("claude_swap.pace", "compute_pace"),
@@ -913,13 +917,16 @@ CLAUDE_SWAP_CONTRACT: tuple[tuple[str, str], ...] = (
     ("claude_swap.switcher", "ClaudeAccountSwitcher.add_account"),
     ("claude_swap.switcher", "ClaudeAccountSwitcher._get_claude_config_path"),  # PRIVATE
 )
-"""21 (module, name) pairs; the first 18 verified against claude-swap 0.25.0
-and 0.26.0 (evidence/drift_symbol_check.py), the last three against 0.26.0. A
-future release that drops or renames one degrades the accounts adapter
-silently; this goes red instead."""
+"""24 (module, name) pairs verified against claude-swap 1.3.0 (replacing removed
+private ``menubar._rolled_weekly_window`` with public ``oauth.window_reset_passed``
+plus ``settings.settings_write_path`` and ``switcher.sentinel_note``). A future
+release that drops or renames one degrades the accounts adapter silently; this
+goes red instead."""
 
 PINNED_SIGNATURES: dict[tuple[str, str], list[str]] = {
-    ("claude_swap.menubar", "_rolled_weekly_window"): ["window", "now"],
+    ("claude_swap.oauth", "window_reset_passed"): ["window", "now"],
+    ("claude_swap.settings", "settings_write_path"): ["backup_root"],
+    ("claude_swap.switcher", "sentinel_note"): ["sentinel", "account_num"],
     ("claude_swap.switcher", "ClaudeAccountSwitcher._account_is_switchable"): [
         "self",
         "account_num",
@@ -948,7 +955,7 @@ def test_claude_swap_contract() -> None:
     """Proved once by renaming ``compute_pace`` to ``compute_pacex`` in the
     table: AttributeError ... red. Needs the claude-swap venv; without the
     package (CI) it is a counted skip, never a pass (R2-CI-1)."""
-    assert len(CLAUDE_SWAP_CONTRACT) == 22
+    assert len(CLAUDE_SWAP_CONTRACT) == 24
     _require_claude_swap()
     missing = []
     for module, dotted in CLAUDE_SWAP_CONTRACT:

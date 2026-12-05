@@ -202,9 +202,19 @@ def _hero_claude(A: Any, R: Any, snap: Any, now: float, models: tuple, actions: 
     kind = snap.account_note_kinds.get(a.slot, "")
     binding = None if note else A._binding_window(a, models)
     name = A._display_name(a)
-    plan = A._claude_plan_text(snap.accounts, a)
+    plan_parts = [A._claude_plan_text(snap.accounts, a)]
+    if bool(getattr(a, "plan_expired", False)):
+        plan_parts.append("LAPSED")
+    a_prio = int(getattr(a, "priority", 0) or 0)
+    if a_prio > 0:
+        plan_parts.append(f"P{a_prio}")
+    plan = " · ".join(p for p in plan_parts if p)
     others = [] if note else _other_windows(A, a, binding)
     tip = [f"{name} ({a.email}) · slot {a.slot}"] + _plan_tip(A, snap.accounts, a)
+    if bool(getattr(a, "plan_expired", False)):
+        tip.append("LAPSED")
+    if a_prio > 0:
+        tip.append(f"Priority P{a_prio}")
     if not note:
         tip += _window_tips(A, a, now)
     else:
@@ -448,6 +458,11 @@ def _claude_row(A: Any, R: Any, r: Any, now: float, models: tuple, actions: Them
     binding = A._binding_window(r, models)
     plan = A._claude_plan_text(accounts, r)
     caption = []
+    if bool(getattr(r, "plan_expired", False)):
+        caption.append("LAPSED")
+    r_prio = int(getattr(r, "priority", 0) or 0)
+    if r_prio > 0:
+        caption.append(f"P{r_prio}")
     if getattr(r, "disabled", False):
         caption.append("Disabled")
     if r.usage_is_stale:
@@ -556,6 +571,65 @@ def _codex_row(A: Any, R: Any, r: Any, now: float, actions: ThemeActions) -> Blo
                  ax=ax, key=f"codex-row-{r.alias or r.slot}")
 
 
+# ---------------------------------------------------------------- capacity --
+
+_TONE_TEXT = {"ok": "label", "warn": "warn_text", "crit": "crit_text"}
+"""Capacity tone -> TEXT role. The ``ok``/``warn``/``crit`` names are bar
+fills; text always takes the legible ``*_text`` variant."""
+
+_TONE_DOT = {"ok": "ok", "warn": "warn", "crit": "crit"}
+"""Capacity severity -> the headline dot's fill (a fill, never text)."""
+
+
+def _capacity(view: Any, actions: ThemeActions) -> list[Block]:
+    """The Mac block (SPEC-CAPACITY 4.13), drawn only while something needs a
+    person (``CapacityView.card_rows``): a header with the figure and the
+    state, the state's sentence, and one 20 pt row per alarm. A calm Mac is the
+    tail's ``Mac ▸`` row, whose submenu is the whole list. A failed pass draws
+    its notes and no figure. The alarm rows (runaways, leftovers, the panel over its cap) sit
+    under ONE heading, at most two of them, the heading counting the rest; a leftover's row
+    asks and then stops it (SPEC-CAPACITY 12.5)."""
+    from . import CAPACITY_GROUP_TITLES, capacity_card_heading, capacity_row_action
+
+    head_role = _TONE_TEXT.get(view.tone, "secondary") if view.ok else "secondary"
+    dot = _TONE_DOT.get(view.tone) if view.ok else None
+    head_text = view.head if view.ok else view.headline  # short: a sentence here was cut mid-word
+
+    def paint_head(p: Pen, w: float, h: float) -> None:
+        x = LEAD
+        if dot:
+            p.circle(LEAD, 9, 7, dot)
+            x = LEAD + 12
+        tw = p.text("Mac", x, 16, 11, "semibold", "secondary")
+        p.text(head_text, x + tw + 8, 16, 11, "semibold", head_role, maxw=RIGHT - (x + tw + 8))
+
+    blocks = [Block(22, paint_head, ax=f"Mac. {view.headline}", tooltip=view.tooltip, key="capacity")]
+    seen: set[str] = set()
+    for i, row in enumerate(view.card_rows()):
+        if row.group in ("runaways", "leftovers"):
+            if "alarms" not in seen:
+                seen.add("alarms")
+                title, more = capacity_card_heading(view)
+                blocks.append(_section(title, more, key=f"capacity-{row.group}"))
+        elif row.group in CAPACITY_GROUP_TITLES and row.group != "machine" and row.group not in seen:
+            seen.add(row.group)
+            blocks.append(_section(CAPACITY_GROUP_TITLES[row.group], key=f"capacity-{row.group}"))
+        role = _TONE_TEXT.get(row.tone, "label")
+
+        def paint(p: Pen, w: float, h: float, row: Any = row, role: str = role) -> None:
+            rw = p.text(row.right, RIGHT, 14, 11, "regular", "secondary" if role == "label" else role,
+                        mono=True, right=True, maxw=RIGHT - LEAD - 60) if row.right else 0.0
+            p.text(row.left, LEAD, 14, 12, "regular", role if row.group not in ("note", "reason") else "secondary",
+                   maxw=RIGHT - LEAD - (rw + 8 if rw else 0))
+
+        ax = f"{row.left}: {row.right}".strip(": ")
+        click = capacity_row_action(row, actions)
+        if click is not None:
+            ax += ". Asks before it stops anything."
+        blocks.append(Block(20, paint, ax=ax, tooltip=row.tip or ax, key=f"capacity-row-{i}", action=click))
+    return blocks
+
+
 # ------------------------------------------------------------------- build --
 
 
@@ -584,6 +658,11 @@ def build(snapshot: Any, now: float, actions: ThemeActions) -> list[Block]:
     if codex_rows:
         sections.append([_section("Codex accounts", key="codex-accounts")]
                         + [_codex_row(A, R, r, now, actions) for r in codex_rows])
+    from . import capacity_view
+
+    cap_view = capacity_view(getattr(snap, "capacity", None))
+    if cap_view is not None and cap_view.card_rows():  # a calm Mac is the tail's one row
+        sections.append(_capacity(cap_view, actions))
     blocks: list[Block] = []
     for i, part in enumerate(p for p in sections if p):
         if i:

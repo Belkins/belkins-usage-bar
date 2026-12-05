@@ -196,9 +196,10 @@ class _JsonStore:
     # -- write --------------------------------------------------------------
 
     def _target_mode(self) -> int:
-        """Permission bits to give the replacement file."""
+        """Permission bits to give the replacement file (owner-only, >= 0o600)."""
         try:
-            return stat.S_IMODE(os.stat(self._path).st_mode)
+            existing = stat.S_IMODE(os.stat(self._path).st_mode)
+            return (existing & 0o700) | _FALLBACK_FILE_MODE
         except OSError:
             return _FALLBACK_FILE_MODE
 
@@ -603,6 +604,15 @@ class SettingsStore(_JsonStore):
         self._extras: dict[str, Any] = {}
         self._dirty = False
         self._loaded = False
+        self._disk_stat: tuple[int, int, int] | None = None
+
+    def _stat_key(self) -> tuple[int, int, int] | None:
+        """Return ``(st_ino, st_mtime_ns, st_size)`` for the backing file, or ``None``."""
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None
+        return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -617,6 +627,7 @@ class SettingsStore(_JsonStore):
             A copy of the effective settings - always complete and
             type-correct, whatever was on disk.
         """
+        before_stat = self._stat_key()
         parsed, existed = self._read()
         with self._lock:
             if isinstance(parsed, Mapping):
@@ -651,10 +662,52 @@ class SettingsStore(_JsonStore):
                 self._extras = {}
             self._dirty = False
             self._loaded = True
+            self._disk_stat = before_stat if existed else None
             snapshot = dict(self._values)
         if seed_missing and not existed:
             self.save(force=True)
         return snapshot
+
+    def reload_if_changed(self) -> dict[str, Any] | None:
+        """Re-read ``settings.json`` if ``(st_ino, st_mtime_ns, st_size)`` changed.
+
+        Returns a fresh copy of the effective settings when an external edit
+        was picked up, or ``None`` when the file is unchanged (or unreadable /
+        corrupt, preserving current in-memory values).
+        """
+        with self._lock:
+            current_stat = self._stat_key()
+            if self._loaded and current_stat == self._disk_stat:
+                return None
+            if current_stat is None:
+                if not self._loaded or self._disk_stat is None:
+                    return None
+                self._disk_stat = None
+                self._values = dict(SETTINGS_DEFAULTS)
+                self._extras = {}
+                self._dirty = False
+                return dict(self._values)
+            parsed, existed = self._read()
+            if not existed or not isinstance(parsed, Mapping):
+                if parsed is not None:
+                    self._log_once(
+                        f"settings-not-object:{self._path}",
+                        "%s top level is %s, not an object; keeping current settings",
+                        self._path,
+                        type(parsed).__name__,
+                    )
+                self._disk_stat = current_stat
+                return None
+            self._values = normalize_settings(parsed)
+            self._extras = {
+                str(key): value
+                for key, value in parsed.items()
+                if str(key) not in SETTINGS_DEFAULTS
+            }
+            self._disk_stat = current_stat
+            self._dirty = False
+            self._loaded = True
+            return dict(self._values)
 
     def save(self, *, force: bool = False) -> bool:
         """Persist atomically, skipping the write when nothing changed.
@@ -670,6 +723,7 @@ class SettingsStore(_JsonStore):
             ok = self._write(payload, indent=2)
             if ok:
                 self._dirty = False
+                self._disk_stat = self._stat_key()
             return ok
 
     def reset_to_defaults(self, *, persist: bool = True) -> dict[str, Any]:

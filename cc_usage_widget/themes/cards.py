@@ -337,12 +337,12 @@ def _short_state(note: str, kind: str) -> tuple[str, str]:
 
 def _short_action(note: str, kind: str) -> list[tuple]:
     """The short remedy, as segments; commands come out of the note verbatim."""
-    cmds = re.findall(r"`([^`]+)`", note) or re.findall(r"run: (cswap [a-z]+(?: \d+)?)", note)
+    cmds = re.findall(r"`([^`]+)`", note) or re.findall(r"run: ((?:b|c)swap [a-z]+(?: \d+)?)", note)
     if kind == "fetch-failing":
         segs: list[tuple] = [("Log in again, then ", "secondary", "secondary")]
         if cmds:
             segs.append((cmds[0], "code", "secondary", "code"))
-        rm = next((c for c in cmds if c.startswith("cswap remove")), None)
+        rm = next((c for c in cmds if c.startswith(("bswap remove", "cswap remove"))), None)
         if rm:
             segs += [("  or stop: ", "secondary", "secondary"), (rm, "code", "secondary", "code")]
         return segs
@@ -424,6 +424,11 @@ def _claude_tip(A: Any, row: Any, now: float, note: str = "", accounts: tuple = 
             parts.append(f"{label} {format_pct(pct)}{' (window ended)' if expired else ''} {mark}".strip())
     if row.usage_is_stale:
         parts.append(f"reading {A._age_label(row.usage_age_seconds)} old")
+    if bool(getattr(row, "plan_expired", False)):
+        parts.append("LAPSED (subscription expired)")
+    prio = int(getattr(row, "priority", 0) or 0)
+    if prio > 0:
+        parts.append(f"priority P{prio}")
     if row.disabled:
         parts.append("disabled (cswap disable): never auto-selected, still polled")
     parts.append("active login" if row.is_active else "click to switch to this account")
@@ -452,6 +457,11 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
         note = notes.get(active.slot, "")
         binding = None if note else A._binding_window(active, models)
         captions = []
+        if bool(getattr(active, "plan_expired", False)):
+            captions.append(("LAPSED", "crit"))
+        active_prio = int(getattr(active, "priority", 0) or 0)
+        if active_prio > 0:
+            captions.append((f"P{active_prio}", "accent"))
         if active.usage_is_stale and not note:
             captions.append((f"reading {A._age_label(active.usage_age_seconds)} old", "dim"))
         spend = A._spend_of(active)
@@ -479,6 +489,11 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
         caps = []
         if r is nxt:
             caps.append(("next", "tag"))
+        if bool(getattr(r, "plan_expired", False)):
+            caps.append(("LAPSED", "crit"))
+        r_prio = int(getattr(r, "priority", 0) or 0)
+        if r_prio > 0:
+            caps.append((f"P{r_prio}", "accent"))
         # One login, several subscriptions: which one this is, and whose. The
         # hero carries the kind in its name line instead (room there).
         sub = A._subscription_caption(accounts, r)
@@ -853,6 +868,73 @@ def _attention_card(spec: dict[str, Any]) -> _Card:
     return card
 
 
+def _capacity_card(view: Any, actions: ThemeActions) -> _Card:
+    """The Mac card (SPEC-CAPACITY 4.13), drawn only while something needs a
+    person (``CapacityView.card_rows``): the figure and the state in the card
+    head, then the state's sentence and one line per alarm. A calm Mac is the
+    tail's ``Mac ▸`` row, whose submenu is the whole list.
+    The head's dot is a severity FILL; every text keeps a text role (``label``,
+    ``secondary`` or the ``*_text`` hues). A failed pass draws its notes and no
+    figure. The alarm rows sit under one caption, at most two of them, the caption counting
+    the rest; a leftover's row asks and then stops it (SPEC-CAPACITY 12.5)."""
+    from . import CAPACITY_GROUP_TITLES, capacity_card_heading, capacity_row_action
+
+    card = _Card("cards_card", "cards_card_edge")
+    head_role = SEV_TEXT.get(view.tone, "secondary") if view.ok else "secondary"
+    dot = SEV_FILL.get(view.tone) if view.ok else None
+    head_text = view.head if view.ok else view.headline  # short: a sentence here was cut mid-word
+
+    def head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        x = X0
+        if dot:
+            pen.circle(X0, base - 8.5, 8, dot)
+            x = X0 + 14
+        tw = text(pen, "Mac", "title", "label", x, base)
+        text(pen, head_text, "secondary_med", head_role, X1, base, maxw=X1 - (x + tw + 12), right=True)
+        return base + 10
+
+    card.add(head, key="cards-capacity-head", ax=f"Mac. {view.headline}", tooltip=view.tooltip)
+    headed: set[str] = set()
+    for i, row in enumerate(view.card_rows()):
+        heading: tuple[str, str] | None = None
+        if row.group in ("runaways", "leftovers"):
+            if "alarms" not in headed:
+                headed.add("alarms")
+                heading = capacity_card_heading(view)
+        elif row.group in CAPACITY_GROUP_TITLES and row.group != "machine" and row.group not in headed:
+            headed.add(row.group)
+            heading = (CAPACITY_GROUP_TITLES[row.group], "")
+        if heading is not None:
+
+            def caption(pen: Any, y0: float, title: str = heading[0], more: str = heading[1]) -> float:
+                mw = text(pen, more, "caption", "secondary", X1, y0 + 16, right=True) if more else 0.0
+                text(pen, title, "caption_med", "secondary", X0, y0 + 16, maxw=W_INNER - (mw + 8 if mw else 0))
+                return y0 + 20
+
+            card.add(caption, key=f"cards-capacity-{row.group}")
+        role = SEV_TEXT.get(row.tone, "label") if row.tone else "label"
+
+        def line(pen: Any, y0: float, row: Any = row, role: str = role) -> float:
+            b = y0 + 14
+            rw = text(pen, row.right, "num_small", "secondary" if role == "label" else role, X1, b,
+                      maxw=W_INNER - 60, right=True) if row.right else 0.0
+            quiet = row.group in ("note", "reason")
+            text(pen, row.left, "caption" if quiet else "primary",
+                 "secondary" if quiet else role, X0, b, maxw=W_INNER - (rw + 8 if rw else 0))
+            return y0 + 19
+
+        ax = f"{row.left}: {row.right}".strip(": ")
+        click = capacity_row_action(row, actions)
+        if click is not None:
+            card.add(line, key=f"cards-capacity-row-{i}", ax=ax + ". Asks before it stops anything.",
+                     tooltip=row.tip or ax, action=click, **ROW_HL)
+        else:
+            card.add(line, key=f"cards-capacity-row-{i}", ax=ax, tooltip=row.tip or ax)
+    card.add(_gap(7), key="cards-capacity-foot")
+    return card
+
+
 # ------------------------------------------------------------------ build ---
 
 
@@ -869,6 +951,11 @@ def build(snapshot: Any, now: float, actions: ThemeActions) -> list[Block]:
     for spec in (_claude_spec(A, R, snapshot, now, actions), _codex_spec(A, R, snapshot, now, actions)):
         if spec:
             cards.append(_provider_card(spec))
+    from . import capacity_view
+
+    cap_view = capacity_view(getattr(snapshot, "capacity", None))
+    if cap_view is not None and cap_view.card_rows():  # a calm Mac is the tail's one row
+        cards.append(_capacity_card(cap_view, actions))
     blocks: list[Block] = []
     for i, card in enumerate(cards):
         blocks += card.blocks(TOP_GAP if i == 0 else GAP, TAIL_GAP if i == len(cards) - 1 else 0.0)

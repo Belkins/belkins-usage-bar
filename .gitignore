@@ -22,6 +22,7 @@ run.sh
 # Live Codex account credentials + fetched-quota state (SPEC-CODEX 6). Never commit.
 codex-accounts/
 codex_accounts.json
+.codex_accounts.json.lock
 codex_quota_snapshots.json
 audit_state.json
 # Notification credentials + the once-per-transition ledger (roadmap 7).
@@ -45,3 +46,14 @@ attribution.json
 # paths - so the directory is as un-committable as the originals above.
 backup-state-*/
 belkins_shop.json
+# Antigravity & Gemini live availability caches and optional API key (0600). Never commit.
+antigravity_snapshot.json
+antigravity_statusline.json
+gemini_api_key.json
+# Update-check metadata cache (0600, public release versions only). Never commit.
+update_check.json
+# Opt-in CLI wrapper shims, Terminal login helpers, and menu-bar wake signal. Never commit.
+shims/
+*.command
+belkins_claude_relogin.command
+.widget_wake.json

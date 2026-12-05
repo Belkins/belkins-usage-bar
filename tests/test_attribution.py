@@ -1374,6 +1374,78 @@ def test_the_menu_lists_todays_top_workflow_runs_only_when_there_are_any() -> No
     assert _draw_attribution(with_run, enabled=False) == [], "off must mean off"
 
 
+# ---------------------------------------------------------------------------
+# The control room's spend index (SPEC-CAPACITY 13.2): every session of a day
+# ---------------------------------------------------------------------------
+
+_SID_A = "5909f788-aaaa-4000-8000-000000000001"
+_SID_B = "5909f788-bbbb-4000-8000-000000000002"  # the same first 8 characters as A
+_SID_OLD = "0b1e2c3d-cccc-4000-8000-000000000003"
+_INDEX_DAYS = ("2026-12-04", "2026-12-03")
+"""Fixture inputs, not the real clock: ``session_index`` takes its day as an argument."""
+
+
+def _index_store(today: str, yesterday: str) -> AttributionStore:
+    store = AttributionStore(path=None)
+    store.merge(
+        [
+            (_scope("alpha", _SID_A), DayRollup(day=today, models={FABLE: ModelUsage(input=1_000_000)})),
+            (_scope("beta", _SID_A), DayRollup(day=today, models={FABLE: ModelUsage(input=2_000_000)})),
+            (
+                Attribution(vendor=VENDOR_CLAUDE, project="alpha", session=_SID_A, workflow="wf_1", agent="a1"),
+                DayRollup(day=today, models={FABLE: ModelUsage(input=100)}),
+            ),
+            (
+                Attribution(vendor=VENDOR_CLAUDE, project="alpha", session=_SID_A, workflow="wf_2", agent="a2"),
+                DayRollup(day=today, models={FABLE: ModelUsage(input=200)}),
+            ),
+            (
+                _scope("gamma", _SID_B),
+                DayRollup(day=today, models={FABLE: ModelUsage(input=1_000), "claude-mystery-9": ModelUsage(input=500)}),
+            ),
+            (_scope("delta", _SID_OLD), DayRollup(day=yesterday, models={FABLE: ModelUsage(input=700)})),
+        ]
+    )
+    return store
+
+
+def test_the_session_index_holds_every_session_by_its_whole_id() -> None:
+    """The menu publishes five rows, so a join against them left most live sessions blank;
+    and an 8-character prefix would hand one session's spend to another (SPEC 13.3).
+
+    One id under two project keys is summed, never counted once; a workflow's agents fold
+    into their parent and count as its runs; an unpriced model adds volume and no dollar;
+    a day is only that day."""
+    today, yesterday = _INDEX_DAYS
+    store = _index_store(today, yesterday)
+    index = store.session_index(today, DEFAULT_PRICING)
+    assert index is not None and index.day == today, index
+    assert set(index.by_session) == {_SID_A, _SID_B}, sorted(index.by_session)
+    a, b = index.by_session[_SID_A], index.by_session[_SID_B]
+    assert a.tokens == 3_000_300, a  # 1,000,000 + 2,000,000 + 100 + 200: both projects and both runs
+    assert a.workflow_runs == 2 and a.unpriced_tokens == 0, a
+    per_project = [row for row in store.top_sessions(today, DEFAULT_PRICING, limit=50) if row.session == _SID_A]
+    assert len(per_project) == 2 and a.usd > 0, per_project
+    assert abs(a.usd - sum(row.usd for row in per_project)) <= 0.011, (a, per_project)
+    assert b.tokens == 1_500 and b.unpriced_tokens == 500 and b.workflow_runs == 0, b
+    assert _SID_A[:8] not in index.by_session and _SID_B[:8] not in index.by_session
+    # Another day is another index: yesterday's session is not today's, and today's not yesterday's.
+    old = store.session_index(yesterday, DEFAULT_PRICING)
+    assert old is not None and set(old.by_session) == {_SID_OLD}, old
+    # With no pricing table every token is unpriced: a lower bound, never a $0 that reads as free.
+    bare = store.session_index(today, None)
+    assert bare is not None and bare.by_session[_SID_A].unpriced_tokens == 3_000_300, bare
+
+
+def test_the_session_index_never_raises_into_the_worker() -> None:
+    """A store it cannot read gives ``None`` (drawn as spend off), never an exception."""
+    today = _INDEX_DAYS[0]
+    store = AttributionStore(path=None)
+    store._sessions = {today: {"x": {"m": object()}}}  # type: ignore[assignment]
+    assert store.session_index(today, DEFAULT_PRICING) is None
+    assert AttributionStore(path=None).session_index("not a day", DEFAULT_PRICING) is None
+
+
 def _tests() -> list[tuple[str, object]]:
     items = [
         (name, value)

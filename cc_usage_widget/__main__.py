@@ -30,9 +30,11 @@ from __future__ import annotations
 import atexit
 import copy
 import fcntl
+import importlib
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -48,8 +50,15 @@ from . import indexer as indexer_mod
 from . import pricing as pricing_mod
 from . import rollup as rollup_mod
 from . import state as state_mod
-from .app import CCUsageWidgetApp
+from . import wake as wake_mod
+try:
+    from .app import CCUsageWidgetApp
+except ModuleNotFoundError as _app_import_exc:  # pragma: no cover - bare python3 stdlib tests
+    if _app_import_exc.name not in {"rumps", "AppKit", "Foundation", "objc"}:
+        raise
+    CCUsageWidgetApp = None  # type: ignore[assignment,misc]
 from .contracts import (
+    APP_BRAND,
     CODEX_ACCOUNTS_DIR,
     CODEX_ACCOUNTS_REGISTRY_PATH,
     CODEX_QUOTA_SNAPSHOTS_PATH,
@@ -136,7 +145,12 @@ def _log(message: str) -> None:
 
 
 _TMP_ORPHAN_RE = re.compile(
-    r"^\.?[\w.-]+\.(?:json|html)(\.tmp\.\w+|\.\w+\.tmp(\.json)?|\.tmp)$"
+    r"^(?:"
+    r"\.?[\w.-]+\.(?:json|html)(\.tmp\.[\w-]+|\.[\w-]+\.tmp(?:\.json)?|\.tmp)"
+    r"|\.(?:update_check|belkins_shop|widget_wake)\.[^/]+\.tmp(?:\.[\w-]+)?"
+    r"|belkins_shop\.tmp"
+    r"|belkins_claude_relogin\.command"
+    r")$"
 )
 """Every atomic-write helper's temp name in the widget home, and nothing else.
 
@@ -149,11 +163,14 @@ carrying request ids at mode 644. The arms:
   prefixed ``.audit_state.json.tmp.<pid>`` (audit) and ``mkstemp``'s
   ``<name>.tmp.<random>`` (codex_accounts);
 * ``.<x>.tmp[.json]`` - ``mkstemp`` with ``prefix=".<name>."`` and
-  ``suffix=".tmp"`` (rollup, state) or ``".tmp.json"`` (notify);
-* ``.tmp`` - ``attribution.json.tmp`` and ``dashboard.html.tmp``.
+  ``suffix=".tmp"`` (rollup, state, wake, belkins_game) or ``".tmp.json"`` (notify);
+* ``.tmp`` - ``attribution.json.tmp``, ``dashboard.html.tmp``, and legacy ``belkins_shop.tmp``;
+* ``.(update_check|belkins_shop|widget_wake).<rand>.tmp*`` - dot-prefixed temp files
+  whose prefix omits ``.json`` (e.g. ``updater.py``'s ``.update_check.<rand>.tmp.json``);
+* ``belkins_claude_relogin.command`` - one-shot interactive relogin script left after >24h.
 
-A real state file ends in ``.json`` / ``.html`` and cannot match: every arm
-needs a ``tmp`` component after the extension."""
+A real state file ends in ``.json`` / ``.html`` and cannot match: every temp arm
+needs a ``tmp`` component, and only the one-shot relogin command matches ``.command``."""
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -203,10 +220,11 @@ def _sweep_tmp_orphans(
                 age = now - orphan.stat().st_mtime
                 if age <= max_age_s:
                     continue
-                suffix = (match.group(1) or "").rpartition(".")[2]
+                tag = match.group(1) or ""
+                suffix = tag.rpartition(".")[2]
                 if (
                     age < reprieve_max_age_s
-                    and match.group(1).startswith(".tmp.")
+                    and tag.startswith(".tmp.")
                     and suffix.isascii()
                     and suffix.isdigit()
                     and _pid_is_alive(int(suffix))
@@ -786,7 +804,11 @@ def build(extra_errors: Sequence[str] = ()) -> CCUsageWidgetApp:
     except Exception as exc:
         fail("account source unavailable", exc)
 
-    return CCUsageWidgetApp(
+    app_cls = CCUsageWidgetApp
+    if app_cls is None:
+        from .app import CCUsageWidgetApp as app_cls
+
+    return app_cls(
         accounts=accounts,
         indexer=indexer,
         rollups=rollups,
@@ -814,7 +836,12 @@ def acquire_single_instance_lock() -> tuple[bool, str]:
         return True, "already held by this process"
     try:
         LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(LOCK_PATH, "a+", encoding="utf-8")
+        fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            handle = os.fdopen(fd, "r+", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
     except OSError as exc:
         # An unlockable directory must not stop the widget from running; the
         # guard is a safety net, not a dependency.
@@ -830,6 +857,10 @@ def acquire_single_instance_lock() -> tuple[bool, str]:
             holder = "unknown"
         handle.close()
         return False, f"pid {holder}"
+    try:
+        os.fchmod(handle.fileno(), 0o600)
+    except OSError:  # pragma: no cover - defensive
+        pass
     try:
         handle.seek(0)
         handle.truncate()
@@ -880,6 +911,94 @@ def _rival_actor(command: str) -> str | None:
     return None
 
 
+_REAL_SUBPROCESS = subprocess
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+_SPAWN_PASS_THROUGH = frozenset(
+    {
+        "close_fds",
+        "cwd",
+        "executable",
+        "extra_groups",
+        "group",
+        "pass_fds",
+        "preexec_fn",
+        "process_group",
+        "shell",
+        "start_new_session",
+        "umask",
+        "user",
+    }
+)
+
+
+def _inheritable_fds_above_stdio() -> bool:
+    """Return True if any FD above stdio (0..2) is inheritable (or unreadable)."""
+    try:
+        names = os.listdir("/dev/fd")
+    except OSError:
+        return True
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd <= 2:
+            continue
+        try:
+            if os.get_inheritable(fd):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_spawn_executable(name: Any, env: Any = None) -> str | None:
+    if not isinstance(name, str) or not name:
+        return None
+    if os.path.dirname(name):
+        return name
+    found = shutil.which(name, path=os.pathsep.join(os.get_exec_path(env)))
+    return None if found is None else os.path.abspath(found)
+
+
+def _stdlib_spawn_run(cmd: Sequence[str], *, _runner: Any = None, **kwargs: Any) -> Any:
+    """Stdlib Darwin fork-free ``posix_spawn`` fallback for ``subprocess.run``."""
+    runner = subprocess.run if _runner is None else _runner
+    if (
+        sys.platform == "darwin"
+        and isinstance(cmd, (list, tuple))
+        and bool(cmd)
+        and not (_SPAWN_PASS_THROUGH & kwargs.keys())
+    ):
+        executable = _resolve_spawn_executable(cmd[0], kwargs.get("env"))
+        if executable is not None and not _inheritable_fds_above_stdio():
+            return runner([executable, *cmd[1:]], close_fds=False, **kwargs)
+    return runner(cmd, **kwargs)
+
+
+def _spawn_run(cmd: Sequence[str], **kwargs: Any) -> Any:
+    """Fork-free macOS ``subprocess.run`` wrapper (upstream claude-swap #518).
+
+    Preserves test monkeypatches on ``cc_usage_widget.__main__.subprocess`` or
+    ``subprocess.run``; otherwise prefers ``claude_swap.spawn.run`` when
+    importable and falls back to CPython's Darwin ``posix_spawn`` path.
+    """
+    if subprocess is not _REAL_SUBPROCESS or getattr(subprocess, "run", None) is not _REAL_SUBPROCESS_RUN:
+        return subprocess.run(cmd, **kwargs)
+    try:
+        cswap_spawn = importlib.import_module("claude_swap.spawn")
+        cswap_run = getattr(cswap_spawn, "run", None)
+    except Exception:
+        cswap_run = None
+    if callable(cswap_run):
+        try:
+            return cswap_run(cmd, **kwargs)
+        except TypeError:
+            pass
+    return _stdlib_spawn_run(cmd, **kwargs)
+
+
 def _detect_rival_engines() -> list[str]:
     """One operator line per running actor that can switch out from under us.
 
@@ -897,7 +1016,7 @@ def _detect_rival_engines() -> list[str]:
     well as from :func:`main`; it holds no module state beyond the pattern.
     """
     try:
-        proc = subprocess.run(
+        proc = _spawn_run(
             ["/usr/bin/pgrep", "-fl", _RIVAL_PATTERN],
             capture_output=True,
             text=True,
@@ -926,7 +1045,39 @@ def _detect_rival_engines() -> list[str]:
     return found
 
 
-def _install_signal_handlers(app: CCUsageWidgetApp) -> None:
+def _start_wake_listener(
+    app: Any,
+    *,
+    widget_home: Path | None = None,
+) -> wake_mod.WakeSignalListener | None:
+    """Start the ``SIGUSR1`` self-pipe wake listener for live ``bswap`` CLI sync.
+
+    Calls ``app.trigger_external_wake(scopes)`` when available (duck-typed so
+    earlier app builds degrade cleanly to ``app.refresh()``).
+    """
+
+    def _on_wake(scopes: tuple[str, ...]) -> None:
+        trigger = getattr(app, "trigger_external_wake", None)
+        if callable(trigger):
+            trigger(scopes)
+            return
+        refresh = getattr(app, "refresh", None)
+        if callable(refresh):
+            refresh()
+
+    listener = wake_mod.WakeSignalListener(
+        _on_wake,
+        widget_home=LOCK_PATH.parent if widget_home is None else widget_home,
+        log=_log,
+    )
+    return listener if listener.start() else None
+
+
+def _install_signal_handlers(
+    app: CCUsageWidgetApp,
+    *,
+    wake_listener: wake_mod.WakeSignalListener | None = None,
+) -> None:
     """Route SIGINT/SIGTERM into :meth:`CCUsageWidgetApp.shutdown`.
 
     A Python signal handler only runs on the main thread at the next bytecode
@@ -941,6 +1092,11 @@ def _install_signal_handlers(app: CCUsageWidgetApp) -> None:
         # AppKit's terminate ends the process with C exit(), past atexit: the
         # collapser's pending repeat counts are written here (R2-SEC-2).
         _flush_repeat_counts()
+        if wake_listener is not None:
+            try:
+                wake_listener.stop()
+            except Exception:  # pragma: no cover - defensive
+                pass
         try:
             app.shutdown()
         except Exception as exc:  # pragma: no cover - defensive
@@ -952,6 +1108,181 @@ def _install_signal_handlers(app: CCUsageWidgetApp) -> None:
             signal.signal(sig, handler)
         except (ValueError, OSError) as exc:  # not the main thread / unsupported
             _log(f"could not install {sig!r} handler: {exc!r}")
+
+
+# ---------------------------------------------------------------------------
+# Capacity self-restart (SPEC-CAPACITY 4.9, evidence E16)
+# ---------------------------------------------------------------------------
+
+LAUNCHD_LABEL = "com.cc-usage-widget"
+"""The LaunchAgent's label, as ``install.sh`` writes it. launchd puts it in the
+job's own ``XPC_SERVICE_NAME``, which is how this process knows launchd is
+there to bring it back."""
+
+_LAST_EXIT_RE = re.compile(r"^\s*last exit code\s*=\s*(.*?)\s*$", re.MULTILINE)
+
+EXIT_UNREADABLE = "unreadable"
+"""What :func:`_parse_last_exit_code` answers when launchd's reply holds no
+``last exit code`` it can read. Not ``None``: ``None`` is launchd saying the job
+never exited, which is an answer. The loop guard treats this one as a restart
+already spent (it fails closed)."""
+
+
+def _parse_last_exit_code(text: Any) -> int | None | str:
+    """launchd's ``last exit code`` from ``launchctl print`` output.
+
+    An ``int`` for ``last exit code = N`` and for the annotated form launchd
+    prints for a non-zero code (``= 75: EX_TEMPFAIL``); ``None`` for ``last
+    exit code = (never exited)``, the wording of macOS 26 for a job on its first run; and
+    :data:`EXIT_UNREADABLE` for anything else. The output is a human format
+    with no promise of stability, so a reply that cannot be read must not pass
+    for "the previous process did not restart": with nothing else recording a
+    spent restart, that reading would let a panel that is over its cap from
+    the start exit 75 after every start, for ever. Nested dictionaries carry
+    their own ``last exit code`` lines; only the first (the job's own, printed
+    before them) counts."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    if not isinstance(text, str):
+        return EXIT_UNREADABLE
+    first = _LAST_EXIT_RE.search(text)  # the job's own line; a nested one is never read in its place
+    if first is None:
+        return EXIT_UNREADABLE
+    value = first.group(1)
+    # launchd names a non-zero code after it: ``75: EX_TEMPFAIL``, ``1: Operation not permitted``
+    # (read from a job that exited 75 on macOS 26, 4 Dec 2026). A bare ``0`` has no name.
+    number = re.fullmatch(r"(-?\d+)(?::.*)?", value)
+    if number:
+        return int(number.group(1))
+    return None if value == "(never exited)" else EXIT_UNREADABLE
+
+
+def _launchd_last_exit_code(
+    *,
+    runner: Callable[..., Any] | None = None,
+    uid: int | None = None,
+    label: str = LAUNCHD_LABEL,
+) -> int | None | str:
+    """Ask launchd once how this job's previous process ended. Never raises.
+
+    ``launchctl print`` is read-only. It goes through ``contracts.spawn_run``
+    (posix_spawn, an argument list, no shell: SPEC-CAPACITY trap 2.6) with a
+    short timeout, because it runs on the main thread before the menu exists.
+    A call that fails or exits non-zero (113 for a job launchd does not know)
+    is :data:`EXIT_UNREADABLE`, as an unreadable reply is."""
+    if runner is None:
+        from .contracts import spawn_run as runner  # noqa: PLC0415 - start-up only
+    target = f"gui/{os.getuid() if uid is None else int(uid)}/{label}"
+    try:
+        done = runner(["/bin/launchctl", "print", target], timeout=3.0, text=True)
+    except Exception as exc:
+        _log(f"capacity: could not read launchd's last exit code: {type(exc).__name__}")
+        return EXIT_UNREADABLE
+    if int(getattr(done, "returncode", 1) or 0) != 0:
+        _log("capacity: launchd did not answer for this job; holding a self-restart to the six-hour rule")
+        return EXIT_UNREADABLE
+    code = _parse_last_exit_code(getattr(done, "stdout", ""))
+    if code == EXIT_UNREADABLE:
+        _log("capacity: launchd's last exit code could not be read; holding a self-restart to the six-hour rule")
+    return code
+
+
+def _self_restart_refusal(env: Mapping[str, str] | None = None) -> str | None:
+    """Why a Capacity cap trip may NEVER restart this process, or ``None`` when it may.
+
+    Outside launchd (the job's ``XPC_SERVICE_NAME`` is not the label) there is
+    nothing to bring a panel back after an exit, so a trip there is refused:
+    exiting would just make it disappear. Tests (``CC_USAGE_WIDGET_NO_REVEAL``)
+    are refused for the same reason. Reads the environment only."""
+    environ = os.environ if env is None else env
+    if str(environ.get("CC_USAGE_WIDGET_NO_REVEAL", "") or "").strip():
+        return "test mode"
+    if str(environ.get("XPC_SERVICE_NAME", "") or "") != LAUNCHD_LABEL:
+        return "not started by launchd"
+    return None
+
+
+def _restarted_for_cap(
+    env: Mapping[str, str] | None = None,
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> bool:
+    """True when the previous process of this job left with a Capacity self-restart.
+
+    The loop guard of SPEC 4.9, with no state file: launchd already keeps the
+    previous process's exit status. If that was
+    :data:`~cc_usage_widget.app.SELF_RESTART_EXIT_STATUS`, a restart has just
+    been spent on the cap, and this process holds its own until it has been up
+    for :data:`~cc_usage_widget.app.SELF_RESTART_MIN_UPTIME_SECONDS`.
+
+    launchd is asked only where a restart is possible at all
+    (:func:`_self_restart_refusal` is ``None``): never outside it, never in a
+    test. An answer that cannot be read counts as ``True``: the guard fails
+    closed. Holding a trip for six hours costs nothing on a slow leak, while
+    reading "unknown" as "no restart was spent" would let a panel that starts
+    over its cap restart after every start with nothing to stop it."""
+    if _self_restart_refusal(env) is not None:
+        return False
+    from .app import SELF_RESTART_EXIT_STATUS  # noqa: PLC0415
+
+    return _launchd_last_exit_code(runner=runner) in (SELF_RESTART_EXIT_STATUS, EXIT_UNREADABLE)
+
+
+def _configure_self_restart(
+    app: Any,
+    env: Mapping[str, str] | None = None,
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> tuple[str | None, bool]:
+    """Decide the self check's two facts once and hand them to *app*.
+
+    Its own function so the hand-off has a test: the six-hour rule is only as
+    good as the line that passes ``after_restart`` on."""
+    refusal = _self_restart_refusal(env)
+    after_restart = _restarted_for_cap(env, runner=runner)
+    configure = getattr(app, "configure_self_restart", None)
+    if callable(configure):
+        configure(refusal=refusal, after_restart=after_restart)
+    return refusal, after_restart
+
+
+def _exit_status_on_quit(app: Any, *, exit_fn: Callable[[int], Any] = os._exit) -> Callable[[], None]:
+    """The ``before_quit`` hook that turns a self-restart into exit status 75.
+
+    rumps emits ``before_quit`` from ``applicationWillTerminate_``, after
+    :meth:`~cc_usage_widget.app.CCUsageWidgetApp.shutdown` has let the worker
+    stop and flush, and AppKit then ends the process with C ``exit(0)``,
+    past every Python exit path. So the status has to be taken here: for an
+    ordinary Quit or a SIGTERM ``app.exit_status()`` is ``None`` and this does
+    nothing, exactly as before; for a cap trip it flushes the log collapser
+    and leaves with the marked status. ``exit_fn`` is injectable so a test can
+    see the status without ending the test process."""
+
+    def hook() -> None:
+        try:
+            status = app.exit_status()
+        except Exception:  # pragma: no cover - a hook must never block a quit
+            return
+        if not status:
+            return
+        _log(f"capacity: exiting with status {int(status)} so launchd restarts the panel")
+        _flush_repeat_counts()
+        exit_fn(int(status))
+
+    return hook
+
+
+def _install_restart_exit(app: Any, *, exit_fn: Callable[[int], Any] = os._exit) -> Callable[[], None] | None:
+    """Register :func:`_exit_status_on_quit` on rumps' ``before_quit``. Returns the hook."""
+    hook = _exit_status_on_quit(app, exit_fn=exit_fn)
+    try:
+        import rumps.events  # noqa: PLC0415
+
+        rumps.events.before_quit.register(hook)
+    except Exception as exc:  # pragma: no cover - no rumps: no AppKit quit to hook
+        _log(f"capacity: could not hook the quit path: {type(exc).__name__}")
+        return None
+    return hook
 
 
 def _codex_state(app: CCUsageWidgetApp) -> str:
@@ -1105,7 +1436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _bound_widget_log()
         if not acquired:
             sys.stderr.write(
-                f"cc-usage-widget is already running ({detail}). Quit that "
+                f"{APP_BRAND} is already running ({detail}). Quit that "
                 f"instance first — two copies share {SCAN_STATE_PATH.name} and "
                 f"{ROLLUPS_PATH.name}, and the last writer wins.\n"
             )
@@ -1126,13 +1457,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(_diagnostics(app) + "\n")
         return 0
 
-    _install_signal_handlers(app)
-    # Queue the first account read + transcript scan before the AppKit loop
-    # starts, so the first-run index is already running on the worker thread by
-    # the time the menu bar paints (SPEC 3.2).
-    app.kickoff()
-    app.run()
-    return 0
+    wake_listener = _start_wake_listener(app)
+    _install_signal_handlers(app, wake_listener=wake_listener)
+    # SPEC-CAPACITY 4.9: decided once, here, off the periodic path. The answer
+    # never changes for the life of this process (launchd's record of the
+    # PREVIOUS process), and reading it costs one `launchctl print`.
+    _configure_self_restart(app)
+    _install_restart_exit(app)
+    try:
+        # Queue the first account read + transcript scan before the AppKit loop
+        # starts, so the first-run index is already running on the worker thread by
+        # the time the menu bar paints (SPEC 3.2).
+        app.kickoff()
+        app.run()
+    finally:
+        if wake_listener is not None:
+            wake_listener.stop()
+    # Reached only if AppKit's loop returns instead of exiting the process;
+    # the `before_quit` hook covers the usual path. An ordinary quit is 0.
+    return _final_exit_status(app)
+
+
+def _final_exit_status(app: Any) -> int:
+    """``0`` for every quit but a Capacity self-restart, which is 75."""
+    getter = getattr(app, "exit_status", None)
+    try:
+        status = getter() if callable(getter) else None
+    except Exception:  # pragma: no cover - defensive
+        status = None
+    return int(status) if status else 0
 
 
 if __name__ == "__main__":

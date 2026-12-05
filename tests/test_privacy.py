@@ -554,6 +554,226 @@ def test_the_desktop_canary_test_can_actually_fail() -> None:
         assert "log line" in leaked, leaked
 
 
+# ---------------------------------------------------------------------------
+# The third promise: Antigravity API keys, statusLine PII & DB titles never leak
+# ---------------------------------------------------------------------------
+
+AGY_KEY_CANARY = "AIzaSyAGY_SECRET_KEY_CANARY_8C4D2_do_not_leak"
+AGY_PII_CANARY = "AGY_PII_CANARY_5E9A1_do_not_leak"
+AGY_DB_CANARY = "AGY_DB_CANARY_3B7F0_do_not_leak"
+
+
+class _FakeAgyTransport:
+    """Answers Gemini /v1beta/models + GCP incidents; records nothing."""
+
+    def get(self, url, headers, timeout):  # noqa: ANN001, ANN201
+        from cc_usage_widget.antigravity import HttpResponse
+
+        if "generativelanguage" in url:
+            assert headers.get("x-goog-api-key") == AGY_KEY_CANARY
+            assert AGY_KEY_CANARY not in url
+            body = {
+                "models": [
+                    {
+                        "name": "models/gemini-4-neon",
+                        "displayName": "Gemini 4 Neon",
+                        "inputTokenLimit": 1048576,
+                        "outputTokenLimit": 65536,
+                        "supportedGenerationMethods": ["generateContent"],
+                    }
+                ]
+            }
+            return HttpResponse(200, {}, json.dumps(body).encode("utf-8"))
+        return HttpResponse(200, {}, b"[]")
+
+
+class _LeakyAgyTransport:
+    """Negative control: deliberately logs request headers containing the API key."""
+
+    def __init__(self, inner, log) -> None:  # noqa: ANN001
+        self._inner = inner
+        self._log = log
+
+    def get(self, url, headers, timeout):  # noqa: ANN001, ANN201
+        self._log(f"GET {url} headers={dict(headers)}")
+        return self._inner.get(url, headers, timeout)
+
+
+def _poll_antigravity(root: Path, *, leaky: bool = False):  # noqa: ANN201
+    import datetime as dt
+    import sqlite3
+
+    from cc_usage_widget import antigravity as agy_mod
+    from cc_usage_widget.resets import build_fleet_reset_radar
+
+    state = root / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    key_dir = root / "secrets"
+    key_dir.mkdir(parents=True, exist_ok=True)
+    key_path = key_dir / "gemini_api_key.json"
+    agy_mod.save_gemini_api_key(AGY_KEY_CANARY, path=key_path)
+
+    # Poisoned local config.json (permission grants hold user paths)
+    cfg_path = root / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "plugins": {"demo": {"enabled": True}},
+                "userSettings": {
+                    "globalPermissionGrants": {"allow": [f"/Users/{AGY_DB_CANARY}/repo"]}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Poisoned conversation_summaries.db (titles, previews, workspace_uris)
+    db_path = root / "conversation_summaries.db"
+    con = sqlite3.connect(str(db_path))
+    con.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            last_modified_time DATETIME NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL,
+            not_fully_idle NUMERIC NOT NULL
+        )
+        """
+    )
+    ts = dt.datetime.fromtimestamp(FIXED_NOW - 60, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    con.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "conv-1",
+            f"Confidential {AGY_DB_CANARY}",
+            f"Secret preview {AGY_DB_CANARY}",
+            ts,
+            f"file:///Users/{AGY_DB_CANARY}/secret",
+            "CASCADE_RUN_STATUS_RUNNING",
+            1,
+        ),
+    )
+    con.commit()
+    con.close()
+
+    # Poisoned statusLine JSON payload (email, cwd, title, transcript_path, placeholder)
+    sl_path = state / "antigravity_statusline.json"
+    agy_mod.ingest_statusline_json(
+        json.dumps(
+            {
+                "email": f"{AGY_PII_CANARY}@example.test",
+                "cwd": f"/Users/dev/{AGY_PII_CANARY}",
+                "workspace": {"current_dir": f"/Users/dev/{AGY_PII_CANARY}"},
+                "conversation_title": f"Deal {AGY_PII_CANARY}",
+                "transcript_path": f"/Users/dev/{AGY_PII_CANARY}/transcript.jsonl",
+                "api_key": AGY_KEY_CANARY,
+                "plan_tier": "Pro",
+                "model": {
+                    "id": "MODEL_PLACEHOLDER_M535",
+                    "display_name": "Gemini 4 Neon (High)",
+                },
+                "quota": {
+                    "gemini-weekly": {
+                        "remaining_fraction": 0.50,
+                        "reset_in_seconds": 7200,
+                    }
+                },
+            }
+        ),
+        target_path=sl_path,
+        now=FIXED_NOW,
+    )
+
+    logs: list[str] = []
+    transport = _FakeAgyTransport()
+    if leaky:
+        transport = _LeakyAgyTransport(transport, logs.append)
+
+    snap_path = state / "antigravity_snapshot.json"
+    mon = agy_mod.AntigravityMonitor(
+        snapshot_path=snap_path,
+        statusline_path=sl_path,
+        api_key_path=key_path,
+        app_plist_path=root / "absent_app.plist",
+        ide_plist_path=root / "absent_ide.plist",
+        config_json_path=cfg_path,
+        cli_settings_path=root / "absent_cli.json",
+        summaries_db_path=db_path,
+        discover_cli=False,
+        transport=transport,
+        now=lambda: FIXED_NOW,
+        settings=lambda: {"antigravity_enabled": True, "antigravity_plan": "auto"},
+        log=logs.append,
+        env={},
+    )
+    snap = mon.refresh(force=True)
+    radar = build_fleet_reset_radar((), (), now=FIXED_NOW, antigravity=snap)
+    logs.extend(mon.diagnostics())
+    written = [p for p in state.rglob("*") if p.is_file()]
+    return snap, radar, written, logs
+
+
+def _antigravity_leaks(snap, radar, written, logs, canaries: tuple[str, ...]) -> list[str]:  # noqa: ANN001
+    from cc_usage_widget.antigravity import snapshot_to_dict
+
+    leaked: list[str] = []
+    snap_blob = json.dumps(snapshot_to_dict(snap)) + repr(snap) + repr(radar)
+    for canary in canaries:
+        for path in written:
+            try:
+                body = path.read_text(errors="replace")
+            except OSError:
+                continue
+            if canary in body:
+                leaked.append(f"{path.name}: content ({canary[:12]})")
+            if canary in str(path):
+                leaked.append(f"{path.name}: filename ({canary[:12]})")
+        for line in logs:
+            if canary in line:
+                leaked.append(f"log line ({canary[:12]})")
+        if canary in snap_blob:
+            leaked.append(f"snapshot/radar ({canary[:12]})")
+    return leaked
+
+
+def test_antigravity_api_key_and_pii_never_leave_their_files() -> None:
+    """Blunt canary check: Gemini API key, statusLine email/cwd/title,
+    MODEL_PLACEHOLDER, and conversation_summaries.db content never reach
+    snapshot caches, scrubbed statusline files, logs, or Reset Radar."""
+    with tempfile.TemporaryDirectory() as name:
+        root = Path(name)
+        snap, radar, written, logs = _poll_antigravity(root, leaky=False)
+
+        # Guard against vacuous pass: prove every collector actually ran
+        assert snap.probe_mode == "live_api"
+        assert snap.api_http_status == 200
+        assert snap.activity.total_conversations == 1
+        assert snap.activity.running_conversations == 1
+        assert any(m.model_id == "gemini-4-neon" and m.status == "ready" for m in snap.models)
+        assert any(e.vendor == "antigravity" for e in radar.events)
+        assert written and logs
+
+        leaked = _antigravity_leaks(
+            snap,
+            radar,
+            written,
+            logs,
+            (AGY_KEY_CANARY, AGY_PII_CANARY, AGY_DB_CANARY, "MODEL_PLACEHOLDER_M535"),
+        )
+        assert not leaked, "Antigravity secrets/PII leaked into: " + ", ".join(leaked)
+
+
+def test_antigravity_canary_test_can_actually_fail() -> None:
+    """Negative control: a leaky transport logging request headers MUST be caught."""
+    with tempfile.TemporaryDirectory() as name:
+        snap, radar, written, logs = _poll_antigravity(Path(name), leaky=True)
+        leaked = _antigravity_leaks(snap, radar, written, logs, (AGY_KEY_CANARY,))
+        assert leaked and any("log line" in item for item in leaked), leaked
+
+
 def _tests() -> list[tuple[str, object]]:
     items = [
         (name, value)

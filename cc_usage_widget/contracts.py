@@ -46,7 +46,14 @@ Rules that hold across the whole package
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import os
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -143,6 +150,17 @@ __all__ = [
     "ATTENTION_REARM_SECONDS",
     "CODEX_ACTIVE_GRACE_SECONDS",
     "CODEX_PSEUDO_ACCOUNT_SLOT",
+    "ANTIGRAVITY_SNAPSHOT_PATH",
+    "ANTIGRAVITY_STATUSLINE_PATH",
+    "GEMINI_API_KEY_PATH",
+    "APP_BRAND",
+    "WIDGET_VERSION",
+    "APP_REPO",
+    "UPDATE_CHECK_PATH",
+    "UPDATE_CHECK_TTL_SECONDS",
+    "UPDATE_CHECK_FAILURE_TTL_SECONDS",
+    # subprocess helper
+    "spawn_run",
     # json glue
     "scan_state_to_json",
     "scan_state_from_json",
@@ -705,6 +723,49 @@ CODEX_PSEUDO_ACCOUNT_SLOT: Final[int] = 0
 Real claude-swap slots start at 1; live per-account Codex rows (SPEC-CODEX 6)
 take NEGATIVE slots (``-1, -2, ...`` in registry order), so the three kinds
 never collide and :func:`merge_quota_rows` can tell them apart by slot."""
+
+# --- Antigravity & Gemini model availability -------------------------------
+
+ANTIGRAVITY_SNAPSHOT_PATH: Final[Path] = _env_path(
+    "CC_USAGE_WIDGET_ANTIGRAVITY_SNAPSHOT", WIDGET_HOME / "antigravity_snapshot.json"
+)
+"""Sanitized cache of the last Antigravity & Gemini availability probe (0600).
+Holds no API keys, tokens, emails, workspace paths, or conversation titles."""
+
+ANTIGRAVITY_STATUSLINE_PATH: Final[Path] = _env_path(
+    "CC_USAGE_WIDGET_ANTIGRAVITY_STATUSLINE", WIDGET_HOME / "antigravity_statusline.json"
+)
+"""Optional sanitized sidecar written by an Antigravity CLI ``statusLine`` hook
+(0600, stripped of email/cwd/title/transcript_path)."""
+
+GEMINI_API_KEY_PATH: Final[Path] = _env_path(
+    "CC_USAGE_WIDGET_GEMINI_API_KEY_PATH", WIDGET_HOME / "gemini_api_key.json"
+)
+"""Optional user-configured Gemini Developer API key file (0600 required;
+group/world-readable files are refused). Never stored in ``settings.json``."""
+
+# --- Belkins Usage Panel branding & update checker -------------------------
+
+APP_BRAND: Final[str] = "Belkins Usage Panel"
+"""Canonical user-facing product name across CLI, menu-bar UI, and notifications."""
+
+WIDGET_VERSION: Final[str] = "1.4.0"
+"""Canonical semantic version of this Belkins Usage Panel build."""
+
+APP_REPO: Final[str] = "Belkins/belkins-usage-bar"
+"""Upstream GitHub repository checked for Belkins Usage Panel releases."""
+
+UPDATE_CHECK_PATH: Final[Path] = _env_path(
+    "CC_USAGE_WIDGET_UPDATE_CHECK", WIDGET_HOME / "update_check.json"
+)
+"""Cached result of the last update check (0600, public version metadata only;
+no secrets, tokens, emails, or workspace paths)."""
+
+UPDATE_CHECK_TTL_SECONDS: Final[float] = 21_600.0
+"""TTL for a successful update check cache entry (6 hours)."""
+
+UPDATE_CHECK_FAILURE_TTL_SECONDS: Final[float] = 1_800.0
+"""Backoff TTL for a failed or offline update check (30 minutes)."""
 
 CLAUDE_USAGE_PREFILTER: Final[str] = '"usage"'
 """Substring every Claude usage line contains (SPEC 3.2 step 6).
@@ -2391,6 +2452,16 @@ class AccountRow:
     spend_resets_at: str | None = None
     """When the spend cap resets: the same display clock the other
     ``*_resets_at`` fields carry (raw ISO when upstream's formatter is gone)."""
+    login_expires_at: float | None = None
+    """POSIX epoch at which a Claude OAuth login expires (claude-swap v1.1+
+    ``AccountSnapshot.login_expires_at``), or ``None`` when unknown."""
+    plan_expired: bool = False
+    """True when upstream ``subscription_plan`` reports a lapsed/expired paid
+    subscription (claude-swap v0.30+); excluded from ready capacity counts."""
+    priority: int = 0
+    """Account priority tier (claude-swap v0.29+ ``cswap priority``, 0..1000)."""
+    per_account_threshold: float | None = None
+    """Optional per-account auto-switch threshold override (0-100), or ``None``."""
 
     @property
     def is_pseudo(self) -> bool:
@@ -2424,16 +2495,16 @@ class AccountRow:
 
     @property
     def max_pct(self) -> Pct | None:
-        """Highest reported percentage across all windows, or ``None``."""
-        values = [
-            pct
-            for pct in (
-                self.five_hour_pct,
-                self.seven_day_pct,
-                *(p for _, p in self.scoped_windows),
-            )
-            if pct is not None
-        ]
+        """Highest reported percentage across all live (non-expired) windows, or ``None``."""
+        expired = {str(k).strip().lower() for k in (self.expired_windows or ()) if k}
+        values: list[Pct] = []
+        if self.five_hour_pct is not None and "five_hour" not in expired and "5h" not in expired:
+            values.append(self.five_hour_pct)
+        if self.seven_day_pct is not None and "seven_day" not in expired and "7d" not in expired:
+            values.append(self.seven_day_pct)
+        for name, pct in self.scoped_windows:
+            if pct is not None and str(name).strip().lower() not in expired:
+                values.append(pct)
         return max(values) if values else None
 
     @property
@@ -2918,6 +2989,35 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "telegram_commands_enabled": True,
     "global_hotkeys_enabled": False,
     "monthly_subscription_usd": 0,
+    # --- Antigravity & Gemini models availability -------------------------
+    "antigravity_enabled": True,
+    "antigravity_plan": "auto",
+    "antigravity_poll_interval_seconds": 300,
+    "title_show_antigravity": False,
+    # --- Capacity: machine headroom & the live AI fleet (SPEC-CAPACITY) ----
+    # The engine is one in-process pass over the process table (about 5 ms),
+    # so it is on by default; the title token is off so a quiet machine's
+    # title stays byte-identical. Gigabytes are binary. ``capacity_notify_soft_states``
+    # adds notifications for the states a busy Mac lives in (few left,
+    # swapping, heat, cpu); critical memory, runaway growth and the panel's
+    # own cap notify without it.
+    "capacity_enabled": True,
+    "capacity_interval_seconds": 10,
+    "capacity_reserve_gb": 4,
+    "capacity_notify_left": 2,
+    "capacity_notifications_enabled": True,
+    "capacity_notify_soft_states": False,
+    "capacity_self_cap_mb": 1024,
+    # The control room's "+N" after the Antigravity chip (SPEC-CAPACITY 13.6).
+    "title_show_capacity": False,
+    # --- Worktrees (SPEC-CAPACITY 14) ----------------------------------------
+    # Read on a thread of its own, never inside the Capacity pass. ``worktree_root`` is the
+    # one optional folder walked for repositories (four levels, at most once an hour): an
+    # absolute path or empty (see :func:`normalize_worktree_root`). It is never shown.
+    "worktrees_enabled": True,
+    "worktree_root": "",
+    # --- Belkins Usage Panel update checker -------------------------------
+    "update_check_enabled": True,
 }
 """Full ``settings.json`` schema with defaults.
 
@@ -3036,7 +3136,9 @@ Notification keys (roadmap item 7, ``notify.py``):
     100/100`` - the active Claude alias's initial and 5h percentage, the Codex
     vendor initial and the active account's weekly percentage), and every
     ``title_show_*`` toggle above is ignored because none of those components
-    is rendered. Off = the SPEC 4.1 title, byte for byte. The budget is
+    is rendered, with one exception: ``title_show_capacity`` adds its ``+N`` as the
+    last group (SPEC-CAPACITY 13.6), so switching it leaves this title as it is.
+    Off = the SPEC 4.1 title, byte for byte. The budget is
     ``render.COMPACT_TITLE_MAX``. Off is not a promise the full title is
     drawn: when the window server reports the item hidden on a visible bar,
     the app shows the compact title for the rest of the run without writing
@@ -3071,6 +3173,14 @@ Notification keys (roadmap item 7, ``notify.py``):
     Claude Fable or Codex seat is unlocking within 24 hours. Off by default so
     the steady-state menu-bar title stays byte-for-byte unchanged.
 
+``title_show_capacity``
+    Defaults ``False`` (opt-in, SPEC-CAPACITY 13.6). On, the title gains the
+    control room's machine figure after the Antigravity chip: ``+N`` quiet for a
+    ``yes``, in the warning tone for ``tight`` and the critical tone for ``no``,
+    ``mem!`` in the critical state, and nothing at all while the machine half is
+    unknown (Capacity off, a failed reading, a reading older than three
+    intervals). Off by default so a quiet machine's title stays byte for byte.
+
 ``reset_imminent_alert_enabled``
     Defaults ``True``. Gates ledger-deduped imminent-unlock alerts (capped
     Claude Fable or Codex seat unlocking within 15 minutes) and high-usage
@@ -3104,6 +3214,11 @@ SETTINGS_BOUNDS: dict[str, tuple[int, int]] = {
     "ui_interval_seconds": (15, 3600),
     "cost_interval_seconds": (30, 86_400),
     "codex_quota_interval_seconds": (60, 3600),
+    "antigravity_poll_interval_seconds": (60, 3600),
+    "capacity_interval_seconds": (5, 300),
+    "capacity_reserve_gb": (0, 32),
+    "capacity_notify_left": (0, 20),
+    "capacity_self_cap_mb": (256, 8192),
     "notification_threshold_pct": (50, 100),
     "unpriced_alert_min_tokens": (0, 1_000_000_000),
     "monthly_subscription_usd": (0, 100_000),
@@ -3116,6 +3231,7 @@ would defeat the whole design.
 
 SETTINGS_CHOICES: dict[str, tuple[str, ...]] = {
     "codex_pricing_tier": ("standard", "fast", "batch"),
+    "antigravity_plan": ("auto", "free", "pro", "ultra", "enterprise"),
     "menu_theme": ("belkins", "apple", "dense", "cards", "glance", "classic"),
     "belkins_hub_view": ("luxury", "detailed", "bento", "cleanmymac"),
     "title_view": ("standard", "full", "companion", "raid", "cost", "compact", "icon_only"),
@@ -3138,7 +3254,31 @@ SETTINGS_CHOICES: dict[str, tuple[str, ...]] = {
 A string setting is an enum or it is not a setting: free text in
 ``settings.json`` would reach a label, and :func:`normalize_settings` has no
 way to judge prose. A value outside its tuple falls back to the default
-exactly as an out-of-range int is clamped."""
+exactly as an out-of-range int is clamped. The one exception is
+``worktree_root``, a path that reaches no label at all: it is normalised by
+:func:`normalize_worktree_root` instead."""
+
+
+WORKTREE_ROOT_MAX_CHARS = 1024
+"""A longer ``worktree_root`` is not a folder anybody typed; it reads as empty."""
+
+
+def normalize_worktree_root(value: Any) -> str:
+    """``worktree_root`` as an absolute, normalised path, or ``""``.
+
+    The one free-text setting, and a path: it is handed to the worktrees engine and to no
+    label, sheet, log line or JSON. ``~`` is expanded; a relative path, a non-string, text
+    with a NUL or a line break, or one past :data:`WORKTREE_ROOT_MAX_CHARS` reads as empty
+    (no root walked), never as a guess at what was meant."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > WORKTREE_ROOT_MAX_CHARS or any(ch in text for ch in "\x00\n\r"):
+        return ""
+    text = os.path.expanduser(text)
+    if not os.path.isabs(text):
+        return ""
+    return os.path.normpath(text)
 
 
 def normalize_settings(raw: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -3173,6 +3313,9 @@ def normalize_settings(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                 continue
             low, high = SETTINGS_BOUNDS[key]
             out[key] = min(max(int(value), low), high)
+            continue
+        if key == "worktree_root":
+            out[key] = normalize_worktree_root(value)
             continue
         if isinstance(default, str):
             # An enum, never free text: a value outside the tuple falls back to
@@ -3364,3 +3507,331 @@ def format_pct(value: Pct | None) -> str:
     if rounded >= 100 and value < 100:
         return "99%"
     return f"{rounded:d}%"
+
+
+# ---------------------------------------------------------------------------
+# 11. Fork-free subprocess helper (macOS posix_spawn, MallocStackLogging-clean)
+# ---------------------------------------------------------------------------
+
+_MALLOC_DEBUG_ENV_VARS: Final[tuple[str, ...]] = (
+    "MallocStackLogging",
+    "MallocStackLoggingNoCompact",
+    "MallocStackLoggingDirectory",
+    "MallocScribble",
+    "MallocGuardEdges",
+)
+
+
+def _clean_spawn_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    base = dict(os.environ if env is None else env)
+    for var in _MALLOC_DEBUG_ENV_VARS:
+        base.pop(var, None)
+    return base
+
+
+def _posix_spawn_run(
+    cmd: list[str],
+    *,
+    timeout: float,
+    input_bytes: bytes | None,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[bytes]:
+    if not cmd:
+        raise ValueError("spawn_run requires a non-empty command")
+    exe = cmd[0]
+    if os.sep not in exe and (os.altsep is None or os.altsep not in exe):
+        resolved = shutil.which(exe, path=env.get("PATH"))
+        if resolved is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), exe)
+        exe = resolved
+    elif not os.path.exists(exe):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), exe)
+
+    in_r = in_w = out_r = out_w = err_r = err_w = devnull_fd = -1
+    pid = -1
+    sel: selectors.BaseSelector | None = None
+    open_fds: set[int] = set()
+
+    def _close_fd(fd: int) -> None:
+        if fd >= 0 and fd in open_fds:
+            open_fds.discard(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    try:
+        out_r, out_w = os.pipe()
+        open_fds.update((out_r, out_w))
+        err_r, err_w = os.pipe()
+        open_fds.update((err_r, err_w))
+
+        file_actions: list[tuple[Any, ...]] = [
+            (os.POSIX_SPAWN_DUP2, out_w, 1),
+            (os.POSIX_SPAWN_DUP2, err_w, 2),
+            (os.POSIX_SPAWN_CLOSE, out_r),
+            (os.POSIX_SPAWN_CLOSE, out_w),
+            (os.POSIX_SPAWN_CLOSE, err_r),
+            (os.POSIX_SPAWN_CLOSE, err_w),
+        ]
+        if input_bytes is not None:
+            in_r, in_w = os.pipe()
+            open_fds.update((in_r, in_w))
+            file_actions.insert(0, (os.POSIX_SPAWN_DUP2, in_r, 0))
+            file_actions.append((os.POSIX_SPAWN_CLOSE, in_r))
+            file_actions.append((os.POSIX_SPAWN_CLOSE, in_w))
+        else:
+            devnull_fd = os.open(os.devnull, os.O_RDONLY)
+            open_fds.add(devnull_fd)
+            file_actions.insert(0, (os.POSIX_SPAWN_DUP2, devnull_fd, 0))
+            file_actions.append((os.POSIX_SPAWN_CLOSE, devnull_fd))
+
+        pid = os.posix_spawn(exe, cmd, env, file_actions=file_actions)
+
+        # Parent closes child ends immediately so EOF propagates cleanly.
+        _close_fd(devnull_fd)
+        _close_fd(in_r)
+        _close_fd(out_w)
+        _close_fd(err_w)
+
+        os.set_blocking(out_r, False)
+        os.set_blocking(err_r, False)
+
+        sel = selectors.DefaultSelector()
+        sel.register(out_r, selectors.EVENT_READ, "stdout")
+        sel.register(err_r, selectors.EVENT_READ, "stderr")
+
+        in_view = memoryview(input_bytes) if input_bytes is not None else None
+        in_offset = 0
+        if in_w >= 0:
+            if not in_view:
+                _close_fd(in_w)
+            else:
+                os.set_blocking(in_w, False)
+                sel.register(in_w, selectors.EVENT_WRITE, "stdin")
+
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        deadline = time.monotonic() + float(timeout) if timeout is not None else None
+
+        while sel.get_map():
+            remaining: float | None = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise subprocess.TimeoutExpired(
+                        cmd,
+                        timeout,
+                        output=b"".join(stdout_chunks),
+                        stderr=b"".join(stderr_chunks),
+                    )
+            events = sel.select(timeout=remaining)
+            if not events and deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(
+                    cmd,
+                    timeout,
+                    output=b"".join(stdout_chunks),
+                    stderr=b"".join(stderr_chunks),
+                )
+            for key, _mask in events:
+                tag = key.data
+                fd = key.fd
+                if tag == "stdin":
+                    assert in_view is not None
+                    try:
+                        written = os.write(fd, in_view[in_offset : in_offset + 65536])
+                        in_offset += written
+                    except BlockingIOError:
+                        continue
+                    except (BrokenPipeError, OSError):
+                        in_offset = len(in_view)
+                    if in_offset >= len(in_view):
+                        try:
+                            sel.unregister(fd)
+                        except KeyError:
+                            pass
+                        _close_fd(fd)
+                else:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        try:
+                            sel.unregister(fd)
+                        except KeyError:
+                            pass
+                        _close_fd(fd)
+                    elif tag == "stdout":
+                        stdout_chunks.append(chunk)
+                    else:
+                        stderr_chunks.append(chunk)
+
+        # Wait for the child to exit (respecting any remaining timeout).
+        status = 0
+        while True:
+            waited_pid, status = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                pid = -1
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(
+                    cmd,
+                    timeout,
+                    output=b"".join(stdout_chunks),
+                    stderr=b"".join(stderr_chunks),
+                )
+            time.sleep(0.01)
+
+        returncode = os.waitstatus_to_exitcode(status)
+        return subprocess.CompletedProcess(
+            cmd,
+            returncode,
+            b"".join(stdout_chunks),
+            b"".join(stderr_chunks),
+        )
+    except subprocess.TimeoutExpired:
+        if pid > 0:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+            pid = -1
+        raise
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
+        for fd in list(open_fds):
+            _close_fd(fd)
+        if pid > 0:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+
+
+def spawn_run(
+    argv: Sequence[str | os.PathLike[str]],
+    *,
+    timeout: float = 5.0,
+    input_bytes: bytes | None = None,
+    check: bool = False,
+    env: Mapping[str, str] | None = None,
+    text: bool = False,
+) -> subprocess.CompletedProcess[Any]:
+    """Run *argv* fork-free on POSIX/macOS without ``MallocStackLogging`` noise.
+
+    Delegates to ``claude_swap.spawn.run`` when available and neither custom
+    ``input_bytes`` nor ``env`` is required; otherwise uses stdlib
+    :func:`os.posix_spawn` (falling back to :func:`subprocess.run` on platforms
+    without ``posix_spawn``). Always returns a :class:`subprocess.CompletedProcess`
+    whose ``stdout``/``stderr`` are ``bytes`` (or ``str`` when ``text=True``).
+    """
+    cmd = [os.fspath(part) for part in argv]
+    clean_env = _clean_spawn_env(env)
+    has_malloc_debug = any(v in os.environ for v in _MALLOC_DEBUG_ENV_VARS)
+
+    # Delegate to claude_swap.spawn.run when installed and compatible.
+    if input_bytes is None and env is None and not has_malloc_debug:
+        try:
+            from claude_swap import spawn as _cs_spawn  # type: ignore[import-not-found]
+        except Exception:
+            _cs_spawn = None
+        cs_run = getattr(_cs_spawn, "run", None) if _cs_spawn is not None else None
+        if callable(cs_run):
+            try:
+                res = cs_run(
+                    cmd,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    check=check,
+                )
+                out_raw = getattr(res, "stdout", b"")
+                err_raw = getattr(res, "stderr", b"")
+                if text:
+                    out_val: Any = (
+                        out_raw.decode("utf-8", errors="replace")
+                        if isinstance(out_raw, (bytes, bytearray))
+                        else str(out_raw or "")
+                    )
+                    err_val: Any = (
+                        err_raw.decode("utf-8", errors="replace")
+                        if isinstance(err_raw, (bytes, bytearray))
+                        else str(err_raw or "")
+                    )
+                else:
+                    out_val = (
+                        bytes(out_raw)
+                        if isinstance(out_raw, (bytes, bytearray))
+                        else str(out_raw or "").encode("utf-8", errors="replace")
+                    )
+                    err_val = (
+                        bytes(err_raw)
+                        if isinstance(err_raw, (bytes, bytearray))
+                        else str(err_raw or "").encode("utf-8", errors="replace")
+                    )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    int(getattr(res, "returncode", 0)),
+                    out_val,
+                    err_val,
+                )
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError, FileNotFoundError):
+                raise
+            except TypeError:
+                # Signature mismatch across claude-swap versions: fall through cleanly.
+                pass
+
+    if hasattr(os, "posix_spawn") and sys.platform != "win32":
+        proc = _posix_spawn_run(
+            cmd,
+            timeout=timeout,
+            input_bytes=input_bytes,
+            env=clean_env,
+        )
+    else:
+        proc = subprocess.run(
+            cmd,
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout,
+            env=clean_env,
+            check=False,
+        )
+
+    if text:
+        out_s = (
+            proc.stdout.decode("utf-8", errors="replace")
+            if isinstance(proc.stdout, (bytes, bytearray))
+            else str(proc.stdout or "")
+        )
+        err_s = (
+            proc.stderr.decode("utf-8", errors="replace")
+            if isinstance(proc.stderr, (bytes, bytearray))
+            else str(proc.stderr or "")
+        )
+        final: subprocess.CompletedProcess[Any] = subprocess.CompletedProcess(
+            cmd, proc.returncode, out_s, err_s
+        )
+    else:
+        final = proc
+
+    if check and final.returncode != 0:
+        raise subprocess.CalledProcessError(
+            final.returncode, cmd, output=final.stdout, stderr=final.stderr
+        )
+    return final

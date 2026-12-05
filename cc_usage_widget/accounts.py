@@ -11,7 +11,7 @@ account list / active slot   ``switcher.accounts_snapshot()`` via
 per-window percentages       ``UsageEntry.last_good`` - the same dict
                              ``oauth.build_usage_result`` produced
 reset strings                ``claude_swap.oauth.fresh_reset_strings``
-weekly roll-forward          ``claude_swap.menubar._rolled_weekly_window``
+reset-passed check           ``claude_swap.oauth.window_reset_passed`` (1.3+)
 autoswitch                   ``claude_swap.autoswitch.AutoSwitchEngine``
 autoswitch policy            ``claude_swap.settings.load_settings``
 switching                    ``switcher.switch_to``
@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import importlib
 import io
 import json
 import logging
@@ -70,10 +71,11 @@ import math
 import os
 import re
 import stat
+import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Final
@@ -99,13 +101,21 @@ __all__ = [
     "ACCOUNTS_UNAVAILABLE",
     "AUTOSWITCH_SECTION",
     "AUTOSWITCH_ENABLED_KEY",
+    "FETCH_FAILING_KIND",
+    "AccountMonitor",
     "SwapAccountSource",
     "create_account_source",
+    "fleet_exhausted_scoped_models",
     "fleet_has_fable_accounts",
     "harvest_best_slot",
+    "read_account_priorities",
+    "read_autoswitch_strategy",
     "record_cli_switch_marker",
     "row_has_fable_quota",
     "row_lacks_fable_quota",
+    "set_account_priority",
+    "set_autoswitch_strategy",
+    "supported_autoswitch_strategies",
 ]
 
 LOGGER: Final[logging.Logger] = logging.getLogger("cc_usage_widget.accounts")
@@ -156,14 +166,15 @@ _EVENT_LOG_LIMIT: Final[int] = 20
 keeps."""
 
 _NO_TARGET_REASONS: Final[frozenset[str]] = frozenset(
-    {"no-viable-target", "no-candidates"}
+    {"no-viable-target", "no-candidates", "no-verified-target"}
 )
 """``NoSwitchEvent.reason`` values that are a STANDING problem, not a shrug.
 
 Every other reason ("below-threshold", "cooldown", "active-idle", ...) means the
-engine looked and had nothing to do. These two mean it wanted to move and could
-not - the state behind tonight's ``main 100% ⛔ exhausted`` sitting silent, since
-a plain ``no-switch`` also CLEARS whatever alert was standing."""
+engine looked and had nothing to do. These mean it wanted to move and could not
+(including claude-swap 1.3+ ``no-verified-target`` blind/rate-limited failover)
+- the state behind tonight's ``main 100% ⛔ exhausted`` sitting silent, since a
+plain ``no-switch`` also CLEARS whatever alert was standing."""
 
 _ANY_SLOT: Final[str] = "*"
 """``_expect_active`` value meaning "we switched, target slot unknown".
@@ -186,24 +197,90 @@ _TIMESTAMP_TAIL_RE: Final[re.Pattern[str]] = re.compile(
 )
 """Matches an ISO instant and keeps only its date - see :func:`_episode_key`."""
 
-_TESTED_CLAUDE_SWAP_PREFIX: Final[tuple[str, ...]] = ("0.26.", "0.27.", "0.28.")
-"""claude-swap versions this adapter's private-symbol reach-ins were verified
-against (tests/test_ops.py contract; 0.26.0 on 2026-09-30 and 0.28.0 on
-2026-10-24, with a live switch round trip). A mismatch WARNS (never refuses):
-the failure policy already degrades gracefully, this just makes the degradation
-datable."""
+_TESTED_CLAUDE_SWAP_PREFIX: Final[tuple[str, ...]] = (
+    "0.26.",
+    "0.27.",
+    "0.28.",
+    "0.29.",
+    "0.30.",
+    "1.0.",
+    "1.1.",
+    "1.2.",
+    "1.3.",
+)
+"""claude-swap versions this adapter's upstream symbol reach-ins were verified
+against (tests/test_ops.py contract; 0.26.0..1.3.x). A mismatch WARNS (never
+refuses): the failure policy already degrades gracefully, this just makes the
+degradation datable."""
 
 FETCH_FAILING_KIND: Final[str] = "fetch-failing"
 """Sentinel kind (:meth:`SwapAccountSource.sentinel_kinds`) for a slot whose
-usage polls keep being refused with a 4xx other than 401/429. OURS, not an
-upstream sentinel key: claude-swap records the failure (``last_error``,
-``consecutive_failures``) but names no state for it, so slot 6 rendered
-``5h 88% · 7d 0%`` for twelve days of HTTP 403 with no cause (2026-09-25)."""
+usage polls keep being refused with a 4xx other than 401/429, an org-level
+OAuth refusal (``oauth_not_allowed_for_organization``), or a standing TLS
+certificate failure (``tls-cert``). OURS, not an upstream sentinel key:
+claude-swap records the failure (``last_error``, ``consecutive_failures``) but
+names no state for it, so slot 6 rendered ``5h 88% · 7d 0%`` for twelve days of
+HTTP 403 with no cause (2026-09-25)."""
 
 _HTTP_ERROR_RE: Final[re.Pattern[str]] = re.compile(r"^http-(\d{3})\b")
 """claude-swap's ``UsageEntry.last_error`` for an HTTP failure: ``http-403``,
 ``http-429, retry-after 3600s (...)``. Anything else (``network``,
 ``timeout``) is not an answer from the account."""
+
+_ORG_OAUTH_DISALLOWED_ERROR: Final[str] = "oauth_not_allowed_for_organization"
+"""claude-swap v1.1+ (#424) distinct ``last_error`` code for org-blocked 403s."""
+
+_TLS_CERT_ERROR: Final[str] = "tls-cert"
+"""claude-swap v1.1+ (#407) distinct ``last_error`` code for TLS CA failures."""
+
+_DEFAULT_AUTOSWITCH_STRATEGIES: Final[tuple[str, ...]] = ("best", "consume-first")
+"""Fallback strategy allowlist when ``claude_swap`` is v0.28 or absent."""
+
+_KNOWN_V12_STRATEGIES: Final[tuple[str, ...]] = (
+    "best",
+    "weekly-first",
+    "consume-first",
+    "priority-consume-first",
+)
+"""Known upstream autoswitch strategies through claude-swap v1.2+."""
+
+ACCOUNT_PRIORITY_MIN: Final[int] = 0
+ACCOUNT_PRIORITY_MAX: Final[int] = 1000
+
+_SETTINGS_LOCAL_FILENAME: Final[str] = "settings.local.json"
+"""Optional local overlay file beside ``settings.json`` (claude-swap 1.3+, #494)."""
+
+_FileStamp = tuple[int, int, int]
+"""``(st_ino, st_mtime_ns, st_size)`` file-change key (claude-swap #503)."""
+
+
+def _file_stat_key(path: Path | None) -> _FileStamp | None:
+    """Return ``(st_ino, st_mtime_ns, st_size)`` for *path*, or ``None`` if absent."""
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _local_settings_path(settings_file: Path | None) -> Path | None:
+    """Sibling ``settings.local.json`` beside *settings_file*, or ``None``."""
+    if settings_file is None:
+        return None
+    return settings_file.with_name(_SETTINGS_LOCAL_FILENAME)
+
+
+def _settings_stat_key(
+    settings_file: Path | None,
+) -> tuple[_FileStamp | None, _FileStamp | None]:
+    """Combined ``(ino, mtime_ns, size)`` stamp for ``settings.json`` and
+    ``settings.local.json`` so an edit to either invalidates cached state."""
+    return (
+        _file_stat_key(settings_file),
+        _file_stat_key(_local_settings_path(settings_file)),
+    )
 
 _COLD_BACKOFF_MIN_AGE_S: Final[float] = 86400.0
 """How long without a good fetch turns upstream's 429 backoff into a standing
@@ -265,7 +342,8 @@ def record_cli_switch_marker(backup_dir: Path | None, target: str = "*") -> None
 
 
 def _hours_until_reset_label(label: str | None, now_epoch: float) -> float | None:
-    """Best-effort hours until a window reset label (ISO or ``HH:MM`` / ``Mon D HH:MM``)."""
+    """Best-effort hours until a window reset label (ISO, ``HH:MM``, ``Tom HH:MM``,
+    ``Mon HH:MM``, or ``Mon D HH:MM``)."""
     if not label or not isinstance(label, str):
         return None
     text = label.strip()
@@ -275,6 +353,15 @@ def _hours_until_reset_label(label: str | None, now_epoch: float) -> float | Non
     if iso_val is not None:
         diff = (iso_val - now_epoch) / 3600.0
         return diff if diff > 0 else None
+    try:
+        from .resets import parse_reset_epoch
+
+        parsed_epoch = parse_reset_epoch(text, now=now_epoch)
+        if parsed_epoch is not None:
+            diff = (parsed_epoch - now_epoch) / 3600.0
+            return diff if diff > 0 else None
+    except Exception:
+        pass
     now_dt = dt.datetime.fromtimestamp(now_epoch)
     try:
         if len(text) == 5 and text[2] == ":":
@@ -292,6 +379,18 @@ def _hours_until_reset_label(label: str | None, now_epoch: float) -> float | Non
         return None
 
 
+def _row_window_expired(row: Any, window_key: str) -> bool:
+    """True when *window_key* is listed in ``row.expired_windows``."""
+    raw = getattr(row, "expired_windows", ()) or ()
+    if not raw:
+        return False
+    target = str(window_key).strip().lower()
+    for item in raw:
+        if str(item).strip().lower() == target:
+            return True
+    return False
+
+
 def _row_fable_pct(row: Any) -> float | None:
     """Return the ``Fable`` scoped utilization percentage for *row*, or ``None``."""
     for name, pct in getattr(row, "scoped_windows", ()) or ():
@@ -305,25 +404,57 @@ def _row_fable_pct(row: Any) -> float | None:
     return None
 
 
+def _row_live_fable_pct(row: Any) -> float | None:
+    """Return the live (non-expired) ``Fable`` utilization percentage, or ``None``."""
+    for name, pct in getattr(row, "scoped_windows", ()) or ():
+        if (
+            pct is not None
+            and str(name).strip().lower().startswith("fable")
+            and not _row_window_expired(row, name)
+        ):
+            try:
+                val = float(pct)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                return val
+    return None
+
+
+def _is_ultra_plan(plan_type: Any) -> bool:
+    """True when *plan_type* identifies a Claude Ultra subscription."""
+    return "ultra" in str(plan_type or "").strip().lower()
+
+
 def row_has_fable_quota(row: Any) -> bool:
-    """True when *row* reports an included ``Fable`` weekly allowance."""
-    return _row_fable_pct(row) is not None
+    """True when *row* reports an included ``Fable`` weekly allowance (or active Ultra plan)."""
+    if bool(getattr(row, "plan_expired", False)):
+        return False
+    if _row_fable_pct(row) is not None:
+        return True
+    return _is_ultra_plan(getattr(row, "plan_type", None))
 
 
 def row_lacks_fable_quota(row: Any) -> bool:
     """True when *row* is proven to lack an included ``Fable`` weekly allowance
-    (e.g. a ``claude_team`` / ``claude_pro`` / ``claude_enterprise`` seat without
-    a ``Fable`` scoped window, where Fable 5.2 fails with ``requires usage credits``
-    and permanently latches running Claude Code sessions until restart).
+    (e.g. a lapsed/expired plan, or a ``claude_team`` / ``claude_pro`` /
+    ``claude_enterprise`` seat without a ``Fable`` scoped window, where Fable
+    5.2 fails with ``requires usage credits`` and permanently latches running
+    Claude Code sessions until restart).
 
+    Active Ultra plans (weekly-only, ``five_hour=None``) are Fable-capable.
     Rows whose ``plan_type`` is unknown (e.g. minimal test stubs) return ``False``.
     """
+    if bool(getattr(row, "plan_expired", False)):
+        return True
     if row_has_fable_quota(row):
         return False
     plan = str(getattr(row, "plan_type", None) or "").strip().lower()
     if not plan:
         return False
-    if not plan.startswith("claude_max"):
+    if _is_ultra_plan(plan):
+        return False
+    if not (plan.startswith("claude_max") or plan.startswith("max")):
         return True
     return (
         getattr(row, "five_hour_pct", None) is not None
@@ -334,10 +465,12 @@ def row_lacks_fable_quota(row: Any) -> bool:
 def fleet_has_fable_accounts(
     rows: Iterable[Any], *, sentinels: Mapping[int, str] | None = None
 ) -> bool:
-    """True when at least one switchable, non-disabled, non-sentinel row has a Fable window."""
+    """True when at least one switchable, non-disabled, non-sentinel, non-lapsed row has a Fable window."""
     smap = sentinels or {}
     for r in rows:
         if getattr(r, "slot", -1) < 0 or getattr(r, "disabled", False) or not getattr(r, "switchable", True):
+            continue
+        if bool(getattr(r, "plan_expired", False)):
             continue
         if getattr(r, "attention_note", "") or getattr(r, "slot", -1) in smap:
             continue
@@ -347,13 +480,178 @@ def fleet_has_fable_accounts(
 
 
 def _row_weekly_reset_label(row: AccountRow) -> str | None:
-    """Best weekly reset label for *row*: 7-day reset, else Fable scoped reset."""
-    if row.seven_day_resets_at:
+    """Best live weekly reset label for *row*: non-expired 7-day reset, else Fable reset."""
+    if row.seven_day_resets_at and not _row_window_expired(row, "seven_day"):
         return row.seven_day_resets_at
     for name, label in getattr(row, "scoped_resets_at", ()) or ():
-        if label and str(name).strip().lower().startswith("fable"):
+        if (
+            label
+            and str(name).strip().lower().startswith("fable")
+            and not _row_window_expired(row, name)
+        ):
             return str(label)
     return None
+
+
+def _usage_has_general_headroom(
+    usage: Mapping[str, Any],
+    wall_now: float,
+    backend: Any | None = None,
+) -> bool:
+    """True when *usage* has non-exhausted ``5h``/``7d`` general-pool headroom."""
+    rejected = usage.get("rejected")
+    if isinstance(rejected, Mapping) and not _window_reset_passed(rejected, wall_now, backend):
+        return False
+    saw_general = False
+    for key in ("five_hour", "seven_day"):
+        win = usage.get(key)
+        if not isinstance(win, Mapping):
+            continue
+        pct = win.get("pct")
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+            continue
+        saw_general = True
+        if _window_reset_passed(win, wall_now, backend):
+            continue
+        if float(pct) >= 100.0:
+            return False
+    return saw_general
+
+
+def _usage_scoped_exhausted(
+    usage: Mapping[str, Any],
+    model_lower: str,
+    wall_now: float,
+    backend: Any | None = None,
+) -> bool | None:
+    """Return ``True`` if *usage* has live ``model_lower >= 100%``, ``False`` if
+    present and not exhausted (expired or ``< 100%``), or ``None`` if absent."""
+    scoped = usage.get("scoped")
+    if not isinstance(scoped, (list, tuple)):
+        return None
+    saw_match = False
+    live_exhausted = False
+    for item in scoped:
+        if not isinstance(item, Mapping):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or name.strip().lower() != model_lower:
+            continue
+        pct = item.get("pct")
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+            continue
+        saw_match = True
+        if _window_reset_passed(item, wall_now, backend):
+            return False
+        if float(pct) < 100.0:
+            return False
+        live_exhausted = True
+    if not saw_match:
+        return None
+    return live_exhausted
+
+
+def fleet_exhausted_scoped_models(
+    rows: Iterable[AccountRow],
+    *,
+    models: Iterable[str] = ("all",),
+    sentinels: Mapping[int, str] | None = None,
+    require_fable_if_fleet_has_it: bool = True,
+) -> tuple[str, ...]:
+    """Return scoped model names (e.g. ``("Fable",)``) that are ``>= 100%``
+    (non-expired) on every measured switchable seat while at least one candidate
+    still has ``5h``/``7d`` general-pool headroom.
+
+    When non-empty, callers watching ``models`` can safely drop those
+    universally-exhausted scoped windows and rotate on ``5h``/``7d`` (Opus,
+    Sonnet, Haiku) until any seat's scoped window resets.
+    """
+    row_list = list(rows)
+    if len(row_list) < 2:
+        return ()
+    wanted = {str(m).strip().lower() for m in models if m and str(m).strip()}
+    if not wanted:
+        return ()
+    match_all = "all" in wanted
+    sentinel_map = sentinels or {}
+
+    exclude_non_fable = require_fable_if_fleet_has_it and fleet_has_fable_accounts(
+        row_list, sentinels=sentinel_map
+    )
+
+    active_row = next((r for r in row_list if r.is_active), None)
+    candidates: list[AccountRow] = []
+    for r in row_list:
+        if r.slot < 0 or r.disabled or not r.switchable:
+            continue
+        if bool(getattr(r, "plan_expired", False)):
+            continue
+        if r.attention_note or r.slot in sentinel_map:
+            continue
+        if active_row is not None and r.slot == active_row.slot:
+            continue
+        if exclude_non_fable and row_lacks_fable_quota(r):
+            continue
+        candidates.append(r)
+
+    if not candidates:
+        return ()
+
+    def _row_has_usage(r: AccountRow) -> bool:
+        return (
+            r.five_hour_pct is not None
+            or r.seven_day_pct is not None
+            or any(pct is not None for _n, pct in (r.scoped_windows or ()))
+        )
+
+    if not all(_row_has_usage(c) for c in candidates):
+        return ()
+
+    def _row_has_general_headroom(r: AccountRow) -> bool:
+        if r.five_hour_pct is None and r.seven_day_pct is None:
+            return False
+        fh = 0.0 if _row_window_expired(r, "five_hour") else float(r.five_hour_pct or 0.0)
+        sd = 0.0 if _row_window_expired(r, "seven_day") else float(r.seven_day_pct or 0.0)
+        return fh < 100.0 and sd < 100.0
+
+    if not any(_row_has_general_headroom(c) for c in candidates):
+        return ()
+
+    observed: dict[str, str] = {}
+    scan_rows = [*candidates, active_row] if active_row is not None else list(candidates)
+    for r in scan_rows:
+        for name, pct in r.scoped_windows or ():
+            if pct is None:
+                continue
+            low = str(name).strip().lower()
+            if not low:
+                continue
+            if match_all or low in wanted:
+                observed.setdefault(low, str(name).strip())
+
+    if not observed:
+        return ()
+
+    def _row_scoped_exhausted(r: AccountRow, model_low: str) -> bool | None:
+        saw = False
+        for name, pct in r.scoped_windows or ():
+            if pct is None or str(name).strip().lower() != model_low:
+                continue
+            saw = True
+            if _row_window_expired(r, name):
+                return False
+            if float(pct) < 100.0:
+                return False
+        return True if saw else None
+
+    exhausted: list[str] = []
+    for low, display in observed.items():
+        if not all(_row_scoped_exhausted(c, low) is True for c in candidates):
+            continue
+        if active_row is not None and _row_scoped_exhausted(active_row, low) is False:
+            continue
+        exhausted.append(display)
+    return tuple(exhausted)
 
 
 def harvest_best_slot(
@@ -365,6 +663,7 @@ def harvest_best_slot(
     models: tuple[str, ...] | list[str] = (),
     now: float | None = None,
     require_fable_if_fleet_has_it: bool = True,
+    allow_scoped_fallback: bool = False,
 ) -> AccountRow | None:
     """Smart Perishable-Quota, Fable-Safe & Org-Aware Claude slot selector.
 
@@ -373,7 +672,12 @@ def harvest_best_slot(
        seats, excludes seats proven to lack a Fable allowance (e.g. ``claude_team``
        seats that require paid usage credits for Fable 5.2).
     3. Evaluates 5-hour, 7-day, AND per-model ``scoped_windows`` (e.g. ``Fable``) so
-       exhausted model sub-quotas are never chosen.
+       exhausted model sub-quotas are never chosen, while ignoring windows in
+       ``expired_windows`` whose reset instant already passed (claude-swap 1.3+).
+       When *allow_scoped_fallback* is True and Pass 1 finds no eligible seat
+       because every switchable seat is ``>= 100%`` on a scoped model window,
+       Pass 2 re-evaluates on general-pool ``5h`` + ``7d`` headroom while still
+       honoring Fable Guard, perishable urgency, and same-org affinity.
     4. Applies a Perishable-Quota Urgency bonus to seats with ``>= 15%`` remaining
        weekly capacity expiring within ``<= 48h`` ("Consume-Expiring-First").
     5. Applies a Same-Organization bonus when *prefer_org* matches a healthy candidate,
@@ -385,44 +689,54 @@ def harvest_best_slot(
     sentinel_map = sentinels or {}
     id_map = identities or {}
 
-    def _window_metrics(r: AccountRow) -> tuple[float, float, bool]:
+    def _window_metrics(r: AccountRow, *, include_scoped: bool) -> tuple[float, float, bool]:
         has_usage = (
             r.five_hour_pct is not None
             or r.seven_day_pct is not None
-            or any(pct is not None for _n, pct in (r.scoped_windows or ()))
+            or (include_scoped and any(pct is not None for _n, pct in (r.scoped_windows or ())))
         )
-        fh = float(r.five_hour_pct or 0.0)
-        wk = float(r.seven_day_pct or 0.0)
-        for name, pct in r.scoped_windows or ():
-            if pct is None:
-                continue
-            val = float(pct)
-            if not wanted_models or match_all or name.strip().lower() in wanted_models or val >= 99.0:
-                if val > wk:
-                    wk = val
+        fh = 0.0 if _row_window_expired(r, "five_hour") else float(r.five_hour_pct or 0.0)
+        wk = 0.0 if _row_window_expired(r, "seven_day") else float(r.seven_day_pct or 0.0)
+        if include_scoped:
+            for name, pct in r.scoped_windows or ():
+                if pct is None or _row_window_expired(r, name):
+                    continue
+                val = float(pct)
+                if not wanted_models or match_all or name.strip().lower() in wanted_models or val >= 99.0:
+                    if val > wk:
+                        wk = val
         return fh, wk, has_usage
 
-    eligible: list[tuple[AccountRow, float, float, bool]] = []
-    for r in rows:
-        if r.slot < 0 or r.disabled or not r.switchable:
-            continue
-        if r.attention_note or r.slot in sentinel_map:
-            continue
-        fh, wk, has_usage = _window_metrics(r)
-        if fh >= 100.0 or wk >= 100.0:
-            continue
-        eligible.append((r, fh, wk, has_usage))
+    fable_fleet = require_fable_if_fleet_has_it and fleet_has_fable_accounts(
+        rows, sentinels=sentinel_map
+    )
 
+    def _collect_eligible(*, include_scoped: bool) -> list[tuple[AccountRow, float, float, bool]]:
+        found: list[tuple[AccountRow, float, float, bool]] = []
+        for r in rows:
+            if r.slot < 0 or r.disabled or not r.switchable:
+                continue
+            if bool(getattr(r, "plan_expired", False)):
+                continue
+            if r.attention_note or r.slot in sentinel_map:
+                continue
+            fh, wk, has_usage = _window_metrics(r, include_scoped=include_scoped)
+            if fh >= 100.0 or wk >= 100.0:
+                continue
+            found.append((r, fh, wk, has_usage))
+        if not found:
+            return []
+        if require_fable_if_fleet_has_it and (
+            any(row_has_fable_quota(r) for r, _f, _w, _u in found) or fable_fleet
+        ):
+            found = [(r, fh, wk, u) for (r, fh, wk, u) in found if not row_lacks_fable_quota(r)]
+        return found
+
+    eligible = _collect_eligible(include_scoped=True)
+    if not eligible and allow_scoped_fallback:
+        eligible = _collect_eligible(include_scoped=False)
     if not eligible:
         return None
-
-    if require_fable_if_fleet_has_it and (
-        any(row_has_fable_quota(r) for r, _f, _w, _u in eligible)
-        or fleet_has_fable_accounts(rows, sentinels=sentinel_map)
-    ):
-        eligible = [(r, fh, wk, u) for (r, fh, wk, u) in eligible if not row_lacks_fable_quota(r)]
-        if not eligible:
-            return None
 
     measured = [item for item in eligible if item[3]]
     if measured:
@@ -490,16 +804,22 @@ def _stamp() -> str:
     return time.strftime("%H:%M")
 
 
+_AGE_TAIL_RE: Final[re.Pattern[str]] = re.compile(r"\bread \d+m ago\b")
+"""Matches the rolling minute-age counter in claude-swap 1.3+ blind-active
+``NoSwitchEvent`` lines (``read 12m ago``) so repeat ticks dedupe cleanly."""
+
+
 def _episode_key(line: str) -> str:
     """Jitter-free identity for a repeating engine event line.
 
     Engine event text carries an ISO reset instant whose sub-second part (and
     therefore sometimes its whole second, minute and hour) moves between
-    emissions of the SAME episode. Collapse every timestamp to its date so
-    repeat detection is stable; a genuinely new episode almost always carries
-    a different reset date, and the hourly re-WARN covers the rest.
+    emissions of the SAME episode, or (claude-swap 1.3+) a rolling ``read Nm
+    ago`` counter on blind-active ticks. Collapse both so repeat detection is
+    stable; a genuinely new episode almost always carries a different reset
+    date, and the hourly re-WARN covers the rest.
     """
-    return _TIMESTAMP_TAIL_RE.sub(r"\1", line)
+    return _AGE_TAIL_RE.sub("read <age> ago", _TIMESTAMP_TAIL_RE.sub(r"\1", line))
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -551,26 +871,104 @@ def _reset_passed(window: Any, now: float) -> bool:
     return ts is not None and ts <= now
 
 
-def _fetch_failing_code(entry: Any) -> int | None:
-    """The HTTP status of a standing usage-fetch refusal, or ``None``.
+def _window_reset_passed(
+    window: Any, now: float, backend: Any | None = None
+) -> bool:
+    """Whether a usage window's stored reset instant has passed.
 
-    Only a 4xx other than 401 (a credential problem upstream names itself)
-    and 429 (throttling, which heals on its own), repeated at least
-    :data:`FETCH_FAILING_MIN_FAILURES` times in a row. A network error or a
-    timeout says nothing about the account.
+    Prefers upstream ``claude_swap.oauth.window_reset_passed(window, now)``
+    (claude-swap 1.3+, #625), falling back to :func:`_reset_passed` on older
+    releases or when ``claude_swap`` is unavailable.
+    """
+    if not isinstance(window, Mapping):
+        return False
+    checker = getattr(backend, "window_reset_passed", None) if backend is not None else None
+    if callable(checker):
+        try:
+            arg = window if isinstance(window, dict) else dict(window)
+            return bool(checker(arg, now))
+        except Exception:
+            pass
+    return _reset_passed(window, now)
+
+
+def _loads_settings_json(text: str) -> Any:
+    """Parse a claude-swap settings file where an empty/touched file means ``{}``.
+
+    Matches upstream ``claude_swap.settings`` (#494): creating an empty 0-byte
+    ``settings.local.json`` (e.g. ``touch settings.local.json``) opts into the
+    local overlay and must be accepted as an empty JSON object on read and write.
+    """
+    return json.loads(text.strip() or "{}")
+
+
+def _normalize_error_token(raw_error: Any) -> str:
+    """Leading error identifier from ``UsageEntry.last_error`` (lowercased)."""
+    text = str(raw_error or "").strip().lower()
+    if not text:
+        return ""
+    return re.split(r"[\s:,;]+", text, maxsplit=1)[0]
+
+
+def _load_upstream_error_notes(backend: Any | None = None) -> dict[str, str]:
+    """Collect upstream ``ERROR_NOTES`` mapping when exposed by ``claude_swap`` (v1.1+)."""
+    notes: dict[str, str] = {}
+    if backend is not None:
+        raw = getattr(backend, "error_notes", None)
+        if isinstance(raw, Mapping):
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str) and k and v:
+                    notes[k] = v
+    for mod_name in ("claude_swap.oauth", "claude_swap.usage_store", "claude_swap.switcher"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        raw = getattr(mod, "ERROR_NOTES", None)
+        if isinstance(raw, Mapping):
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str) and k and v and k not in notes:
+                    notes[k] = v
+    return notes
+
+
+def _fetch_failing_code(entry: Any) -> int | str | None:
+    """Status/code of a standing usage-fetch refusal, or ``None``.
+
+    Recognises:
+    - Any HTTP 4xx other than 401 (credential problem upstream names itself)
+      and 429 (throttling, which heals on its own), returning the integer code;
+    - ``oauth_not_allowed_for_organization`` (claude-swap v1.1+, #424),
+      treated as a standing ``403`` refusal;
+    - ``tls-cert`` (claude-swap v1.1+, #407), returning ``"tls-cert"``.
+
+    All require at least :data:`FETCH_FAILING_MIN_FAILURES` consecutive
+    failures. A network error or a timeout says nothing about the account.
     """
     if entry is None:
         return None
-    match = _HTTP_ERROR_RE.match(str(getattr(entry, "last_error", None) or ""))
+    failures = getattr(entry, "consecutive_failures", 0)
+    if isinstance(failures, bool) or not isinstance(failures, int):
+        return None
+    if failures < FETCH_FAILING_MIN_FAILURES:
+        return None
+    raw_error = str(getattr(entry, "last_error", None) or "").strip()
+    if not raw_error:
+        return None
+    token = _normalize_error_token(raw_error)
+    if token == _ORG_OAUTH_DISALLOWED_ERROR or raw_error.lower().startswith(
+        _ORG_OAUTH_DISALLOWED_ERROR
+    ):
+        return 403
+    if token == _TLS_CERT_ERROR or raw_error.lower().startswith(_TLS_CERT_ERROR):
+        return _TLS_CERT_ERROR
+    match = _HTTP_ERROR_RE.match(raw_error)
     if match is None:
         return None
     code = int(match.group(1))
     if not 400 <= code < 500 or code in (401, 429):
         return None
-    failures = getattr(entry, "consecutive_failures", 0)
-    if isinstance(failures, bool) or not isinstance(failures, int):
-        return None
-    return code if failures >= FETCH_FAILING_MIN_FAILURES else None
+    return code
 
 
 def _cold_backoff_code(entry: Any, now: float) -> int | None:
@@ -698,11 +1096,20 @@ def _is_real_claude_swap(backend: Any) -> bool:
     return bool(sw is not None and type(sw).__module__.startswith("claude_swap"))
 
 
-def _snapshot_active_at_limit(snapshot: Any) -> bool:
-    """True when the active account in *snapshot* has any window (5h, 7d, or scoped) >= 99%."""
+def _snapshot_active_at_limit(
+    snapshot: Any,
+    *,
+    now: float | None = None,
+    backend: Any | None = None,
+    exclude_scoped: Collection[str] = (),
+) -> bool:
+    """True when the active account in *snapshot* has any live (non-expired)
+    window (5h, 7d, or non-excluded scoped) >= 99%."""
     active_num = getattr(snapshot, "active_number", None)
     if not active_num:
         return False
+    moment = time.time() if now is None else float(now)
+    excluded_low = {str(m).strip().lower() for m in exclude_scoped if m}
     for acc in getattr(snapshot, "accounts", ()) or ():
         if str(getattr(acc, "number", "")) != str(active_num):
             continue
@@ -712,12 +1119,28 @@ def _snapshot_active_at_limit(snapshot: Any) -> bool:
             return False
         for key in ("five_hour", "seven_day"):
             w = data.get(key)
-            if isinstance(w, Mapping) and isinstance(w.get("pct"), (int, float)) and float(w["pct"]) >= 99.0:
+            if (
+                isinstance(w, Mapping)
+                and not _window_reset_passed(w, moment, backend)
+                and not isinstance(w.get("pct"), bool)
+                and isinstance(w.get("pct"), (int, float))
+                and float(w["pct"]) >= 99.0
+            ):
                 return True
         scoped = data.get("scoped")
         if isinstance(scoped, list):
             for s in scoped:
-                if isinstance(s, Mapping) and isinstance(s.get("pct"), (int, float)) and float(s["pct"]) >= 99.0:
+                if not isinstance(s, Mapping):
+                    continue
+                sname = s.get("name")
+                if isinstance(sname, str) and sname.strip().lower() in excluded_low:
+                    continue
+                if (
+                    not _window_reset_passed(s, moment, backend)
+                    and not isinstance(s.get("pct"), bool)
+                    and isinstance(s.get("pct"), (int, float))
+                    and float(s["pct"]) >= 99.0
+                ):
                     return True
         return False
     return False
@@ -738,7 +1161,7 @@ def _seed_default_model_policy(
     ``cooldownSeconds >= 1800`` to ``120.0``, and sets ``intervalSeconds <= 30.0`` when unset.
     """
     try:
-        raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        raw = _loads_settings_json(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except (OSError, ValueError, UnicodeDecodeError):
         return False
     if not isinstance(raw, dict):
@@ -807,47 +1230,77 @@ class _FableBurnSample:
     last_jump_mono: float = 0.0
 
 
+def _claude_config_lock_ctx(cfg_path: Path):
+    """Acquire ``claude-swap``'s cooperative ``proper_lockfile`` for *cfg_path* when available."""
+    try:
+        locks_mod = importlib.import_module("claude_swap.claude_locks")
+        proper_lockfile = getattr(locks_mod, "proper_lockfile", None)
+        staleness = float(getattr(locks_mod, "CONFIG_STALENESS_S", 10.0))
+        if callable(proper_lockfile):
+            return proper_lockfile(
+                cfg_path.with_name(cfg_path.name + ".lock"),
+                timeout=3.0,
+                staleness=staleness,
+            )
+    except Exception:
+        pass
+    return contextlib.nullcontext()
+
+
 def _clear_stale_credit_cache(switcher: Any) -> bool:
     """Drop stale ``cachedExtraUsageDisabledReason`` from ``~/.claude.json`` after
     switching onto a Fable-capable seat so resuming sessions do not inherit a prior
     Team/capped seat's ``out_of_credits`` / ``org_level_disabled`` flag.
 
-    Preserves all other ``~/.claude.json`` keys untouched and writes atomically
-    with the file's original mode (defaulting to ``0o600`` and never creating a
-    world-readable temp file). Returns ``True`` when the key was present and cleared.
+    Rejects symlinks, cooperates with ``claude-swap``'s config lock when
+    available, preserves all other ``~/.claude.json`` keys untouched, and writes
+    atomically via ``mkstemp`` (``0o600`` -> original mode) + ``fsync`` +
+    ``os.replace``. Returns ``True`` when the key was present and cleared.
     """
     tmp: Path | None = None
     try:
         config_getter = getattr(switcher, "_get_claude_config_path", None)
         cfg_path = Path(config_getter()) if callable(config_getter) else Path.home() / ".claude.json"
-        if not cfg_path.is_file():
-            return False
         try:
-            mode = stat.S_IMODE(cfg_path.stat().st_mode)
+            st = cfg_path.lstat()
         except OSError:
-            mode = 0o600
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or "cachedExtraUsageDisabledReason" not in raw:
             return False
-        raw.pop("cachedExtraUsageDisabledReason", None)
-        payload = json.dumps(raw, indent=2).encode("utf-8")
-        tmp = cfg_path.with_name(f".{cfg_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.chmod(tmp, mode)
-        except OSError:
-            pass
-        os.replace(tmp, cfg_path)
-        tmp = None
-        return True
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False
+        with _claude_config_lock_ctx(cfg_path):
+            try:
+                st = cfg_path.lstat()
+            except OSError:
+                return False
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return False
+            mode = stat.S_IMODE(st.st_mode)
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or "cachedExtraUsageDisabledReason" not in raw:
+                return False
+            raw.pop("cachedExtraUsageDisabledReason", None)
+            payload = json.dumps(raw, indent=2).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{cfg_path.name}.",
+                suffix=".tmp",
+                dir=str(cfg_path.parent),
+            )
+            tmp = Path(tmp_name)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
+            os.replace(tmp, cfg_path)
+            tmp = None
+            return True
     except Exception:
         if tmp is not None:
             try:
-                tmp.unlink()
+                tmp.unlink(missing_ok=True)
             except OSError:
                 pass
         return False
@@ -907,7 +1360,13 @@ class _FableGuardSwitcher:
             # Never drop the currently active slot from the list if the user explicitly
             # selected it; only filter non-active candidate targets.
             if row is not None and not is_active:
-                if row.disabled or not row.switchable or row.attention_note or row.slot in smap:
+                if (
+                    row.disabled
+                    or not row.switchable
+                    or row.attention_note
+                    or row.slot in smap
+                    or bool(getattr(row, "plan_expired", False))
+                ):
                     continue
                 if exclude_non_fable and row_lacks_fable_quota(row):
                     if n not in self._logged_excluded:
@@ -952,15 +1411,30 @@ class _FableGuardSwitcher:
 
         bonuses: dict[str, float] = {}
         any_bonus = False
+        excluded_low = {
+            str(m).strip().lower()
+            for m in (getattr(self._source, "_scoped_fallback_excluded", ()) or ())
+            if m
+        }
         for n in kept:
             row = by_num.get(n)
             if row is None or (active_row is not None and row.slot == active_row.slot):
                 bonuses[n] = 0.0
                 continue
-            fh = float(row.five_hour_pct or 0.0)
+            fh = 0.0 if _row_window_expired(row, "five_hour") else float(row.five_hour_pct or 0.0)
+            sd = 0.0 if _row_window_expired(row, "seven_day") else float(row.seven_day_pct or 0.0)
             wk = max(
-                float(row.seven_day_pct or 0.0),
-                max((float(p) for _name, p in (row.scoped_windows or ()) if p is not None), default=0.0),
+                sd,
+                max(
+                    (
+                        float(p)
+                        for name, p in (row.scoped_windows or ())
+                        if p is not None
+                        and not _row_window_expired(row, name)
+                        and str(name).strip().lower() not in excluded_low
+                    ),
+                    default=0.0,
+                ),
             )
             bonus = 0.0
             hours_left = _hours_until_reset_label(_row_weekly_reset_label(row), now_epoch)
@@ -1064,20 +1538,490 @@ def claude_plan_type(oauth_account: Any) -> str | None:
     ``organizationType`` verbatim (``claude_max``, ``claude_team``), except
     that a Max plan gets the multiplier its ``organizationRateLimitTier``
     carries (``default_claude_max_20x`` -> ``claude_max_20x``): that suffix is
-    the only field that tells a 5x from a 20x plan.
+    the only field that tells a 5x from a 20x plan. When an explicit
+    ``planDisplayName`` / ``plan_display_name`` names Ultra, prefer it so Ultra
+    accounts are never misclassified as Max 20x.
     """
     if not isinstance(oauth_account, Mapping):
         return None
+    for disp_key in ("planDisplayName", "plan_display_name"):
+        disp = oauth_account.get(disp_key)
+        if isinstance(disp, str) and "ultra" in disp.strip().lower():
+            return disp.strip()
     org_type = oauth_account.get("organizationType")
     if not isinstance(org_type, str) or not org_type.strip():
         return None
     org_type = org_type.strip()
     tier = oauth_account.get("organizationRateLimitTier")
     if org_type == "claude_max" and isinstance(tier, str):
+        if "ultra" in tier.lower():
+            return "Ultra"
         match = _MAX_MULTIPLIER_RE.search(tier)
         if match:
             return f"{org_type}_{match.group(1)}"
     return org_type
+
+
+def _live_subscription_plan(account: Any) -> tuple[str | None, bool]:
+    """Extract ``(plan_label, is_expired)`` from ``account.subscription_plan``.
+
+    Prefers ``claude_swap.subscription`` (``plan_label`` / ``is_expired``) when
+    importable (claude-swap v0.30+ / #499/#556/#557), with a safe dict/object
+    fallback for ``plan_display_name`` / ``expired`` / ``status == "lapsed"``.
+    Returns ``(None, False)`` when ``subscription_plan`` is absent (v0.28.0).
+    """
+    sub = getattr(account, "subscription_plan", None)
+    if sub is None:
+        return None, False
+
+    label: str | None = None
+    expired: bool | None = None
+
+    try:
+        sub_mod = importlib.import_module("claude_swap.subscription")
+    except Exception:
+        sub_mod = None
+
+    if sub_mod is not None:
+        label_fn = getattr(sub_mod, "plan_label", None)
+        if callable(label_fn):
+            try:
+                raw_label = label_fn(sub)
+                if isinstance(raw_label, str) and raw_label.strip():
+                    label = raw_label.strip()
+            except Exception:
+                pass
+        expired_fn = getattr(sub_mod, "is_expired", None)
+        if callable(expired_fn):
+            try:
+                expired = bool(expired_fn(sub))
+            except Exception:
+                expired = None
+
+    def _field(key: str) -> Any:
+        if isinstance(sub, Mapping):
+            return sub.get(key)
+        return getattr(sub, key, None)
+
+    if label is None:
+        for key in (
+            "planDisplayName",
+            "plan_display_name",
+            "display_name",
+            "plan_label",
+            "plan_type",
+            "plan",
+            "tier",
+            "name",
+        ):
+            val = _field(key)
+            if isinstance(val, str) and val.strip():
+                label = val.strip()
+                break
+
+    if not expired:
+        raw_exp = _field("expired")
+        if raw_exp is None:
+            raw_exp = _field("is_expired")
+        if raw_exp is None:
+            raw_exp = _field("lapsed")
+        if isinstance(raw_exp, bool):
+            expired = raw_exp
+        else:
+            status = str(_field("status") or "").strip().lower()
+            if status in {"lapsed", "expired", "canceled", "cancelled", "inactive"}:
+                expired = True
+            elif sub_mod is None:
+                # Mirror upstream claude_swap.subscription.is_expired when offline.
+                sub_status = str(_field("subscriptionStatus") or "").strip().lower()
+                tier_val = str(_field("tier") or "").strip()
+                expired = sub_status == "canceled" and tier_val == "default_claude_ai"
+            else:
+                expired = bool(expired)
+
+    return label, bool(expired)
+
+
+def _coerce_priority(value: Any) -> int:
+    """Coerce a stored priority value into ``0..1000``, defaulting to ``0``."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if ACCOUNT_PRIORITY_MIN <= value <= ACCOUNT_PRIORITY_MAX else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            parsed = int(text)
+            return parsed if ACCOUNT_PRIORITY_MIN <= parsed <= ACCOUNT_PRIORITY_MAX else 0
+    return 0
+
+
+def _coerce_threshold(value: Any) -> float | None:
+    """Coerce a stored per-account threshold into ``0.0..100.0``, else ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if math.isfinite(num) and 0.0 <= num <= 100.0:
+            return num
+    return None
+
+
+def _read_sequence_policies(seq_path: Path) -> dict[int, tuple[int, float | None]]:
+    """Read ``{slot: (priority, threshold)}`` from ``sequence.json``; empty on error."""
+    try:
+        raw = json.loads(seq_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    accounts = raw.get("accounts")
+    if not isinstance(accounts, Mapping):
+        return {}
+    out: dict[int, tuple[int, float | None]] = {}
+    for slot_key, rec in accounts.items():
+        slot = _safe_int(slot_key, default=-1)
+        if slot < 0 or not isinstance(rec, Mapping):
+            continue
+        out[slot] = (
+            _coerce_priority(rec.get("priority")),
+            _coerce_threshold(rec.get("threshold")),
+        )
+    return out
+
+
+def _default_backup_dir() -> Path:
+    """Resolve claude-swap's backup directory (fallback ``~/.claude-swap-backup``)."""
+    try:
+        paths_mod = importlib.import_module("claude_swap.paths")
+        getter = getattr(paths_mod, "get_backup_root", None)
+        if callable(getter):
+            return Path(getter())
+    except Exception:
+        pass
+    return Path.home() / ".claude-swap-backup"
+
+
+def _atomic_write_json_file(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write *payload* as JSON to *path*, preferring upstream's helper."""
+    try:
+        settings_mod = importlib.import_module("claude_swap.settings")
+        writer = getattr(settings_mod, "atomic_write_json", None)
+        if callable(writer):
+            writer(path, dict(payload))
+            return
+    except Exception:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        mode = 0o600
+    encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _threshold_floor(setting_key: str = "autoswitch.threshold") -> float:
+    """Read autoswitch threshold floor dynamically from ``SETTING_SPECS`` (fallback 50.0)."""
+    try:
+        settings_mod = importlib.import_module("claude_swap.settings")
+        specs = getattr(settings_mod, "SETTING_SPECS", None)
+        if isinstance(specs, Mapping):
+            spec = specs.get(setting_key) or specs.get("autoswitch.threshold")
+            lo = getattr(spec, "lo", None)
+            if (
+                isinstance(lo, (int, float))
+                and not isinstance(lo, bool)
+                and math.isfinite(float(lo))
+            ):
+                return float(lo)
+    except Exception:
+        pass
+    return 50.0
+
+
+def supported_autoswitch_strategies() -> tuple[str, ...]:
+    """Return autoswitch strategies supported by the installed ``claude_swap``.
+
+    Reads ``claude_swap.settings.AUTOSWITCH_STRATEGIES`` (v0.29+/v1.2+),
+    falling back to ``SETTING_SPECS["autoswitch.strategy"].choices`` and
+    finally ``("best", "consume-first")``.
+    """
+    raw: Any = None
+    try:
+        settings_mod = importlib.import_module("claude_swap.settings")
+        raw = getattr(settings_mod, "AUTOSWITCH_STRATEGIES", None)
+        if not raw:
+            specs = getattr(settings_mod, "SETTING_SPECS", None)
+            if isinstance(specs, Mapping):
+                spec = specs.get("autoswitch.strategy")
+                raw = getattr(spec, "choices", None)
+    except Exception:
+        raw = None
+
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        items: Iterable[Any]
+        if isinstance(raw, (set, frozenset)):
+            rank = {name: i for i, name in enumerate(_KNOWN_V12_STRATEGIES)}
+            items = sorted(
+                (str(x).strip().lower() for x in raw if isinstance(x, str) and x.strip()),
+                key=lambda s: (rank.get(s, len(rank)), s),
+            )
+        else:
+            items = raw
+        cleaned: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                norm = item.strip().lower()
+                if norm and norm not in cleaned:
+                    cleaned.append(norm)
+        if cleaned:
+            return tuple(cleaned)
+    return _DEFAULT_AUTOSWITCH_STRATEGIES
+
+
+def _resolve_settings_paths(backup_dir: Path) -> tuple[Path, Path]:
+    """Return ``(read_base_path, write_path)`` for claude-swap's settings."""
+    read_path = backup_dir / "settings.json"
+    write_path = read_path
+    try:
+        settings_mod = importlib.import_module("claude_swap.settings")
+        sp = getattr(settings_mod, "settings_path", None)
+        if callable(sp):
+            read_path = Path(sp(backup_dir))
+        swp = getattr(settings_mod, "settings_write_path", sp)
+        if callable(swp):
+            write_path = Path(swp(backup_dir))
+    except Exception:
+        pass
+    return read_path, write_path
+
+
+def _read_merged_autoswitch_section(base_path: Path) -> dict[str, Any]:
+    """Read ``autoswitch`` section from ``settings.json`` overlaid with ``settings.local.json``."""
+    merged: dict[str, Any] = {}
+    for candidate in (base_path, _local_settings_path(base_path)):
+        if candidate is None or not candidate.is_file():
+            continue
+        try:
+            raw = _loads_settings_json(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(raw, Mapping):
+            sec = raw.get(AUTOSWITCH_SECTION)
+            if isinstance(sec, Mapping):
+                merged.update(sec)
+    return merged
+
+
+def read_autoswitch_strategy(backup_dir: Path | None = None) -> str:
+    """Read configured ``autoswitch.strategy`` without coercing v1.2+ strategies."""
+    bdir = Path(backup_dir) if backup_dir is not None else _default_backup_dir()
+    allowed = set(supported_autoswitch_strategies()) | set(_KNOWN_V12_STRATEGIES)
+    base_path, _write_path = _resolve_settings_paths(bdir)
+    merged = _read_merged_autoswitch_section(base_path)
+    raw_strat = merged.get("strategy")
+    if isinstance(raw_strat, str) and raw_strat.strip():
+        norm = raw_strat.strip().lower()
+        return norm if norm in allowed else "best"
+    try:
+        settings_mod = importlib.import_module("claude_swap.settings")
+        loader = getattr(settings_mod, "load_settings", None)
+        if callable(loader):
+            loaded = str(getattr(loader(bdir), "strategy", "best") or "best").strip().lower()
+            return loaded if loaded in allowed else "best"
+    except Exception:
+        pass
+    return "best"
+
+
+def set_autoswitch_strategy(
+    strategy: str, *, backup_dir: Path | None = None
+) -> tuple[bool, str]:
+    """Validate and persist ``autoswitch.strategy`` using ``settings_write_path``."""
+    norm = str(strategy or "").strip().lower()
+    supported = supported_autoswitch_strategies()
+    if norm not in supported:
+        hint = (
+            " — upgrade with `uv tool upgrade claude-swap` for v1.2+ strategies"
+            if norm in _KNOWN_V12_STRATEGIES
+            else ""
+        )
+        return (
+            False,
+            f"unsupported autoswitch strategy {strategy!r}; "
+            f"supported: {', '.join(supported)}{hint}",
+        )
+    bdir = Path(backup_dir) if backup_dir is not None else _default_backup_dir()
+    _read_path, write_path = _resolve_settings_paths(bdir)
+    schema_version = 1
+    try:
+        settings_mod = importlib.import_module("claude_swap.settings")
+        schema_version = int(getattr(settings_mod, "SETTINGS_SCHEMA_VERSION", 1))
+    except Exception:
+        pass
+    try:
+        raw: Any = _loads_settings_json(write_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw = {}
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return False, f"refusing to overwrite unreadable {write_path}: {exc}"
+    if not isinstance(raw, dict):
+        return False, f"refusing to overwrite non-object {write_path}"
+    section = raw.get(AUTOSWITCH_SECTION)
+    section = dict(section) if isinstance(section, Mapping) else {}
+    section["strategy"] = norm
+    raw[AUTOSWITCH_SECTION] = section
+    raw.setdefault("schemaVersion", schema_version)
+    try:
+        _atomic_write_json_file(write_path, raw)
+    except Exception as exc:
+        return False, f"could not write {write_path}: {exc}"
+    return True, f"autoswitch strategy set to {norm}"
+
+
+def read_account_priorities(backup_dir: Path | None = None) -> dict[int, int]:
+    """Read per-slot priority tiers ``{slot: priority}`` from ``sequence.json``."""
+    bdir = Path(backup_dir) if backup_dir is not None else _default_backup_dir()
+    policies = _read_sequence_policies(bdir / "sequence.json")
+    return {slot: prio for slot, (prio, _thr) in sorted(policies.items())}
+
+
+def _validate_priority_arg(priority: int | None) -> tuple[bool, int | None, str]:
+    """Validate *priority* is ``None`` or an integer in ``0..1000``."""
+    if priority is None:
+        return True, None, ""
+    if isinstance(priority, bool):
+        return False, None, "priority must be an integer between 0 and 1000 (not bool)"
+    if isinstance(priority, int):
+        val = priority
+    elif isinstance(priority, str):
+        text = priority.strip()
+        if not re.fullmatch(r"[+-]?\d+", text):
+            return False, None, f"priority must be an integer between 0 and 1000, got {priority!r}"
+        val = int(text)
+    else:
+        return False, None, f"priority must be an integer between 0 and 1000, got {priority!r}"
+    if not (ACCOUNT_PRIORITY_MIN <= val <= ACCOUNT_PRIORITY_MAX):
+        return (
+            False,
+            None,
+            f"priority must be between {ACCOUNT_PRIORITY_MIN} and {ACCOUNT_PRIORITY_MAX}, got {val}",
+        )
+    return True, val, ""
+
+
+def set_account_priority(
+    slot: int | str,
+    priority: int | None,
+    *,
+    backup_dir: Path | None = None,
+    switcher: Any | None = None,
+) -> tuple[bool, str]:
+    """Set or unset (``None`` / ``0``) priority tier (``0..1000``) for *slot*.
+
+    Uses upstream ``switcher.set_account_priority`` when supplied/available,
+    otherwise persists atomically to ``<backup_dir>/sequence.json`` in
+    upstream's exact format (popping ``"priority"`` when unset/0).
+    """
+    if isinstance(slot, bool):
+        return False, f"invalid account slot: {slot!r}"
+    if isinstance(slot, int):
+        if slot < 1:
+            return False, f"account slot must be >= 1, got {slot}"
+        slot_str = str(slot)
+    else:
+        slot_str = str(slot or "").strip()
+        if not slot_str or (slot_str.lstrip("-").isdigit() and int(slot_str) < 1):
+            return False, f"invalid account slot: {slot!r}"
+
+    valid, norm_prio, err = _validate_priority_arg(priority)
+    if not valid:
+        return False, err
+
+    effective = 0 if norm_prio is None else norm_prio
+    action_label = "unset (0)" if effective == 0 else str(effective)
+
+    # Prefer upstream switcher API when explicitly passed or when targeting the
+    # default backup root on claude-swap v0.29+.
+    live_switcher = switcher
+    if live_switcher is None and backup_dir is None:
+        try:
+            sw_mod = importlib.import_module("claude_swap.switcher")
+            cls = getattr(sw_mod, "ClaudeAccountSwitcher", None)
+            if cls is not None and callable(getattr(cls, "set_account_priority", None)):
+                live_switcher = cls()
+        except Exception:
+            live_switcher = None
+
+    if live_switcher is not None and callable(getattr(live_switcher, "set_account_priority", None)):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    live_switcher.set_account_priority(slot_str, norm_prio)
+                except TypeError:
+                    if norm_prio is None:
+                        live_switcher.set_account_priority(slot_str, 0)
+                    else:
+                        raise
+            return True, f"slot {slot_str} priority set to {action_label}"
+        except Exception as exc:
+            return False, f"could not set priority for slot {slot_str}: {exc}"
+
+    bdir = Path(backup_dir) if backup_dir is not None else _default_backup_dir()
+    seq_path = bdir / "sequence.json"
+    try:
+        data = json.loads(seq_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False, f"no managed accounts found ({seq_path} missing)"
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return False, f"could not read {seq_path}: {exc}"
+    if not isinstance(data, dict):
+        return False, f"malformed {seq_path}: expected JSON object"
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict) or slot_str not in accounts:
+        return False, f"account slot {slot_str} not found"
+    record = accounts.get(slot_str)
+    if not isinstance(record, dict):
+        return False, f"account slot {slot_str} record is malformed"
+
+    if effective == 0:
+        record.pop("priority", None)
+    else:
+        record["priority"] = effective
+    data["lastUpdated"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        _atomic_write_json_file(seq_path, data)
+    except Exception as exc:
+        return False, f"could not write {seq_path}: {exc}"
+    return True, f"slot {slot_str} priority set to {action_label}"
 
 
 # ---------------------------------------------------------------------------
@@ -1111,6 +2055,15 @@ class _Backend:
     Taken from upstream rather than hardcoded so a rename lands here as a
     missing quarantine alert, not as a silently wrong path.
     """
+    settings_write_path: Callable[[Path], Path] | None = None
+    """Upstream ``settings_write_path`` (claude-swap 1.3+, #494), defaulting to
+    ``settings_path`` on older releases."""
+    error_notes: Mapping[str, str] | None = None
+    """Optional upstream ``ERROR_NOTES`` map (claude-swap v1.1+)."""
+    window_reset_passed: Callable[[Any, float | None], bool] | None = None
+    """Upstream ``oauth.window_reset_passed`` (claude-swap 1.3+, #625)."""
+    sentinel_note: Callable[[str, str | int | None], str] | None = None
+    """Upstream ``switcher.sentinel_note`` (claude-swap 1.3+, #628)."""
 
 
 def _identity_roll(window: Any, _now: float) -> Any:
@@ -1135,10 +2088,9 @@ def _import_backend(switcher: Any | None) -> _Backend:
     from claude_swap.snapshot_source import SnapshotSource
     from claude_swap.switcher import SENTINEL_NOTES, ClaudeAccountSwitcher
 
-    # This adapter reaches into 9 upstream symbols, one of them PRIVATE
-    # (menubar._rolled_weekly_window). Warn — never refuse — when running
-    # against an untested claude-swap major/minor, so a silent
-    # good-but-degraded state after `uv tool upgrade` has a log line.
+    # Warn — never refuse — when running against an untested claude-swap
+    # major/minor, so a silent good-but-degraded state after `uv tool upgrade`
+    # has a log line.
     try:
         from importlib.metadata import version as _dist_version
 
@@ -1154,20 +2106,50 @@ def _import_backend(switcher: Any | None) -> _Backend:
     except Exception:  # pragma: no cover - metadata is best-effort
         pass
 
-    # Reuse upstream's weekly roll-forward: once a weekly window's ``resets_at``
-    # has passed we know it rolled over, so the stored pct belongs to a window
-    # that no longer exists and must not render as "Fable 100% (!)" for days.
-    # It is upstream's own display rule (``claude_swap.menubar``, import-safe
-    # without rumps); if it ever disappears we show the raw window instead.
+    # claude-swap 1.3+ (#625) removed private `menubar._rolled_weekly_window`
+    # and replaced it with public `oauth.window_reset_passed`: windows past
+    # `resets_at` keep their raw stored data and are marked expired rather than
+    # fabricating a rolled 0%. On <1.3 releases where `window_reset_passed` is
+    # absent, silently adopt the legacy helper when present.
+    window_reset_passed_fn: Callable[[Any, float | None], bool] | None
     try:
-        from claude_swap.menubar import _rolled_weekly_window as roll_weekly
-    except Exception:  # pragma: no cover - upstream refactor
-        roll_weekly = _identity_roll
-        LOGGER.warning(
-            "claude_swap.menubar._rolled_weekly_window is gone (upstream "
-            "refactor?) — weekly windows render RAW, so an already-rolled "
-            "week may display as a stale 100%% until its next real fetch"
+        from claude_swap.oauth import window_reset_passed as _upstream_reset_passed
+
+        window_reset_passed_fn = (
+            _upstream_reset_passed if callable(_upstream_reset_passed) else None
         )
+    except ImportError:
+        window_reset_passed_fn = None
+
+    roll_weekly: Callable[[Any, float], Any] = _identity_roll
+    if window_reset_passed_fn is None:
+        try:
+            _menubar_mod = importlib.import_module("claude_swap.menubar")
+            _legacy_roll = getattr(_menubar_mod, "_rolled_weekly_window", None)
+            if callable(_legacy_roll):
+                roll_weekly = _legacy_roll
+        except Exception:
+            pass
+
+    write_path_fn: Callable[[Path], Path]
+    try:
+        from claude_swap.settings import settings_write_path as _upstream_write_path
+
+        write_path_fn = (
+            _upstream_write_path if callable(_upstream_write_path) else settings_path
+        )
+    except ImportError:
+        write_path_fn = settings_path
+
+    sentinel_note_fn: Callable[[str, str | int | None], str] | None
+    try:
+        from claude_swap.switcher import sentinel_note as _upstream_sentinel_note
+
+        sentinel_note_fn = (
+            _upstream_sentinel_note if callable(_upstream_sentinel_note) else None
+        )
+    except ImportError:
+        sentinel_note_fn = None
 
     live = switcher if switcher is not None else ClaudeAccountSwitcher()
     return _Backend(
@@ -1183,6 +2165,10 @@ def _import_backend(switcher: Any | None) -> _Backend:
         schema_version=int(SETTINGS_SCHEMA_VERSION),
         backup_dir=Path(live.backup_dir),
         state_filename=str(STATE_FILENAME),
+        settings_write_path=write_path_fn,
+        error_notes=_load_upstream_error_notes(),
+        window_reset_passed=window_reset_passed_fn,
+        sentinel_note=sentinel_note_fn,
     )
 
 
@@ -1230,6 +2216,7 @@ class SwapAccountSource:
 
         self._snapshot: Any | None = None
         self._snapshot_at: float = 0.0
+        self._wake_pending: bool = False
 
         # Derived per snapshot, for the extras below the protocol.
         self._sentinels: dict[int, str] = {}
@@ -1238,11 +2225,13 @@ class SwapAccountSource:
         # identifier instead of substring-matching upstream's wording.
         self._sentinel_kinds: dict[int, str] = {}
         # Keychain 5s timeout debouncing: slots previously observed healthy
-        # require 2 consecutive "no credentials" passes before surfacing a
-        # sentinel, preventing transient `security` CLI timeouts from firing
-        # false-positive notifications.
+        # require 2 consecutive distinct snapshots with transient keychain
+        # sentinels ("no credentials" / "keychain unavailable") before surfacing,
+        # preventing transient `security` CLI timeouts from firing false alerts.
         self._healthy_slots: set[int] = set()
         self._no_cred_streak: dict[int, int] = {}
+        self._last_debounced_snapshot: Any | None = None
+        self._policy_cache_stamp: Any = None
         # All-exhausted WARNING dedupe: holds an _episode_key(), NOT a
         # raw line (the line's timestamp jitters). See _drain_events.
         self._last_exhausted_key: str | None = None
@@ -1252,9 +2241,9 @@ class SwapAccountSource:
         # no-viable-target WARNING dedupe, same shape as _last_exhausted_key:
         # the engine re-emits the event every blocked tick.
         self._last_no_target_key: str | None = None
-        # (mtime, parsed) of the last read of claude-swap's autoswitch state, so
-        # every reader of that file costs one stat in the steady state.
-        self._state_cache: tuple[float | None, Mapping[str, Any] | None] = (None, None)
+        # ((st_ino, st_mtime_ns, st_size), parsed) of claude-swap's autoswitch
+        # state, so every reader of that file costs one stat in the steady state.
+        self._state_cache: tuple[_FileStamp | None, Mapping[str, Any] | None] = (None, None)
         # Previous pass's active slot, and the slot a switch WE made is expected
         # to land on (consumed by the next pass). Together these are the whole
         # external-switch detector: claude-swap re-derives the active login from
@@ -1270,21 +2259,21 @@ class SwapAccountSource:
         self._external_alert: tuple[str, str] | None = None
         # swap-3 flip forensics, all in memory. Wall clock of the previous
         # completed pass (the window a flip happened in); the parsed switch
-        # lines of claude-swap.log's tail keyed on its mtime; ghost flips per
-        # target slot, aged out by GHOST_FLIP_WINDOW_SECONDS; and the standing
-        # "login fight" as (slot, line), re-validated against that window on
-        # every read. `_wall` is the clock for all of it (tests swap it).
+        # lines of claude-swap.log's tail keyed on its mtime; ghost flips
+        # per target slot, aged out by GHOST_FLIP_WINDOW_SECONDS; and the
+        # standing "login fight" as (slot, line), re-validated against that
+        # window on every read. `_wall` is the clock for all of it (tests swap it).
         self._wall: Callable[[], float] = time.time
         self._last_pass_wall: float | None = None
-        self._swap_log_cache: tuple[float, tuple[tuple[float, str, str], ...]] | None = None
+        self._swap_log_cache: tuple[tuple[int, int], tuple[tuple[float, str, str], ...]] | None = None
         self._ghost_flips: dict[str, deque[float]] = {}
         self._login_fight: tuple[str, str] | None = None
-        # swap-1: slot -> (HTTP status, fetched_at) of the last qualifying
-        # refusal seen, so the hourly 429 upstream's backoff interleaves with
-        # the 403s (slot 6: four 403s, then an hour of 429) does not blink the
-        # note off. Holds only while the slot is still failing and has had no
-        # good fetch since; in memory only.
-        self._fetch_failing_seen: dict[int, tuple[int, Any]] = {}
+        # swap-1: slot -> (HTTP status or error code, fetched_at) of the last
+        # qualifying refusal seen, so the hourly 429 upstream's backoff
+        # interleaves with the 403s (slot 6: four 403s, then an hour of 429)
+        # does not blink the note off. Holds only while the slot is still
+        # failing and has had no good fetch since; in memory only.
+        self._fetch_failing_seen: dict[int, tuple[int | str, Any]] = {}
         self._switchable: frozenset[int] = frozenset()
         self._alias_by_slot: dict[int, str] = {}
         self._rows_cache: tuple[AccountRow, ...] = ()
@@ -1292,22 +2281,27 @@ class SwapAccountSource:
         self._guard_hold_started_at: float = 0.0
         self._manual_hold_until: float = 0.0
         self._bypass_guard_once: bool = False
+        self._scoped_fallback_excluded: tuple[str, ...] = ()
         self._fable_burn: dict[int, _FableBurnSample] = {}
         self._last_sampled_snapshot: Any | None = None
         self._rows_cache_snapshot: Any | None = None
-        self._identities_cache: tuple[float | None, dict[int, tuple[str, str]]] = (None, {})
+        self._identities_cache: tuple[_FileStamp | None, dict[int, tuple[str, str]]] = (None, {})
+        self._sequence_policy_cache: tuple[
+            _FileStamp | None, dict[int, tuple[int, float | None]]
+        ] = (None, {})
         # Stored-login plan per config backup, keyed by path and re-read only
-        # when the file's (mtime_ns, size) moves: the file is ~190 KB and a
-        # switch rewrites it, the plan inside almost never changes.
-        self._plan_cache: dict[Path, tuple[tuple[int, int], str | None]] = {}
+        # when the file's (st_ino, st_mtime_ns, st_size) moves: the file is
+        # ~190 KB and a switch rewrites it, the plan inside almost never changes.
+        self._plan_cache: dict[Path, tuple[_FileStamp, str | None]] = {}
         # (email, organisation) of a signed-in login no slot holds, from the
         # last pass; None while the live login is a slot's (or there is none).
         self._unmanaged_login: tuple[str, str] | None = None
 
         self._engine: Any | None = None
-        self._engine_policy_mtime: float | None = None
+        self._engine_policy_mtime: Any | None = None
         self._policy_threshold: float | None = None  # W4
         self._policy_models_cache: tuple[str, ...] = ()  # UX-1a
+        self._policy_strategy: str | None = None
         self._next_tick_at: float = 0.0
 
         self._warned_main_thread = False
@@ -1316,9 +2310,10 @@ class SwapAccountSource:
         self._event_lock = threading.Lock()
         self._event_log: deque[str] = deque(maxlen=_EVENT_LOG_LIMIT)
 
-        # (settings.json mtime, enabled|None) - one stat per read in the
-        # steady state instead of a parse.
-        self._enabled_cache: tuple[float | None, bool | None] | None = None
+        # (((ino, mtime_ns, size) for settings.json & settings.local.json), enabled|None)
+        self._enabled_cache: (
+            tuple[tuple[_FileStamp | None, _FileStamp | None], bool | None] | None
+        ) = None
 
         # Set once a write to claude-swap's settings.json has failed; from then
         # on `autoswitch_enabled()` trusts `_fallback_enabled` instead of the
@@ -1401,6 +2396,17 @@ class SwapAccountSource:
 
     # -- AccountSource: reads ----------------------------------------------
 
+    def invalidate_min_interval(self) -> None:
+        """Bypass the 5 s refresh floor on the next ``refresh(force=False)``.
+
+        Called by the worker on explicit external ``SIGUSR1`` wakes (e.g.
+        ``bswap 2``, ``bswap enable``) so CLI mutations reflect in ``<250 ms``
+        even when a normal background tick ran seconds earlier, without
+        altering :attr:`_snapshot_at` or forcing a full network poll.
+        """
+        with self._lock:
+            self._wake_pending = True
+
     def refresh(self, *, force: bool = False, wake_engine: bool = True) -> None:
         """Re-read claude-swap's usage store.
 
@@ -1419,19 +2425,23 @@ class SwapAccountSource:
 
         now = time.monotonic()
         with self._lock:
+            wake_pending = self._wake_pending
+            self._wake_pending = False
             if (
                 not force
+                and not wake_pending
                 and self._snapshot is not None
                 and (now - self._snapshot_at) < _MIN_TAKE_INTERVAL_S
             ):
                 return
-            store_only = self._engine is not None
+            store_only = (self._engine is not None) and not force
 
         if not self._take_lock.acquire(blocking=False):
             # Another worker is already taking a snapshot; its result lands in
             # the same cache. Queueing here would only serialise Keychain hits.
             return
         try:
+            self._sync_cached_policy(backend)
             snapshot = backend.snapshot_source.take(full=force, store_only=store_only)
         except Exception as exc:
             self._record_error("usage snapshot failed", exc)
@@ -1445,8 +2455,8 @@ class SwapAccountSource:
         active_now = getattr(snapshot, "active_number", None)
         unmanaged = None if active_now else self._live_unmanaged_login(backend)
 
-        active_at_limit = _snapshot_active_at_limit(snapshot)
         wall_now = self._wall()
+        active_at_limit = _snapshot_active_at_limit(snapshot, now=wall_now, backend=backend)
         with self._lock:
             self._unmanaged_login = unmanaged
             previous = self._last_active_number
@@ -1759,24 +2769,39 @@ class SwapAccountSource:
             if backend is None:
                 return None
             path = Path(backend.backup_dir) / _SWAP_LOG_NAME
-            mtime = path.stat().st_mtime
+            st = path.stat()
+            stamp = (st.st_ino, st.st_mtime_ns)
             with self._lock:
                 cached = self._swap_log_cache
-            if cached is not None and cached[0] == mtime:
+            if cached is not None and cached[0] == stamp:
                 switches = cached[1]
             else:
                 switches = _read_switch_lines(path)
                 with self._lock:
-                    self._swap_log_cache = (mtime, switches)
+                    self._swap_log_cache = (stamp, switches)
         except Exception as exc:
             self._log.debug("accounts: claude-swap.log unreadable: %r", exc)
             return None
         now = self._wall()
         low = (since if since is not None else now) - _SWAP_LOG_SLACK_S
         high = now + _SWAP_LOG_SLACK_S
-        for when, source, target in switches:
-            if source == previous and target == current and low <= when <= high:
+        in_window = [
+            (when, source, target)
+            for when, source, target in switches
+            if low <= when <= high
+        ]
+        for _when, source, target in in_window:
+            if source == previous and target == current:
                 return "cswap"
+        # Connected forward chain (e.g. 1 -> 2 then 2 -> 3 between 60s passes).
+        # Starting strictly from {previous} guarantees an opposite repair line
+        # (e.g. 1 -> 5) can never mask a 5 -> 1 ghost flip.
+        reachable: set[str] = {previous}
+        for _when, source, target in sorted(in_window, key=lambda item: item[0]):
+            if source in reachable:
+                if target == current:
+                    return "cswap"
+                reachable.add(target)
         return "ghost"
 
     def rows(self) -> tuple[AccountRow, ...]:
@@ -1852,15 +2877,18 @@ class SwapAccountSource:
         stored ``resets_at``/``fetched_at``, so nothing is invented.
         """
         backend = self._backend
-        now = time.time()
+        wall_fn = getattr(self, "_wall", time.time)
+        now = float(wall_fn()) if callable(wall_fn) else time.time()
         accounts = getattr(snapshot, "accounts", None) or ()
         active_number = getattr(snapshot, "active_number", None)
 
+        _transient_keychain_kinds = ("no credentials", "keychain unavailable")
         rows: list[AccountRow] = []
         sentinels: dict[int, str] = {}
         sentinel_kinds: dict[int, str] = {}
         switchable: set[int] = set()
         aliases: dict[int, str] = {}
+        derived_by_slot: list[tuple[AccountRow, tuple[str, str] | None]] = []
         for account in accounts:
             try:
                 row = self._build_row(account, active_number, now, backend)
@@ -1872,40 +2900,46 @@ class SwapAccountSource:
             derived = self._sentinel_note(account, backend)
             if derived is None:
                 # swap-1: no upstream word for it, so the refusal is named here.
-                derived = self._fetch_failure_note(account)
-            if derived is None and (
-                row.five_hour_pct is not None
-                or row.seven_day_pct is not None
-                or bool(row.scoped_windows)
-            ):
-                self._healthy_slots.add(row.slot)
-                self._no_cred_streak.pop(row.slot, None)
-            elif (
-                derived is not None
-                and derived[0] == "no credentials"
-                and row.slot in self._healthy_slots
-            ):
-                streak = self._no_cred_streak.get(row.slot, 0) + 1
-                self._no_cred_streak[row.slot] = streak
-                if streak < 2:
-                    self._log.debug(
-                        "accounts: suppressed transient 'no credentials' blip on healthy slot %d",
-                        row.slot,
-                    )
-                    derived = None
-            elif derived is not None:
-                self._no_cred_streak.pop(row.slot, None)
-            if derived is not None:
-                kind, note = derived
-                sentinels[row.slot] = note
-                sentinel_kinds[row.slot] = kind
+                derived = self._fetch_failure_note(account, backend)
+            derived_by_slot.append((row, derived))
             if row.switchable:
                 switchable.add(row.slot)
 
         rows.sort(key=lambda row: row.slot)
         built = tuple(rows)
         need_sample = False
+        suppressed_logs: list[tuple[str, int]] = []
         with self._lock:
+            is_new_snapshot = getattr(self, "_last_debounced_snapshot", None) is not snapshot
+            for row, derived in derived_by_slot:
+                if derived is None and (
+                    row.five_hour_pct is not None
+                    or row.seven_day_pct is not None
+                    or bool(row.scoped_windows)
+                ):
+                    self._healthy_slots.add(row.slot)
+                    self._no_cred_streak.pop(row.slot, None)
+                elif (
+                    derived is not None
+                    and derived[0] in _transient_keychain_kinds
+                    and row.slot in self._healthy_slots
+                ):
+                    if is_new_snapshot:
+                        streak = self._no_cred_streak.get(row.slot, 0) + 1
+                        self._no_cred_streak[row.slot] = streak
+                    else:
+                        streak = self._no_cred_streak.get(row.slot, 0)
+                    if streak < 2:
+                        if is_new_snapshot:
+                            suppressed_logs.append((derived[0], row.slot))
+                        derived = None
+                elif derived is not None and is_new_snapshot:
+                    self._no_cred_streak.pop(row.slot, None)
+                if derived is not None:
+                    kind, note = derived
+                    sentinels[row.slot] = note
+                    sentinel_kinds[row.slot] = kind
+            self._last_debounced_snapshot = snapshot
             self._sentinels = sentinels
             self._sentinel_kinds = sentinel_kinds
             self._switchable = frozenset(switchable)
@@ -1914,6 +2948,12 @@ class SwapAccountSource:
             self._rows_cache_snapshot = snapshot
             if getattr(self, "_last_sampled_snapshot", None) is not snapshot:
                 need_sample = True
+        for kind_lbl, slot_num in suppressed_logs:
+            self._log.debug(
+                "accounts: suppressed transient '%s' blip on healthy slot %d",
+                kind_lbl,
+                slot_num,
+            )
         if need_sample:
             self._record_fable_samples_from_snapshot(snapshot, now=now, backend=backend)
         return built
@@ -1957,7 +2997,9 @@ class SwapAccountSource:
         failing = self._fetch_failing(slot, entry) is not None
 
         def ended(shown: Any, raw: Any) -> bool:
-            return _reset_passed(shown, now) or (failing and _reset_passed(raw, now))
+            return _window_reset_passed(shown, now, backend) or (
+                failing and _window_reset_passed(raw, now, backend)
+            )
 
         expired: list[str] = []
         if ended(five_hour, five_hour):
@@ -1997,6 +3039,53 @@ class SwapAccountSource:
             else None
         )
 
+        # claude-swap v0.30..v1.2+ live fields: login expiry, subscription plan
+        # & lapsed status, priority tier, and per-account switch threshold.
+        raw_exp = getattr(account, "login_expires_at", None)
+        login_expires_at: float | None = None
+        if (
+            isinstance(raw_exp, (int, float))
+            and not isinstance(raw_exp, bool)
+            and math.isfinite(float(raw_exp))
+            and float(raw_exp) > 0.0
+        ):
+            login_expires_at = float(raw_exp)
+        elif isinstance(raw_exp, str) and raw_exp.strip():
+            parsed_exp = _iso_ts(raw_exp.strip())
+            if parsed_exp is not None and parsed_exp > 0.0:
+                login_expires_at = parsed_exp
+
+        live_plan, sub_expired = _live_subscription_plan(account)
+        plan_type = live_plan if live_plan else self._stored_plan(slot, email, backend)
+        plan_expired = bool(sub_expired or getattr(account, "plan_expired", False))
+
+        policy_obj = getattr(account, "policy", None)
+        has_policy_priority = policy_obj is not None and hasattr(policy_obj, "priority")
+        has_policy_threshold = policy_obj is not None and hasattr(policy_obj, "threshold")
+        need_seq = (
+            (not has_policy_priority and not hasattr(account, "priority"))
+            or (not has_policy_threshold and not hasattr(account, "per_account_threshold"))
+        )
+        seq_pol = self._sequence_policies(backend).get(slot) if need_seq else None
+
+        raw_priority: Any = None
+        if has_policy_priority:
+            raw_priority = getattr(policy_obj, "priority", None)
+        elif hasattr(account, "priority"):
+            raw_priority = getattr(account, "priority", None)
+        if raw_priority is None and seq_pol is not None:
+            raw_priority = seq_pol[0]
+        priority = _coerce_priority(raw_priority)
+
+        raw_per_thr: Any = None
+        if has_policy_threshold:
+            raw_per_thr = getattr(policy_obj, "threshold", None)
+        elif hasattr(account, "per_account_threshold"):
+            raw_per_thr = getattr(account, "per_account_threshold", None)
+        if raw_per_thr is None and seq_pol is not None:
+            raw_per_thr = seq_pol[1]
+        per_account_threshold = _coerce_threshold(raw_per_thr)
+
         return AccountRow(
             slot=slot,
             alias=alias,
@@ -2022,16 +3111,67 @@ class SwapAccountSource:
             seven_day_resets_at=self._reset_clock(seven_day, backend),
             scoped_resets_at=tuple(scoped_resets),
             usage_age_seconds=_usage_age(entry, now),
-            pace_ahead=_pace_ahead(entry, seven_day, scoped_rolled),
+            pace_ahead=_pace_ahead(
+                entry,
+                seven_day,
+                scoped_rolled,
+                now=now,
+                expired_windows=expired,
+                backend=backend,
+            ),
             expired_windows=tuple(expired),
             spend_used=spend[0] if spend is not None else None,
             spend_limit=spend[1] if spend is not None else None,
             spend_pct=spend[2] if spend is not None else None,
             spend_currency=spend[3] if spend is not None else None,
             spend_resets_at=spend_resets_at,
-            plan_type=self._stored_plan(slot, email, backend),
+            plan_type=plan_type,
             org_name=str(getattr(account, "org_name", "") or "").strip(),
+            login_expires_at=login_expires_at,
+            plan_expired=plan_expired,
+            priority=priority,
+            per_account_threshold=per_account_threshold,
         )
+
+    def _sequence_policies(
+        self, backend: _Backend | None = None
+    ) -> dict[int, tuple[int, float | None]]:
+        """``(ino, mtime_ns, size)``-cached ``{slot: (priority, threshold)}`` from ``sequence.json``."""
+        lock = getattr(self, "_lock", None)
+        if backend is None:
+            if lock is not None:
+                with lock:
+                    backend = getattr(self, "_backend", None)
+            else:
+                backend = getattr(self, "_backend", None)
+        backup_dir = getattr(backend, "backup_dir", None) if backend is not None else None
+        if backup_dir is None:
+            return {}
+        seq_path = Path(backup_dir) / "sequence.json"
+        stamp = _file_stat_key(seq_path)
+        if stamp is None:
+            if lock is not None:
+                with lock:
+                    self._sequence_policy_cache = (None, {})
+            else:
+                self._sequence_policy_cache = (None, {})
+            return {}
+        if lock is not None:
+            with lock:
+                cached = getattr(self, "_sequence_policy_cache", None)
+                if cached is not None and cached[0] == stamp:
+                    return dict(cached[1])
+        else:
+            cached = getattr(self, "_sequence_policy_cache", None)
+            if cached is not None and cached[0] == stamp:
+                return dict(cached[1])
+        parsed = _read_sequence_policies(seq_path)
+        if lock is not None:
+            with lock:
+                self._sequence_policy_cache = (stamp, dict(parsed))
+        else:
+            self._sequence_policy_cache = (stamp, dict(parsed))
+        return parsed
 
     def _stored_plan(self, slot: int, email: str, backend: _Backend | None) -> str | None:
         """:func:`claude_plan_type` of the login stored for *slot*, or ``None``.
@@ -2051,11 +3191,9 @@ class SwapAccountSource:
                 return None
             configs = Path(base) / "configs"
         path = Path(configs) / f".claude-config-{slot}-{email}.json"
-        try:
-            st = path.stat()
-        except OSError:
+        key = _file_stat_key(path)
+        if key is None:
             return None
-        key = (st.st_mtime_ns, st.st_size)
         with self._lock:
             cached = self._plan_cache.get(path)
         if cached is not None and cached[0] == key:
@@ -2113,21 +3251,38 @@ class SwapAccountSource:
         sentinel = getattr(getattr(account, "usage", None), "sentinel", None)
         if not isinstance(sentinel, str) or not sentinel:
             return None
+        slot_raw = getattr(account, "number", None)
+        slot_arg: str | int | None = None
+        if slot_raw is not None and not isinstance(slot_raw, bool):
+            slot_str = str(slot_raw).strip()
+            if slot_str:
+                slot_arg = slot_str
+        note_fn = getattr(backend, "sentinel_note", None) if backend is not None else None
+        if callable(note_fn):
+            try:
+                resolved = note_fn(sentinel, slot_arg)
+                if isinstance(resolved, str) and resolved:
+                    return sentinel, resolved
+            except Exception:  # pragma: no cover - defensive
+                pass
         notes = backend.sentinel_notes if backend is not None else {}
         try:
             return sentinel, str(notes.get(sentinel, sentinel))
         except Exception:  # pragma: no cover - defensive
             return sentinel, sentinel
 
-    def _fetch_failure_note(self, account: Any) -> tuple[str, str] | None:
+    def _fetch_failure_note(
+        self, account: Any, backend: _Backend | None = None
+    ) -> tuple[str, str] | None:
         """``(FETCH_FAILING_KIND, note)`` for a slot whose polls keep being
         refused, or ``None``. Same shape as :meth:`_sentinel_note`.
 
         Derived on every build from claude-swap's cache entry (``last_error``,
         ``consecutive_failures``, ``fetched_at``) and never stored, so it
-        clears on the first build after the slot recovers. The note spells
-        out that ``cswap disable`` does NOT stop the polling (only ``remove``
-        does), because that is the remedy an operator reaches for first.
+        clears on the first build after the slot recovers. Handles HTTP 4xx
+        refusals, claude-swap v1.1+ ``oauth_not_allowed_for_organization``
+        (standing HTTP 403 refusal), and ``tls-cert`` (TLS CA guidance),
+        consulting upstream ``ERROR_NOTES`` when available.
         """
         try:
             entry = getattr(account, "usage", None)
@@ -2137,12 +3292,46 @@ class SwapAccountSource:
             failures = int(getattr(entry, "consecutive_failures", 0))
             number = str(getattr(account, "number", "") or "").strip() or "N"
             email = str(getattr(account, "email", "") or "").strip() or "that account"
-            what = "forbidden" if code == 403 else "refused"
+            raw_error = str(getattr(entry, "last_error", None) or "").strip()
+            token = _normalize_error_token(raw_error)
+            error_notes = _load_upstream_error_notes(backend)
             since = ""
             fetched = getattr(entry, "fetched_at", None)
             if isinstance(fetched, (int, float)) and not isinstance(fetched, bool):
                 local = time.localtime(float(fetched))
                 since = f" since {time.strftime('%b', local)} {local.tm_mday}"
+
+            if code == _TLS_CERT_ERROR:
+                upstream_note = error_notes.get(_TLS_CERT_ERROR, "")
+                detail = f" ({upstream_note})" if upstream_note else ""
+                note = (
+                    f"TLS certificate verification failed (tls-cert){since}{detail} "
+                    f"· {failures} failed polls "
+                    f"— check corporate proxy or custom CA bundle "
+                    f"(set SSL_CERT_FILE / SSL_CERT_DIR and re-run "
+                    f"`install.sh --launch-agent --reload`, or check `cswap doctor`)"
+                )
+                return FETCH_FAILING_KIND, note
+
+            is_org_oauth = token == _ORG_OAUTH_DISALLOWED_ERROR or raw_error.lower().startswith(
+                _ORG_OAUTH_DISALLOWED_ERROR
+            )
+            if is_org_oauth:
+                upstream_note = error_notes.get(_ORG_OAUTH_DISALLOWED_ERROR, "")
+                reason_text = (
+                    upstream_note
+                    or "organization blocks OAuth usage API access (oauth_not_allowed_for_organization)"
+                )
+                note = (
+                    f"usage forbidden (HTTP 403, {reason_text}){since} "
+                    f"· {failures} failed polls "
+                    f"— ask your org admin or log in as {email} and run "
+                    f"`cswap add`, or `cswap remove {number}` to stop polling "
+                    f"(`cswap disable` only takes it out of rotation; it is still polled)"
+                )
+                return FETCH_FAILING_KIND, note
+
+            what = "forbidden" if code == 403 else "refused"
             head = f"usage {what} (HTTP {code}){since}"
             if code == 429 and since:
                 # Only the backoff is visible - say what is known, no more.
@@ -2151,8 +3340,10 @@ class SwapAccountSource:
                     f"usage refused for {days} days{since} (last error HTTP 429, "
                     f"upstream backoff)"
                 )
+            upstream_extra = error_notes.get(token, "")
+            extra_clause = f" ({upstream_extra})" if upstream_extra else ""
             note = (
-                f"{head} · {failures} failed polls "
+                f"{head}{extra_clause} · {failures} failed polls "
                 f"— plan lapsed or access revoked? log in as {email} and run "
                 f"`cswap add`, or `cswap remove {number}` to stop polling "
                 f"(`cswap disable` only takes it out of rotation; it is still polled)"
@@ -2162,8 +3353,8 @@ class SwapAccountSource:
             return None
         return FETCH_FAILING_KIND, note
 
-    def _fetch_failing(self, slot: int, entry: Any) -> int | None:
-        """HTTP status of *slot*'s standing fetch refusal, or ``None``.
+    def _fetch_failing(self, slot: int, entry: Any) -> int | str | None:
+        """HTTP status or standing error code of *slot*'s fetch refusal, or ``None``.
 
         A qualifying refusal (:func:`_fetch_failing_code`) is remembered with
         the entry's ``fetched_at``. While the slot keeps failing with anything
@@ -2334,25 +3525,24 @@ class SwapAccountSource:
     def _autoswitch_state(self) -> Mapping[str, Any] | None:
         """claude-swap's parsed ``autoswitch_state.json``, or ``None``.
 
-        mtime-gated: one ``stat`` in the steady state, which is what lets three
-        readers (quarantine, last-switch, cooldown) share the file without three
-        parses per tick. Unreadable, corrupt or non-object state is ``None``,
-        never an exception - the menu must not go down because a file upstream
-        owns is mid-write.
+        ``(ino, mtime_ns, size)``-gated: one ``stat`` in the steady state, which
+        is what lets three readers (quarantine, last-switch, cooldown) share the
+        file without three parses per tick. Unreadable, corrupt or non-object
+        state is ``None``, never an exception - the menu must not go down
+        because a file upstream owns is mid-write.
         """
         path = self._autoswitch_state_path()
         if path is None:
             return None
-        try:
-            mtime: float | None = path.stat().st_mtime
-        except OSError:
+        stamp = _file_stat_key(path)
+        if stamp is None:
             with self._lock:
                 self._state_cache = (None, None)
             return None
 
         with self._lock:
-            cached_mtime, cached = self._state_cache
-            if cached_mtime == mtime:
+            cached_stamp, cached = self._state_cache
+            if cached_stamp == stamp:
                 return cached
 
         data: Mapping[str, Any] | None = None
@@ -2365,7 +3555,7 @@ class SwapAccountSource:
             data = parsed
 
         with self._lock:
-            self._state_cache = (mtime, data)
+            self._state_cache = (stamp, data)
         return data
 
     def switch_note(self) -> str | None:
@@ -2473,6 +3663,15 @@ class SwapAccountSource:
         """
         with self._lock:
             return self._policy_models_cache
+
+    def cached_autoswitch_strategy(self) -> str | None:
+        """The cached ``autoswitch.strategy`` captured alongside the live engine policy.
+
+        Zero disk I/O (safe on every UI tick); returns ``None`` until an engine
+        has been built or :meth:`set_autoswitch_strategy` has succeeded.
+        """
+        with self._lock:
+            return self._policy_strategy
 
     def autoswitch_state_path(self) -> Path | None:
         """The shared ``autoswitch_state.json`` this adapter's engine uses.
@@ -2773,7 +3972,21 @@ class SwapAccountSource:
             models=models,
             now=now_epoch,
             require_fable_if_fleet_has_it=require_fable,
+            allow_scoped_fallback=False,
         )
+        used_scoped_fallback = False
+        if overall is None:
+            overall = harvest_best_slot(
+                rows,
+                sentinels=smap,
+                identities=identities,
+                prefer_org=prefer_org,
+                models=models,
+                now=now_epoch,
+                require_fable_if_fleet_has_it=require_fable,
+                allow_scoped_fallback=True,
+            )
+            used_scoped_fallback = overall is not None
         if overall is None:
             msg = (
                 "no healthy Fable-capable account available"
@@ -2783,6 +3996,14 @@ class SwapAccountSource:
             self._record_error(msg)
             return False
         if active_row is not None and overall.slot == active_row.slot:
+            if used_scoped_fallback:
+                msg = (
+                    "all Fable-capable accounts are at 100% scoped limit (already on best 5h/7d seat)"
+                    if (require_fable and has_fable_fleet)
+                    else "all switchable accounts are at 100% scoped limit (already on best 5h/7d seat)"
+                )
+                self._record_error(msg)
+                return False
             msg = (
                 "Already on the Fable-capable account with the most headroom"
                 if (require_fable and has_fable_fleet)
@@ -2795,9 +4016,14 @@ class SwapAccountSource:
         ok = self._attempt_switch(backend, str(overall.slot))
         if ok:
             _clear_stale_credit_cache(backend.switcher)
-            tag = " (Fable Guard)" if (require_fable and has_fable_fleet) else ""
+            tags: list[str] = []
+            if require_fable and has_fable_fleet:
+                tags.append("Fable Guard")
+            if used_scoped_fallback:
+                tags.append("5h/7d fallback")
+            tag = f" ({', '.join(tags)})" if tags else ""
             LOGGER.info("manual switch (best) -> %s succeeded%s", overall.alias, tag)
-            self._append_event(f"manual switch (best) -> {overall.alias}")
+            self._append_event(f"manual switch (best) -> {overall.alias}{tag}")
             with self._lock:
                 self._expect_active = str(overall.slot)
                 self._external_alert = None
@@ -2861,20 +4087,17 @@ class SwapAccountSource:
         if path is None:
             with self._lock:
                 return self._fallback_enabled
-        try:
-            mtime: float | None = path.stat().st_mtime
-        except OSError:
-            mtime = None
+        stamp = _settings_stat_key(path)
 
         with self._lock:
             cached = self._enabled_cache
-            if cached is not None and cached[0] == mtime:
+            if cached is not None and cached[0] == stamp:
                 value = cached[1]
                 return self._fallback_enabled if value is None else value
 
         value = self._read_enabled(path)
         with self._lock:
-            self._enabled_cache = (mtime, value)
+            self._enabled_cache = (stamp, value)
             return self._fallback_enabled if value is None else value
 
     def set_autoswitch_enabled(self, enabled: bool) -> None:
@@ -2941,15 +4164,31 @@ class SwapAccountSource:
             self._record_error("claude-swap settings path unknown", exc)
             return None
 
-    def _read_enabled(self, path: Path) -> bool | None:
-        """``autoswitch.enabled`` from *path*, or ``None`` when not present.
+    def _policy_write_path(self) -> Path | None:
+        """Target path for writing claude-swap settings (supports ``settings_write_path``)."""
+        base_path = self._policy_path()
+        if base_path is None:
+            return None
+        if (
+            type(self)._policy_path is not SwapAccountSource._policy_path
+            or "_policy_path" in self.__dict__
+        ):
+            return base_path
+        backend = self._backend_or_none()
+        write_fn = (
+            getattr(backend, "settings_write_path", None) if backend is not None else None
+        )
+        if callable(write_fn):
+            try:
+                return Path(write_fn(backend.backup_dir))
+            except Exception as exc:  # pragma: no cover - upstream refactor
+                self._log.debug("accounts: settings_write_path failed: %r", exc)
+        return base_path
 
-        ``None`` (missing key, missing file, junk value) means "claude-swap
-        reports nothing", which is exactly when the contract says to fall back
-        to our own default. A corrupt file is reported once, not fatal.
-        """
+    def _read_enabled_one(self, path: Path) -> bool | None:
+        """Read ``autoswitch.enabled`` from a single settings JSON file."""
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = _loads_settings_json(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
         except (OSError, ValueError, UnicodeDecodeError) as exc:
@@ -2967,6 +4206,20 @@ class SwapAccountSource:
             return bool(value)
         return None
 
+    def _read_enabled(self, path: Path) -> bool | None:
+        """``autoswitch.enabled`` from *path* (with ``settings.local.json`` overlay), or ``None``.
+
+        ``None`` (missing key, missing file, junk value) means "claude-swap
+        reports nothing", which is exactly when the contract says to fall back
+        to our own default. A corrupt file is reported once, not fatal.
+        """
+        local_path = _local_settings_path(path)
+        if local_path is not None and local_path.is_file():
+            local_val = self._read_enabled_one(local_path)
+            if local_val is not None:
+                return local_val
+        return self._read_enabled_one(path)
+
     def _write_enabled(self, enabled: bool) -> bool:
         """Persist ``autoswitch.enabled`` into claude-swap's settings.json.
 
@@ -2981,16 +4234,16 @@ class SwapAccountSource:
         return self._update_autoswitch_section({AUTOSWITCH_ENABLED_KEY: enabled})
 
     def _update_autoswitch_section(self, updates: Mapping[str, Any]) -> bool:
-        """Atomically merge *updates* into ``autoswitch`` in claude-swap's settings.json."""
+        """Atomically merge *updates* into ``autoswitch`` in claude-swap's settings."""
         backend = self._backend_or_none()
-        path = self._policy_path()
+        path = self._policy_write_path()
         if backend is None or path is None:
             self._record_error("cannot persist autoswitch policy: claude-swap unavailable")
             return False
 
         raw: Any
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = _loads_settings_json(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             raw = {}
         except (OSError, ValueError, UnicodeDecodeError) as exc:
@@ -3010,27 +4263,26 @@ class SwapAccountSource:
         except Exception as exc:
             self._record_error(f"could not write {path}", exc)
             return False
+        with self._lock:
+            self._enabled_cache = None
         return True
 
     def set_autoswitch_threshold(self, pct: float) -> bool:
-        """Persist ``autoswitch.threshold`` (50..99%) into claude-swap's settings.json,
+        """Persist ``autoswitch.threshold`` (dynamic floor..99%) into claude-swap's settings,
         ensuring ``model`` defaults to ``'all'`` (so Fable / per-model windows switch too)
         and clamping overly high ``weeklyThreshold`` (>92%) to ``max(clamped, 88.0)``."""
-        clamped = round(min(99.0, max(50.0, float(pct))), 1)
+        floor = _threshold_floor("autoswitch.threshold")
+        clamped = round(min(99.0, max(floor, float(pct))), 1)
         updates: dict[str, Any] = {"threshold": clamped}
         path = self._policy_path()
-        if path is not None and path.is_file():
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                sec = raw.get(AUTOSWITCH_SECTION) if isinstance(raw, Mapping) else None
-                if isinstance(sec, Mapping):
-                    if "model" not in sec or sec.get("model") is None:
-                        updates["model"] = "all"
-                    wt = sec.get("weeklyThreshold")
-                    if isinstance(wt, (int, float)) and not isinstance(wt, bool) and float(wt) > max(clamped, 92.0):
-                        updates["weeklyThreshold"] = max(clamped, 88.0)
-            except Exception:
-                pass
+        if path is not None:
+            sec = _read_merged_autoswitch_section(path)
+            if sec:
+                if "model" not in sec or sec.get("model") is None:
+                    updates["model"] = "all"
+                wt = sec.get("weeklyThreshold")
+                if isinstance(wt, (int, float)) and not isinstance(wt, bool) and float(wt) > max(clamped, 92.0):
+                    updates["weeklyThreshold"] = max(clamped, 88.0)
         ok = self._update_autoswitch_section(updates)
         if ok:
             with self._lock:
@@ -3053,8 +4305,9 @@ class SwapAccountSource:
             return None
 
     def set_autoswitch_weekly_threshold(self, pct: float) -> bool:
-        """Persist ``autoswitch.weeklyThreshold`` (50..99%) into claude-swap's settings.json."""
-        clamped = round(min(99.0, max(50.0, float(pct))), 1)
+        """Persist ``autoswitch.weeklyThreshold`` (dynamic floor..99%) into claude-swap's settings."""
+        floor = _threshold_floor("autoswitch.weeklyThreshold")
+        clamped = round(min(99.0, max(floor, float(pct))), 1)
         ok = self._update_autoswitch_section({"weeklyThreshold": clamped})
         if ok:
             with self._lock:
@@ -3095,30 +4348,92 @@ class SwapAccountSource:
         return ok
 
     def autoswitch_strategy(self) -> str:
-        """Return ``autoswitch.strategy`` from claude-swap's policy (``'best'`` or ``'consume-first'``)."""
+        """Return ``autoswitch.strategy`` from claude-swap's policy without coercing v1.2+ values."""
         backend = self._backend_or_none()
         if backend is None:
             return "best"
+        allowed = set(supported_autoswitch_strategies()) | set(_KNOWN_V12_STRATEGIES)
+        loaded = "best"
         try:
-            strat = str(getattr(backend.load_policy(backend.backup_dir), "strategy", "best") or "best")
-            return strat if strat in ("best", "consume-first") else "best"
+            raw_loaded = str(
+                getattr(backend.load_policy(backend.backup_dir), "strategy", "best") or "best"
+            ).strip().lower()
+            if raw_loaded in allowed:
+                loaded = raw_loaded
         except Exception:
-            return "best"
+            loaded = "best"
+        if loaded != "best":
+            return loaded
+        # v0.28's load_settings clamps newer strategies to "best"; check the raw
+        # settings.json / settings.local.json so we never misreport them on read.
+        path = self._policy_path()
+        if path is not None:
+            raw_strat = _read_merged_autoswitch_section(path).get("strategy")
+            if isinstance(raw_strat, str):
+                norm = raw_strat.strip().lower()
+                if norm in allowed:
+                    return norm
+        return loaded
 
     def set_autoswitch_strategy(self, strategy: str) -> bool:
-        """Persist ``autoswitch.strategy`` (``'best'`` or ``'consume-first'``) into claude-swap's settings.json."""
-        norm = str(strategy).strip().lower()
-        if norm not in ("best", "consume-first"):
-            self._record_error(f"unsupported autoswitch strategy: {strategy!r}")
+        """Persist ``autoswitch.strategy`` into claude-swap's settings when supported."""
+        norm = str(strategy or "").strip().lower()
+        supported = supported_autoswitch_strategies()
+        if norm not in supported:
+            hint = (
+                " — upgrade with `uv tool upgrade claude-swap` for v1.2+ strategies"
+                if norm in _KNOWN_V12_STRATEGIES
+                else ""
+            )
+            self._record_error(
+                f"unsupported autoswitch strategy: {strategy!r}; "
+                f"supported: {', '.join(supported)}{hint}"
+            )
             return False
         ok = self._update_autoswitch_section({"strategy": norm})
         if ok:
             with self._lock:
+                self._policy_strategy = norm
                 self._engine_policy_mtime = None
                 self._next_tick_at = 0.0
             self._log.info("accounts: autoswitch strategy set to %s", norm)
             self._append_event(f"autoswitch strategy \u2192 {norm}")
         return ok
+
+    def account_priorities(self) -> dict[int, int]:
+        """Return ``{slot: priority}`` from claude-swap's ``sequence.json``."""
+        backend = self._backend_or_none()
+        if backend is None:
+            return {}
+        return read_account_priorities(backend.backup_dir)
+
+    def set_account_priority(
+        self, slot: int | str, priority: int | None
+    ) -> tuple[bool, str]:
+        """Set or unset (``None`` / ``0``) priority tier (``0..1000``) for *slot*."""
+        backend = self._backend_or_none()
+        if backend is None:
+            msg = "cannot set account priority: claude-swap unavailable"
+            self._record_error(msg)
+            return False, msg
+        sw = backend.switcher if callable(getattr(backend.switcher, "set_account_priority", None)) else None
+        ok, msg = set_account_priority(
+            slot,
+            priority,
+            backup_dir=backend.backup_dir,
+            switcher=sw,
+        )
+        if ok:
+            with self._lock:
+                self._sequence_policy_cache = (None, {})
+                self._identities_cache = (None, {})
+                self._engine_policy_mtime = None
+                self._next_tick_at = 0.0
+            self._log.info("accounts: %s", msg)
+            self._append_event(msg)
+        else:
+            self._record_error(msg)
+        return ok, msg
 
     def has_armed_handoff(self) -> bool:
         """Whether Preserved-Thinking Guard is currently holding an over-threshold
@@ -3211,18 +4526,41 @@ class SwapAccountSource:
                 return None
             manual_until = getattr(self, "_manual_hold_until", 0.0)
             snap_now = self._snapshot
-        if now < manual_until and not _snapshot_active_at_limit(snap_now):
-            # Honour an explicit manual switch for its grace window unless the
-            # active account is hard at-limit (>=99%) or failed.
+            backend_now = getattr(self, "_backend", None)
+            wall_fn = getattr(self, "_wall", time.time)
+            pre_excluded = tuple(getattr(self, "_scoped_fallback_excluded", ()) or ())
+        wall_now = float(wall_fn()) if callable(wall_fn) else time.time()
+        if now < manual_until:
             rows_now = self._current_rows_for_guard()
-            active_now = next((r for r in rows_now if r.is_active), None)
-            with self._lock:
-                sent_now = dict(self._sentinels)
-            if (
-                active_now is None
-                or (not active_now.attention_note and active_now.slot not in sent_now)
+            if not pre_excluded and rows_now:
+                with self._lock:
+                    sent_for_fb = dict(getattr(self, "_sentinels", None) or {})
+                    cached_models = tuple(getattr(self, "_policy_models_cache", ()) or ())
+                settings_map_now = _as_mapping(getattr(self, "_settings_obj", None)) or {}
+                pre_excluded = fleet_exhausted_scoped_models(
+                    rows_now,
+                    models=cached_models or ("all",),
+                    sentinels=sent_for_fb,
+                    require_fable_if_fleet_has_it=bool(
+                        settings_map_now.get("belkins_fable_guard", True)
+                    ),
+                )
+            if not _snapshot_active_at_limit(
+                snap_now,
+                now=wall_now,
+                backend=backend_now,
+                exclude_scoped=pre_excluded,
             ):
-                return None
+                # Honour an explicit manual switch for its grace window unless the
+                # active account is hard at-limit (>=99%) or failed.
+                active_now = next((r for r in rows_now if r.is_active), None)
+                with self._lock:
+                    sent_now = dict(self._sentinels)
+                if (
+                    active_now is None
+                    or (not active_now.attention_note and active_now.slot not in sent_now)
+                ):
+                    return None
 
         engine = self._ensure_engine()
         if engine is None:
@@ -3257,28 +4595,400 @@ class SwapAccountSource:
             ):
                 self._alert = None
 
-        outcome: Any = None
+        import dataclasses
+
         orig_policy = getattr(engine, "settings", None)
-        guarded_policy = self._thinking_guard_policy(engine, orig_policy)
-        try:
-            if guarded_policy is not None:
-                engine.settings = guarded_policy
-            # tick() documents that it never raises; wrapped anyway, because a
-            # raising tick must not kill the widget's worker thread.
-            outcome = engine.tick()
-        except Exception as exc:
-            self._record_error("autoswitch tick failed", exc)
-        finally:
-            if guarded_policy is not None and orig_policy is not None:
+        orig_models = self._engine_models(engine, orig_policy)
+        fallback_models, exhausted_names = self._resolve_scoped_fallback(
+            engine,
+            orig_policy,
+            wall_now=wall_now,
+            backend=backend_now,
+        )
+        self._record_scoped_fallback_state(exhausted_names, orig_models)
+
+        def _build_tick_policy(
+            models_override: tuple[str, ...] | None,
+            excluded_names: tuple[str, ...],
+        ) -> Any | None:
+            guarded = self._thinking_guard_policy(
+                engine, orig_policy, exclude_scoped=excluded_names
+            )
+            base = guarded if guarded is not None else orig_policy
+            if models_override is not None and base is not None and dataclasses.is_dataclass(base):
+                model_str = ",".join(models_override) if models_override else None
                 try:
-                    engine.settings = orig_policy
+                    return dataclasses.replace(base, model=model_str)
                 except Exception:
-                    pass
+                    return base
+            return guarded
+
+        def _run_tick_with_override(
+            policy_override: Any | None,
+            models_override: tuple[str, ...] | None,
+        ) -> Any:
+            has_models_attr = hasattr(engine, "_models")
+            saved_models = getattr(engine, "_models", None) if has_models_attr else None
+            has_check_attr = hasattr(engine, "_model_check_done")
+            saved_check = (
+                getattr(engine, "_model_check_done", None) if has_check_attr else None
+            )
+            try:
+                if policy_override is not None:
+                    engine.settings = policy_override
+                if models_override is not None and has_models_attr:
+                    engine._models = tuple(models_override)
+                    if has_check_attr:
+                        engine._model_check_done = True
+                # tick() documents that it never raises; wrapped anyway, because a
+                # raising tick must not kill the widget's worker thread.
+                return engine.tick()
+            except Exception as exc:
+                self._record_error("autoswitch tick failed", exc)
+                return None
+            finally:
+                if policy_override is not None and orig_policy is not None:
+                    try:
+                        engine.settings = orig_policy
+                    except Exception:
+                        pass
+                if models_override is not None and has_models_attr:
+                    try:
+                        engine._models = saved_models
+                    except Exception:
+                        pass
+                if models_override is not None and has_check_attr:
+                    try:
+                        engine._model_check_done = saved_check
+                    except Exception:
+                        pass
+
+        ev_lock = getattr(self, "_event_lock", None)
+        if ev_lock is not None:
+            with ev_lock:
+                pre_event_count = len(getattr(self, "_events", ()) or ())
+        else:
+            pre_event_count = len(getattr(self, "_events", ()) or ())
+
+        tick_policy = _build_tick_policy(fallback_models, exhausted_names)
+        outcome = _run_tick_with_override(tick_policy, fallback_models)
+
+        # Boundary tick: if the pre-tick store did not yet show universal scoped
+        # exhaustion, but this tick's escalation refresh just discovered that
+        # every switchable seat hit 100% on a scoped model (e.g. Fable) while
+        # 5h/7d capacity remains, re-evaluate once immediately on the now-fresh
+        # cache so the active account never sits stranded on a 100% 7d seat.
+        if fallback_models is None and (
+            getattr(outcome, "name", None) == "BLOCKED" or outcome == 3
+        ):
+            if ev_lock is not None:
+                with ev_lock:
+                    emitted_all_exhausted = any(
+                        str(getattr(ev, "kind", "") or "") == ALERT_ALL_EXHAUSTED
+                        for ev in (getattr(self, "_events", ()) or ())[pre_event_count:]
+                    )
+            else:
+                emitted_all_exhausted = any(
+                    str(getattr(ev, "kind", "") or "") == ALERT_ALL_EXHAUSTED
+                    for ev in (getattr(self, "_events", ()) or ())[pre_event_count:]
+                )
+            if emitted_all_exhausted:
+                post_models, post_exhausted = self._resolve_scoped_fallback(
+                    engine,
+                    orig_policy,
+                    wall_now=wall_now,
+                    backend=backend_now,
+                )
+                if post_models is not None and post_exhausted:
+                    events_list = getattr(self, "_events", None)
+                    if isinstance(events_list, list):
+                        if ev_lock is not None:
+                            with ev_lock:
+                                del events_list[pre_event_count:]
+                        else:
+                            del events_list[pre_event_count:]
+                    self._record_scoped_fallback_state(post_exhausted, orig_models)
+                    retry_policy = _build_tick_policy(post_models, post_exhausted)
+                    outcome = _run_tick_with_override(retry_policy, post_models)
 
         delay = self._tick_delay(engine, outcome)
         with self._lock:
             self._next_tick_at = time.monotonic() + delay
         return self._drain_events()
+
+    @staticmethod
+    def _engine_models(engine: Any, orig_policy: Any) -> tuple[str, ...]:
+        """Return the configured scoped model tuple watched by *engine*."""
+        raw = getattr(engine, "_models", None)
+        if isinstance(raw, (tuple, list)):
+            return tuple(str(m).strip() for m in raw if str(m).strip())
+        return _parse_policy_models(orig_policy)
+
+    def _resolve_scoped_fallback(
+        self,
+        engine: Any,
+        orig_policy: Any,
+        *,
+        wall_now: float,
+        backend: Any | None = None,
+    ) -> tuple[tuple[str, ...] | None, tuple[str, ...]]:
+        """Detect fleet-wide scoped-window exhaustion and return fallback models.
+
+        When ``autoswitch.model`` watches scoped model limits (e.g. ``"all"`` or
+        ``"Fable"``) and EVERY measured switchable candidate (plus the active
+        account if it reports that window) is ``>= 100%`` (non-expired) on a
+        scoped window while at least one candidate still has ``5h``/``7d``
+        general-pool headroom, returns ``(effective_models, exhausted_names)``
+        so the engine seamlessly continues proactive/at-limit rotation on
+        ``5h``/``7d`` (Opus/Sonnet/Haiku) instead of freezing on
+        ``AllExhaustedEvent``. The instant any seat's scoped window resets or
+        drops below ``100%``, returns ``(None, ())`` so full model-aware
+        switching resumes automatically.
+        """
+        orig_models = self._engine_models(engine, orig_policy)
+        if not orig_models:
+            return None, ()
+        wanted_low = {m.lower() for m in orig_models if m}
+        if not wanted_low:
+            return None, ()
+        match_all = "all" in wanted_low
+
+        settings_map = _as_mapping(getattr(self, "_settings_obj", None)) or {}
+        fable_guard_on = bool(settings_map.get("belkins_fable_guard", True))
+        with self._lock:
+            smap = dict(getattr(self, "_sentinels", None) or {})
+        rows_cache = self._current_rows_for_guard()
+        rows_by_num = {str(r.slot): r for r in rows_cache}
+        exclude_non_fable = fable_guard_on and fleet_has_fable_accounts(
+            rows_cache, sentinels=smap
+        )
+
+        switcher = getattr(engine, "switcher", None)
+        entries_fn = getattr(switcher, "usage_entries_by_account", None)
+        switchable_fn = getattr(switcher, "switchable_account_numbers", None)
+
+        if callable(entries_fn) and callable(switchable_fn):
+            try:
+                entries = entries_fn(fetch=set())
+                switchable = [str(n) for n in switchable_fn()]
+            except Exception:
+                entries = None
+                switchable = []
+            if isinstance(entries, Mapping) and switchable:
+                cur_fn = getattr(switcher, "current_account_number", None)
+                try:
+                    current_raw = cur_fn() if callable(cur_fn) else None
+                except Exception:
+                    current_raw = None
+                current = str(current_raw) if current_raw is not None else None
+
+                quarantined: set[str] = set()
+                read_state = getattr(engine, "_read_state", None)
+                if callable(read_state):
+                    try:
+                        st = read_state()
+                        q = st.get("quarantine") if isinstance(st, Mapping) else None
+                        if isinstance(q, Mapping):
+                            quarantined = {str(k) for k in q.keys()}
+                    except Exception:
+                        quarantined = set()
+
+                kind_fn = getattr(switcher, "account_kind_for", None)
+                candidates: list[str] = []
+                for num in switchable:
+                    if num == current or num in quarantined:
+                        continue
+                    if callable(kind_fn):
+                        try:
+                            if kind_fn(num) == "api_key":
+                                continue
+                        except Exception:
+                            pass
+                    row = rows_by_num.get(num)
+                    if row is not None:
+                        if (
+                            row.disabled
+                            or not row.switchable
+                            or row.attention_note
+                            or row.slot in smap
+                            or bool(getattr(row, "plan_expired", False))
+                        ):
+                            continue
+                        if exclude_non_fable and row_lacks_fable_quota(row):
+                            continue
+                    candidates.append(num)
+
+                if not candidates:
+                    return None, ()
+
+                live_candidate_usage: list[Mapping[str, Any]] = []
+                for num in candidates:
+                    entry = entries.get(num)
+                    if entry is None:
+                        return None, ()
+                    if getattr(entry, "sentinel", None) is not None:
+                        continue
+                    dec_fn = getattr(entry, "decision_value", None)
+                    val = dec_fn() if callable(dec_fn) else None
+                    if not isinstance(val, Mapping):
+                        val = getattr(entry, "last_good", None)
+                    if not isinstance(val, Mapping):
+                        return None, ()
+                    live_candidate_usage.append(val)
+
+                if not live_candidate_usage:
+                    return None, ()
+                if not any(
+                    _usage_has_general_headroom(u, wall_now, backend)
+                    for u in live_candidate_usage
+                ):
+                    return None, ()
+
+                active_usage: Mapping[str, Any] | None = None
+                if current is not None:
+                    a_entry = entries.get(current)
+                    if a_entry is not None and getattr(a_entry, "sentinel", None) is None:
+                        dec_fn = getattr(a_entry, "decision_value", None)
+                        a_val = dec_fn() if callable(dec_fn) else None
+                        if not isinstance(a_val, Mapping):
+                            a_val = getattr(a_entry, "last_good", None)
+                        if isinstance(a_val, Mapping):
+                            active_usage = a_val
+
+                observed: dict[str, str] = {}
+                scan_usages = (
+                    [*live_candidate_usage, active_usage]
+                    if active_usage is not None
+                    else list(live_candidate_usage)
+                )
+                for u in scan_usages:
+                    raw_scoped = u.get("scoped")
+                    if not isinstance(raw_scoped, (list, tuple)):
+                        continue
+                    for item in raw_scoped:
+                        if not isinstance(item, Mapping):
+                            continue
+                        name = item.get("name")
+                        pct = item.get("pct")
+                        if (
+                            not isinstance(name, str)
+                            or isinstance(pct, bool)
+                            or not isinstance(pct, (int, float))
+                        ):
+                            continue
+                        low = name.strip().lower()
+                        if low and (match_all or low in wanted_low):
+                            observed.setdefault(low, name.strip())
+
+                if not observed:
+                    return None, ()
+
+                exhausted_low: set[str] = set()
+                exhausted_names: list[str] = []
+                for low, display in observed.items():
+                    if not all(
+                        _usage_scoped_exhausted(u, low, wall_now, backend) is True
+                        for u in live_candidate_usage
+                    ):
+                        continue
+                    if (
+                        active_usage is not None
+                        and _usage_scoped_exhausted(active_usage, low, wall_now, backend)
+                        is False
+                    ):
+                        continue
+                    exhausted_low.add(low)
+                    exhausted_names.append(display)
+
+                if not exhausted_low:
+                    return None, ()
+
+                if match_all:
+                    effective = tuple(
+                        disp for low, disp in observed.items() if low not in exhausted_low
+                    )
+                else:
+                    effective = tuple(
+                        m for m in orig_models if m.lower() not in exhausted_low
+                    )
+                return effective, tuple(exhausted_names)
+
+        # Fallback for minimal test-double switchers without usage_entries_by_account.
+        if not rows_cache:
+            return None, ()
+        exhausted_names = fleet_exhausted_scoped_models(
+            rows_cache,
+            models=orig_models,
+            sentinels=smap,
+            require_fable_if_fleet_has_it=fable_guard_on,
+        )
+        if not exhausted_names:
+            return None, ()
+        exhausted_low = {m.lower() for m in exhausted_names}
+        if match_all:
+            observed_rows: dict[str, str] = {}
+            for r in rows_cache:
+                if r.disabled or not r.switchable or r.attention_note or r.slot in smap:
+                    continue
+                if exclude_non_fable and row_lacks_fable_quota(r):
+                    continue
+                for name, pct in r.scoped_windows or ():
+                    if pct is None:
+                        continue
+                    low = str(name).strip().lower()
+                    if low:
+                        observed_rows.setdefault(low, str(name).strip())
+            effective = tuple(
+                disp for low, disp in observed_rows.items() if low not in exhausted_low
+            )
+        else:
+            effective = tuple(m for m in orig_models if m.lower() not in exhausted_low)
+        return effective, exhausted_names
+
+    def _record_scoped_fallback_state(
+        self,
+        exhausted_names: tuple[str, ...],
+        orig_models: tuple[str, ...],
+    ) -> None:
+        """Update cached fallback state and log once per transition."""
+        with self._lock:
+            prev = tuple(getattr(self, "_scoped_fallback_excluded", ()) or ())
+            if prev == exhausted_names:
+                return
+            self._scoped_fallback_excluded = exhausted_names
+            event_log = getattr(self, "_event_log", None)
+        log = getattr(self, "_log", LOGGER)
+        if exhausted_names:
+            names_txt = ", ".join(exhausted_names)
+            log.info(
+                "accounts: all switchable seats are 100%% on %s; falling back to "
+                "5h/7d auto-rotation until %s resets",
+                names_txt,
+                names_txt,
+            )
+            if event_log is not None:
+                with self._lock:
+                    event_log.append(
+                        f"{_stamp()} {names_txt} 100% fleet-wide → rotating on 5h/7d until reset"
+                    )
+        elif prev:
+            prev_txt = ", ".join(prev)
+            restored_txt = ", ".join(orig_models) if orig_models else "all"
+            log.info(
+                "accounts: %s capacity returned; restoring full model-aware autoswitch (%s)",
+                prev_txt,
+                restored_txt,
+            )
+            if event_log is not None:
+                with self._lock:
+                    event_log.append(
+                        f"{_stamp()} {prev_txt} recovered → restored model-aware autoswitch"
+                    )
+
+    def scoped_fallback_models(self) -> tuple[str, ...]:
+        """Scoped model name(s) currently bypassed due to fleet-wide 100% exhaustion."""
+        with self._lock:
+            return tuple(getattr(self, "_scoped_fallback_excluded", ()) or ())
 
     def _current_rows_for_guard(self) -> tuple[AccountRow, ...]:
         """Return cached AccountRows (building from the latest snapshot if needed)."""
@@ -3293,7 +5003,7 @@ class SwapAccountSource:
         return rows_cache
 
     def _identities_for_guard(self, backend: Any | None = None) -> dict[int, tuple[str, str]]:
-        """mtime-cached ``{slot: (email, organizationUuid)}`` from ``sequence.json``."""
+        """``(ino, mtime_ns, size)``-cached ``{slot: (email, organizationUuid)}`` from ``sequence.json``."""
         if backend is None:
             with self._lock:
                 backend = getattr(self, "_backend", None)
@@ -3301,13 +5011,12 @@ class SwapAccountSource:
         if backup_dir is None:
             return {}
         seq_path = Path(backup_dir) / "sequence.json"
-        try:
-            mtime: float | None = seq_path.stat().st_mtime
-        except OSError:
+        stamp = _file_stat_key(seq_path)
+        if stamp is None:
             return {}
         with self._lock:
             cached = getattr(self, "_identities_cache", None)
-            if cached is not None and cached[0] == mtime:
+            if cached is not None and cached[0] == stamp:
                 return dict(cached[1])
         try:
             from . import fleet
@@ -3316,7 +5025,7 @@ class SwapAccountSource:
         except Exception:
             identities = {}
         with self._lock:
-            self._identities_cache = (mtime, dict(identities))
+            self._identities_cache = (stamp, dict(identities))
         return identities
 
     def _fable_burn_map(self) -> dict[int, _FableBurnSample]:
@@ -3431,6 +5140,8 @@ class SwapAccountSource:
                 if not isinstance(raw, Mapping):
                     continue
                 window = _safe_roll(roll, raw, wall_now)
+                if _window_reset_passed(window, wall_now, backend):
+                    continue
                 name = window.get("name") if isinstance(window, Mapping) else None
                 if isinstance(name, str) and name.strip().lower().startswith("fable"):
                     fable_pct = _pct(window)
@@ -3525,7 +5236,7 @@ class SwapAccountSource:
             if fable_pct is None:
                 for r in getattr(self, "_rows_cache", ()) or ():
                     if r.slot == target:
-                        fable_pct = _row_fable_pct(r)
+                        fable_pct = _row_live_fable_pct(r)
                         break
             if fable_pct is None and sample is not None:
                 fable_pct = sample.last_pct
@@ -3595,7 +5306,13 @@ class SwapAccountSource:
     """Maximum wall-clock hold for an over-threshold busy turn before releasing
     for proactive switch while ample Fable runway still remains."""
 
-    def _thinking_guard_policy(self, engine: Any, orig_policy: Any) -> Any | None:
+    def _thinking_guard_policy(
+        self,
+        engine: Any,
+        orig_policy: Any,
+        *,
+        exclude_scoped: Collection[str] = (),
+    ) -> Any | None:
         """Return a temporary ``AutoSwitchSettings`` override when Preserved-Thinking Guard is active.
 
         1. Separates weekly ceiling (``weekly_threshold = 88.0`` when unset) so 7-day / ``Fable``
@@ -3631,7 +5348,7 @@ class SwapAccountSource:
         try:
             cur_thresh = float(getattr(orig_policy, "threshold", 90.0) or 90.0)
             cur_weekly = getattr(orig_policy, "weekly_threshold", None)
-            effective_weekly = float(cur_weekly) if cur_weekly is not None else max(cur_thresh, 88.0)
+            effective_weekly = float(cur_weekly) if cur_weekly is not None else 88.0
             new_weekly = effective_weekly
             new_thresh = cur_thresh
 
@@ -3653,17 +5370,32 @@ class SwapAccountSource:
                 and not active.attention_note
                 and active.slot not in sentinels
             ):
-                fh = float(active.five_hour_pct or 0.0)
-                sd = float(active.seven_day_pct or 0.0)
+                fh = 0.0 if _row_window_expired(active, "five_hour") else float(active.five_hour_pct or 0.0)
+                sd = 0.0 if _row_window_expired(active, "seven_day") else float(active.seven_day_pct or 0.0)
+                excluded_low = {str(m).strip().lower() for m in exclude_scoped if m}
                 scoped_max = max(
-                    (float(pct) for _n, pct in (active.scoped_windows or ()) if pct is not None),
+                    (
+                        float(pct)
+                        for n, pct in (active.scoped_windows or ())
+                        if pct is not None
+                        and not _row_window_expired(active, n)
+                        and str(n).strip().lower() not in excluded_low
+                    ),
                     default=0.0,
                 )
                 wk_max = max(sd, scoped_max)
-                fable_pct = _row_fable_pct(active)
+                fable_pct = (
+                    None
+                    if "fable" in excluded_low
+                    else _row_live_fable_pct(active)
+                )
 
-                burn_rate = self.fable_burn_rate_pct_per_min(active.slot)
-                last_jump = self._fable_last_jump(active.slot)
+                burn_rate = (
+                    None
+                    if "fable" in excluded_low
+                    else self.fable_burn_rate_pct_per_min(active.slot)
+                )
+                last_jump = 0.0 if "fable" in excluded_low else self._fable_last_jump(active.slot)
 
                 burn_shift = 0.0
                 if burn_rate is not None and burn_rate >= _FABLE_FAST_BURN_THRESHOLD:
@@ -3683,10 +5415,11 @@ class SwapAccountSource:
                 records, _unreadable = fleet.read_registry(fleet.sessions_dir())
                 busy_count = _fresh_busy_session_count(records)
                 if bypass_once:
-                    self._log.info(
-                        "accounts: thinking guard bypassed on %s due to local limit-hit wakeup",
-                        active.alias,
-                    )
+                    if busy_count > 0:
+                        self._log.info(
+                            "accounts: thinking guard bypassed on %s due to local limit-hit wakeup",
+                            active.alias,
+                        )
                 elif jump_spike:
                     if busy_count > 0:
                         self._log.info(
@@ -3765,6 +5498,53 @@ class SwapAccountSource:
             self._log.debug("accounts: thinking guard check skipped: %r", exc)
         return None
 
+    def _sync_cached_policy(self, backend: Any) -> None:
+        """Refresh cached autoswitch policy fields when settings files changed on disk.
+
+        Runs behind the same cheap ``_settings_stat_key`` gate as
+        :meth:`_ensure_engine`, so policy edits (``bswap strategy`` /
+        ``threshold`` / ``model`` / ``config set``) reflect in the UI even
+        while autoswitch is OFF.
+        """
+        if not callable(getattr(backend, "settings_path", None)):
+            return
+        path = self._policy_path()
+        if path is None:
+            return
+        stamp = _settings_stat_key(path)
+        if stamp is None:
+            return
+        with self._lock:
+            if stamp == self._policy_cache_stamp:
+                return
+        load_policy = getattr(backend, "load_policy", None)
+        if not callable(load_policy):
+            return
+        try:
+            policy = load_policy(backend.backup_dir)
+        except Exception:
+            return
+        allowed_strats = set(supported_autoswitch_strategies()) | set(_KNOWN_V12_STRATEGIES)
+        pol_strat = str(getattr(policy, "strategy", "") or "").strip().lower()
+        if pol_strat not in allowed_strats:
+            pol_strat = "best"
+        if pol_strat == "best":
+            raw_strat = _read_merged_autoswitch_section(path).get("strategy")
+            if isinstance(raw_strat, str):
+                raw_norm = raw_strat.strip().lower()
+                if raw_norm in allowed_strats:
+                    pol_strat = raw_norm
+        try:
+            thresh_val: float | None = float(policy.threshold)
+        except (AttributeError, TypeError, ValueError):
+            thresh_val = None
+        models_val = _parse_policy_models(policy)
+        with self._lock:
+            self._policy_threshold = thresh_val
+            self._policy_models_cache = models_val
+            self._policy_strategy = pol_strat
+            self._policy_cache_stamp = stamp
+
     def _ensure_engine(self) -> Any | None:
         """The live engine, (re)built when policy changed. ``None`` on failure.
 
@@ -3784,23 +5564,21 @@ class SwapAccountSource:
             return None
 
         path = self._policy_path()
+        write_path = self._policy_write_path() or path
         real_cs = _is_real_claude_swap(backend)
-        if path is not None and real_cs:
-            _seed_default_model_policy(
-                path,
-                backend.write_json,
-                schema_version=getattr(backend, "schema_version", 1),
-            )
-        mtime: float | None = None
-        if path is not None:
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
-                mtime = None
+        if write_path is not None and real_cs:
+            merged_sec = _read_merged_autoswitch_section(path) if path is not None else {}
+            if "model" not in merged_sec or merged_sec.get("model") is None:
+                _seed_default_model_policy(
+                    write_path,
+                    backend.write_json,
+                    schema_version=getattr(backend, "schema_version", 1),
+                )
+        policy_stamp = _settings_stat_key(path) if path is not None else None
 
         with self._lock:
             engine = self._engine
-            if engine is not None and mtime == self._engine_policy_mtime:
+            if engine is not None and policy_stamp == self._engine_policy_mtime:
                 return engine
         if engine is not None:
             self._stop_engine()
@@ -3826,9 +5604,20 @@ class SwapAccountSource:
             self._record_error("autoswitch engine failed to start", exc)
             return None
 
+        allowed_strats = set(supported_autoswitch_strategies()) | set(_KNOWN_V12_STRATEGIES)
+        pol_strat = str(getattr(policy, "strategy", "") or "").strip().lower()
+        if pol_strat not in allowed_strats:
+            pol_strat = "best"
+        if pol_strat == "best" and path is not None:
+            raw_strat = _read_merged_autoswitch_section(path).get("strategy")
+            if isinstance(raw_strat, str):
+                raw_norm = raw_strat.strip().lower()
+                if raw_norm in allowed_strats:
+                    pol_strat = raw_norm
+
         with self._lock:
             self._engine = engine
-            self._engine_policy_mtime = mtime
+            self._engine_policy_mtime = policy_stamp
             # W4: cache the number the engine was just built with, so a
             # renderer can bucket accounts on the SAME threshold without
             # re-reading the policy file on every tick (SPEC 2.1).
@@ -3837,6 +5626,8 @@ class SwapAccountSource:
             except (AttributeError, TypeError, ValueError):
                 self._policy_threshold = None
             self._policy_models_cache = _parse_policy_models(policy)
+            self._policy_strategy = pol_strat
+            self._policy_cache_stamp = policy_stamp
         self._log.info(
             "accounts: autoswitch engine started (threshold %s, weekly %s, models %s, interval %ss)",
             getattr(policy, "threshold", "?"),
@@ -3855,6 +5646,7 @@ class SwapAccountSource:
             self._handoff_armed = False
             self._guard_hold_started_at = 0.0
             self._bypass_guard_once = False
+            self._scoped_fallback_excluded = ()
             # The alert is the RUNNING engine's verdict. Keeping it past the
             # engine that produced it is the same "stale state rendered as
             # live" bug this alert was added to end (2026-08-26). Anything
@@ -4115,8 +5907,17 @@ def create_account_source(
     return SwapAccountSource(settings=settings, switcher=switcher, logger=logger)
 
 
+AccountMonitor = SwapAccountSource
+
+
 def _pace_ahead(
-    entry: Any, seven_day: Any, scoped_rolled: "list[tuple[str, Any]]"
+    entry: Any,
+    seven_day: Any,
+    scoped_rolled: "list[tuple[str, Any]]",
+    *,
+    now: float | None = None,
+    expired_windows: Iterable[str] = (),
+    backend: Any | None = None,
 ) -> tuple[tuple[str, bool], ...]:
     """Pace verdicts for the weekly windows, via ``claude_swap.pace``.
 
@@ -4124,6 +5925,9 @@ def _pace_ahead(
     "ahead of pace" means (it suppresses the verdict for the first 24h after a
     reset, and applies a 15-point threshold), and two implementations would
     drift apart and disagree with ``cswap watch``.
+
+    Windows whose reset has already passed (``expired_windows`` or
+    :func:`_window_reset_passed`) are skipped, matching claude-swap 1.3+ (#625).
 
     Returns only the windows with a real verdict; anything not computable is
     omitted rather than defaulted, so the UI renders no note instead of a
@@ -4138,9 +5942,19 @@ def _pace_ahead(
     except Exception:
         return ()
 
+    expired_set = {str(w) for w in expired_windows}
+    expired_lower = {w.strip().lower() for w in expired_set}
+    moment = time.time() if now is None else float(now)
+
     out: list[tuple[str, bool]] = []
     for key, window in (("seven_day", seven_day), *scoped_rolled):
         if not isinstance(window, Mapping):
+            continue
+        if (
+            key in expired_set
+            or key.strip().lower() in expired_lower
+            or _window_reset_passed(window, moment, backend)
+        ):
             continue
         try:
             result = _pace.compute_pace(window, fetched_at=float(fetched_at))

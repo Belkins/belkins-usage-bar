@@ -59,7 +59,9 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import sqlite3
+import tempfile
 import threading
 import time
 from collections.abc import Iterable, Sequence
@@ -164,22 +166,61 @@ _PROJECT_INDEX_SQL: Final[str] = (
 )
 
 _QUOTA_SAMPLES_TABLE_SQL: Final[str] = """
-CREATE TABLE IF NOT EXISTS quota_samples (
-    bucket_ts       INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS quota_samples_ring (
+    ring_slot       INTEGER NOT NULL,
     vendor          TEXT    NOT NULL,
     slot            INTEGER NOT NULL,
     alias           TEXT    NOT NULL,
+    bucket_ts       INTEGER NOT NULL,
     max_pct         REAL    NOT NULL,
     is_capped       INTEGER NOT NULL,
-    PRIMARY KEY (bucket_ts, vendor, slot, alias)
+    PRIMARY KEY (ring_slot, vendor, slot, alias)
 )
 """
 
 _QUOTA_SAMPLES_INDEX_SQL: Final[str] = (
-    "CREATE INDEX IF NOT EXISTS quota_samples_ts ON quota_samples (bucket_ts)"
+    "CREATE INDEX IF NOT EXISTS quota_samples_ring_ts ON quota_samples_ring (bucket_ts)"
 )
 
 QUOTA_BUCKET_SECONDS: Final[int] = 900
+QUOTA_RETENTION_DAYS: Final[int] = 90
+QUOTA_RING_SLOTS: Final[int] = QUOTA_RETENTION_DAYS * (86400 // QUOTA_BUCKET_SECONDS)
+
+_EMAIL_RE: Final[re.Pattern[str]] = re.compile(r"[^\s@]+@[^\s@]+")
+
+_UPSERT_QUOTA_SAMPLES_SQL: Final[str] = (
+    "INSERT INTO quota_samples_ring "
+    "(ring_slot, vendor, slot, alias, bucket_ts, max_pct, is_capped) "
+    "VALUES (?,?,?,?,?,?,?) "
+    "ON CONFLICT(ring_slot, vendor, slot, alias) DO UPDATE SET "
+    "max_pct = CASE "
+    "  WHEN quota_samples_ring.bucket_ts = excluded.bucket_ts "
+    "  THEN MAX(quota_samples_ring.max_pct, excluded.max_pct) "
+    "  ELSE excluded.max_pct "
+    "END, "
+    "is_capped = CASE "
+    "  WHEN quota_samples_ring.bucket_ts = excluded.bucket_ts "
+    "  THEN MAX(quota_samples_ring.is_capped, excluded.is_capped) "
+    "  ELSE excluded.is_capped "
+    "END, "
+    "bucket_ts = excluded.bucket_ts"
+)
+
+
+def _sanitize_quota_alias(raw_alias: Any, vendor: str, slot: int) -> str:
+    """Return a privacy-safe label for ``quota_samples`` (never a raw email)."""
+    text = str(raw_alias or "").strip()
+    fallback = f"{vendor}-{abs(slot)}" if slot else vendor
+    if not text:
+        return fallback[:32]
+    if "@" in text:
+        # Unaliased Codex rows look like "user@domain · a1b2c3d4" or bare email.
+        # Keep non-email identifier fragments (e.g. account id prefix) if present.
+        parts = [p.strip() for p in re.split(r"[·|]", text) if p.strip()]
+        safe_parts = [p for p in parts if "@" not in p]
+        text = safe_parts[-1] if safe_parts else fallback
+    text = _EMAIL_RE.sub("", text).strip(" ·|-_")
+    return (text or fallback)[:32]
 
 PROJECT_COLUMNS: Final[tuple[str, ...]] = (
     "day",
@@ -376,6 +417,8 @@ class HistoryStore:
         self._errors: tuple[str, ...] = ()
         self._logger = logger
         self._quarantined: Path | None = None
+        self._initialized_stat: tuple[int, int] | None = None
+        self._last_quota_batch: tuple[int, tuple[tuple[int, str, int, str, int, float, int], ...]] | None = None
 
     # -- introspection ----------------------------------------------------
 
@@ -725,10 +768,15 @@ class HistoryStore:
             return ()
         try:
             with self._lock:
-                conn = self._connect()
+                conn = self._connect(readonly=True)
                 if conn is None:
                     return ()
                 try:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_project'"
+                    ).fetchone()
+                    if not has_table:
+                        return ()
                     sql = f"SELECT {', '.join(PROJECT_COLUMNS)} FROM daily_project"
                     args: tuple[Any, ...] = ()
                     if since is not None:
@@ -758,10 +806,15 @@ class HistoryStore:
             return ()
         try:
             with self._lock:
-                conn = self._connect()
+                conn = self._connect(readonly=True)
                 if conn is None:
                     return ()
                 try:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily'"
+                    ).fetchone()
+                    if not has_table:
+                        return ()
                     sql = f"SELECT {', '.join(COLUMNS)} FROM daily"
                     args: tuple[Any, ...] = ()
                     if since is not None:
@@ -788,10 +841,15 @@ class HistoryStore:
             return ()
         try:
             with self._lock:
-                conn = self._connect()
+                conn = self._connect(readonly=True)
                 if conn is None:
                     return ()
                 try:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily'"
+                    ).fetchone()
+                    if not has_table:
+                        return ()
                     raw = conn.execute(
                         "SELECT DISTINCT day FROM daily ORDER BY day ASC"
                     ).fetchall()
@@ -812,10 +870,15 @@ class HistoryStore:
             return 0
         try:
             with self._lock:
-                conn = self._connect()
+                conn = self._connect(readonly=True)
                 if conn is None:
                     return 0
                 try:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily'"
+                    ).fetchone()
+                    if not has_table:
+                        return 0
                     raw = conn.execute("SELECT COUNT(*) FROM daily").fetchone()
                 finally:
                     conn.close()
@@ -831,10 +894,11 @@ class HistoryStore:
         *,
         now: float | None = None,
     ) -> int:
-        """Record 15-minute bucketed quota samples for wall-time accounting."""
+        """Record 15-minute bucketed quota samples into a 90-day bounded ring table."""
         stamp = time.time() if now is None else float(now)
         bucket = int(stamp // QUOTA_BUCKET_SECONDS) * QUOTA_BUCKET_SECONDS
-        pending: list[tuple[int, str, int, str, float, int]] = []
+        ring_slot = (bucket // QUOTA_BUCKET_SECONDS) % QUOTA_RING_SLOTS
+        pending: list[tuple[int, str, int, str, int, float, int]] = []
         for row in rows:
             highest = getattr(row, "max_pct", None)
             if highest is None or isinstance(highest, bool):
@@ -842,28 +906,25 @@ class HistoryStore:
             pct = float(highest)
             vendor = str(getattr(row, "vendor", "") or "claude")[:16]
             slot = int(getattr(row, "slot", 0) or 0)
-            alias = str(getattr(row, "alias", "") or vendor)[:32]
+            alias = _sanitize_quota_alias(getattr(row, "alias", ""), vendor, slot)
             capped = 1 if pct >= 100.0 else 0
-            pending.append((bucket, vendor, slot, alias, round(pct, 2), capped))
+            pending.append((ring_slot, vendor, slot, alias, bucket, round(pct, 2), capped))
         if not pending:
             return 0
+        batch_key = (bucket, tuple(pending))
         written = 0
         try:
             with self._lock:
+                if self._last_quota_batch == batch_key and self._path.exists():
+                    return 0
                 conn = self._connect()
                 if conn is None:
                     return 0
                 try:
-                    conn.execute(_QUOTA_SAMPLES_TABLE_SQL)
-                    conn.execute(_QUOTA_SAMPLES_INDEX_SQL)
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO quota_samples "
-                        "(bucket_ts, vendor, slot, alias, max_pct, is_capped) "
-                        "VALUES (?,?,?,?,?,?)",
-                        pending,
-                    )
+                    conn.executemany(_UPSERT_QUOTA_SAMPLES_SQL, pending)
                     conn.commit()
                     written = len(pending)
+                    self._last_quota_batch = batch_key
                 finally:
                     conn.close()
         except Exception as exc:
@@ -880,17 +941,22 @@ class HistoryStore:
         out: dict[tuple[str, str], float] = {}
         try:
             with self._lock:
-                conn = self._connect()
+                conn = self._connect(readonly=True)
                 if conn is None:
                     return {}
                 try:
-                    has_table = conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_samples'"
-                    ).fetchone()
-                    if not has_table:
+                    tables = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' "
+                            "AND name IN ('quota_samples_ring', 'quota_samples')"
+                        ).fetchall()
+                    }
+                    if not tables:
                         return {}
+                    table = "quota_samples_ring" if "quota_samples_ring" in tables else "quota_samples"
                     raw = conn.execute(
-                        "SELECT vendor, alias, SUM(is_capped) FROM quota_samples "
+                        f"SELECT vendor, alias, SUM(is_capped) FROM {table} "
                         "WHERE bucket_ts >= ? GROUP BY vendor, alias",
                         (cutoff,),
                     ).fetchall()
@@ -1010,21 +1076,49 @@ class HistoryStore:
                 )
         return out
 
-    def _connect(self) -> sqlite3.Connection | None:
-        """Open (creating and migrating on the way) or ``None`` on failure.
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection | None:
+        """Open (creating and migrating on first write) or ``None`` on failure.
+
+        Read-only callers pass ``readonly=True``, which opens the existing file
+        with ``PRAGMA query_only=ON`` and performs zero WAL/DDL/commit writes
+        so pure queries never acquire a SQLite write lock.
 
         A file that is not a database - truncated by a full disk, half-synced
         by a backup tool, or simply something else with our name - is moved
         aside to ``history.sqlite.corrupt`` and a fresh one is created, once.
-        That is not a deletion: the bytes are still there to look at, and the
-        alternative (refusing to record anything until a human notices) loses
-        every day from here on. A ``!`` line names it either way.
         """
+        if readonly:
+            if not self._path.exists():
+                return None
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(str(self._path), timeout=5.0)
+                conn.execute("PRAGMA query_only=ON")
+                return conn
+            except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                self._fail(f"history: cannot open {self._path.name}", exc)
+                return None
+
         for attempt in (0, 1):
+            conn = None
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 fresh = not self._path.exists()
+                cur_stat: tuple[int, int] | None = None
+                if not fresh:
+                    try:
+                        st = self._path.stat()
+                        cur_stat = (st.st_dev, st.st_ino)
+                    except OSError:
+                        cur_stat = None
                 conn = sqlite3.connect(str(self._path), timeout=5.0)
+                if not fresh and cur_stat is not None and self._initialized_stat == cur_stat:
+                    return conn
                 try:
                     conn.execute("PRAGMA journal_mode=WAL")
                 except sqlite3.DatabaseError:
@@ -1034,16 +1128,24 @@ class HistoryStore:
                 conn.execute(_TABLE_SQL)
                 conn.execute(_INDEX_SQL)
                 _migrate_project_table(conn)
+                conn.execute(_QUOTA_SAMPLES_TABLE_SQL)
+                conn.execute(_QUOTA_SAMPLES_INDEX_SQL)
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 conn.commit()
                 if fresh:
                     self._harden()
+                try:
+                    st = self._path.stat()
+                    self._initialized_stat = (st.st_dev, st.st_ino)
+                except OSError:
+                    self._initialized_stat = None
                 return conn
             except Exception as exc:
-                try:
-                    conn.close()  # type: ignore[possibly-undefined]
-                except Exception:
-                    pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
                 if attempt == 0 and _is_corruption(exc) and self._path.exists():
                     self._quarantine(exc)
                     continue
@@ -1053,6 +1155,8 @@ class HistoryStore:
 
     def _quarantine(self, exc: BaseException) -> None:
         """Move an unusable database aside so a fresh one can be created."""
+        self._initialized_stat = None
+        self._last_quota_batch = None
         target = self._path.with_name(self._path.name + ".corrupt")
         try:
             os.replace(self._path, target)
@@ -1271,14 +1375,33 @@ def export_history(
         )
         text += "\n"
 
-    # Written whole, then 0600'd: this is a record of someone's spend sitting
-    # in a shared-ish folder, and the widget's own state files are 0600 for the
-    # same reason.
-    path.write_text(text, encoding="utf-8")
+    # Written atomically at 0600 via mkstemp + fsync + replace: this is a
+    # record of someone's spend sitting in a shared-ish folder, so it must
+    # never exist briefly at default umask (0644) or half-written.
+    tmp_path: Path | None = None
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{name}.",
+            suffix=".tmp",
+            dir=str(target),
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     return path
 
 

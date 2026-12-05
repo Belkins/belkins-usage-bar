@@ -52,10 +52,13 @@ CLI::
 from __future__ import annotations
 
 import datetime as dt
+import importlib
 import json
 import math
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -69,10 +72,12 @@ from typing import Any, Callable, Final, Mapping, Sequence
 from .contracts import (
     ALERT_ALL_EXHAUSTED,
     ALERT_UNMANAGED_LOGIN,
+    APP_BRAND,
     ATTENTION_PCT,
     ATTENTION_REARM_SECONDS,
     NOTIFY_EXPIRING_SECONDS,
     SETTINGS_DEFAULTS,
+    VENDOR_CLAUDE,
     VENDOR_CODEX,
     WIDGET_HOME,
     format_pct,
@@ -143,10 +148,22 @@ SCOPE_SENTINEL: Final[str] = "sentinel"
 SCOPE_AUDIT: Final[str] = "audit"
 SCOPE_COST: Final[str] = "cost"
 SCOPE_FLEET: Final[str] = "fleet"
+SCOPE_UPDATE: Final[str] = "update"
+SCOPE_CAPACITY: Final[str] = "capacity"
 """Scopes for the conditions that are facts about the SNAPSHOT rather than
 about one account row. Every other scope is a row key. ``cost`` is observed
 only by a snapshot carrying a COMPLETE cost breakdown: a tick still indexing
-(or with cost tracking off) cannot say a model stopped being unpriced."""
+(or with cost tracking off) cannot say a model stopped being unpriced.
+``capacity`` is observed only by a capacity pass that succeeded (``ok``): a
+pass that could not read the process table says nothing about whether memory
+is still critical, and releasing on it would announce everything again on the
+next good pass."""
+
+_CAPACITY_SOFT_STATES: Final[tuple[str, ...]] = ("few_left", "swapping", "heat", "cpu")
+"""The states that notify only with ``capacity_notify_soft_states`` on
+(SPEC-CAPACITY 4.11). The evidence Mac sat in "warning" pressure with two to
+three times its core count in load for a whole day (trap 2.10): a default
+notification for any of these would be raised all day."""
 
 FABLE_BURN_WARN_MINUTES: Final[float] = 12.0
 """Warn once when estimated minutes until active Fable reaches 100% drops below
@@ -178,7 +195,7 @@ LEDGER_MAX_AGE_SECONDS: Final[float] = 7 * 24 * 3600.0
 account removed from the registry, a claude-swap slot deleted. Without it the
 ledger would keep one entry per account that ever existed."""
 
-APP_TITLE: Final[str] = "Usage Bar"
+APP_TITLE: Final[str] = APP_BRAND
 
 
 def _log_noop(_message: str) -> None:
@@ -213,8 +230,8 @@ class Event:
     key: str
     kind: str
     """``threshold`` | ``capped`` | ``back`` | ``attention`` | ``audit`` |
-    ``sentinel`` | ``expiring`` | ``spend`` | ``unpriced`` | ``reset-usable``.
-    Machine-stable; the wording is not."""
+    ``sentinel`` | ``expiring`` | ``spend`` | ``unpriced`` | ``reset-usable`` |
+    ``capacity``. Machine-stable; the wording is not."""
     severity: str
     title: str
     subtitle: str = ""
@@ -446,6 +463,7 @@ def _standing_conditions(
     imminent_on = _reset_imminent_enabled(snapshot, reset_imminent_alert_enabled)
     if now is not None:
         out.update(_expiring_conditions(snapshot, now=now))
+        out.update(_claude_login_expiring_conditions(snapshot, now=now))
         out.update(_expiring_quota_conditions(snapshot, now=now))
         if imminent_on:
             out.update(_imminent_unlock_conditions(snapshot, now=now))
@@ -453,11 +471,14 @@ def _standing_conditions(
         out.update(_spend_conditions(snapshot, threshold=threshold))
     if unpriced_min_tokens:
         out.update(_unpriced_conditions(snapshot, min_tokens=unpriced_min_tokens))
+    out.update(_claude_plan_expired_conditions(snapshot))
     out.update(_reset_usable_conditions(snapshot))
     if imminent_on:
         out.update(_codex_reset_credit_conditions(snapshot, now=now))
     out.update(_latched_session_conditions(snapshot))
     out.update(_fable_burn_conditions(snapshot))
+    out.update(_update_available_conditions(snapshot))
+    out.update(_capacity_conditions(snapshot))
 
     alert = getattr(snapshot, "alert", None)
     if isinstance(alert, (tuple, list)) and len(alert) >= 2:
@@ -675,6 +696,110 @@ def _expiring_conditions(snapshot: Any, *, now: float) -> dict[str, Event]:
             title=f"{vendor_label(VENDOR_CODEX)} {_display_name(row)}",
             subtitle=f"login expires {when}" if when else "login expires within a day",
             message="Log in again from the menu",
+        )
+    return out
+
+
+_CLAUDE_EXPIRY_BUCKET_SECONDS: Final[int] = 3600
+"""1-hour bucket for Claude pre-expiry dedup keys (absorbs minor clock jitter
+while staying distinct across subsequent re-login cycles)."""
+
+
+def _safe_alias(row: Any) -> str:
+    """Privacy-safe row label: never returns a raw email address."""
+    name = _display_name(row).strip()
+    if "@" in name:
+        name = name.split("@", 1)[0].strip()
+    return name or f"slot {getattr(row, 'slot', '?')}"
+
+
+def _expiry_bucket(epoch: float) -> str:
+    """Stable dedup bucket for a login expiry epoch, rounded to the nearest hour."""
+    return str(int(round(float(epoch) / _CLAUDE_EXPIRY_BUCKET_SECONDS)) * _CLAUDE_EXPIRY_BUCKET_SECONDS)
+
+
+def _format_hours_left(seconds: float) -> str:
+    """Human countdown for a <= 24h login-expiry alert (``12h``, ``45m``)."""
+    if seconds >= 3600.0:
+        return f"{max(1, int(round(seconds / 3600.0)))}h"
+    return f"{max(1, int(round(seconds / 60.0)))}m"
+
+
+def _claude_login_expiring_conditions(snapshot: Any, *, now: float) -> dict[str, Event]:
+    """``claude-login-expiring:<slot>:<expiry_bucket>`` — Claude login expiring
+    within :data:`NOTIFY_EXPIRING_SECONDS` (24 hours; upstream claude-swap #392).
+
+    Reads ``AccountRow.login_expires_at`` via ``getattr`` so builds without the
+    field emit nothing. Keyed on ``(slot, expiry_bucket)`` — never on the
+    countdown text — so a shrinking remaining time notifies once per login
+    expiry cycle and releases automatically once refreshed past 24h or expired.
+    """
+    out: dict[str, Event] = {}
+    kinds = getattr(snapshot, "account_note_kinds", None)
+    kinds_map = kinds if isinstance(kinds, Mapping) else {}
+    for key, row in _rows(snapshot).items():
+        if getattr(row, "vendor", "") != VENDOR_CLAUDE:
+            continue
+        raw_exp = getattr(row, "login_expires_at", None)
+        if raw_exp is None or isinstance(raw_exp, bool):
+            continue
+        expires_val: float | None = None
+        if isinstance(raw_exp, (int, float)):
+            val = float(raw_exp)
+            if math.isfinite(val):
+                expires_val = val
+        elif isinstance(raw_exp, str):
+            expires_val = _parse_iso_epoch(raw_exp)
+        if expires_val is None:
+            continue
+        left = expires_val - float(now)
+        if not 0.0 < left <= NOTIFY_EXPIRING_SECONDS:
+            continue
+        slot = getattr(row, "slot", "?")
+        # Skip if a dead-login sentinel is already active for this slot.
+        slot_sentinel = str(kinds_map.get(slot, kinds_map.get(str(slot), "")) or "").strip().lower()
+        if slot_sentinel in ("re-login needed", "relogin"):
+            continue
+        alias = _safe_alias(row)
+        countdown = _format_hours_left(left)
+        bucket = _expiry_bucket(expires_val)
+        ledger_key = f"claude-login-expiring:{slot}:{bucket}"
+        out[ledger_key] = Event(
+            key=ledger_key,
+            kind="expiring",
+            severity=SEVERITY_WARN,
+            scope=key,
+            title=f"{vendor_label(VENDOR_CLAUDE)} #{slot} ({alias})",
+            subtitle=f"login expires in {countdown}",
+            message="Run `bswap add` to refresh before lockout",
+        )
+    return out
+
+
+def _claude_plan_expired_conditions(snapshot: Any) -> dict[str, Event]:
+    """``claude-plan-expired:<slot>`` — Claude seat with a lapsed subscription
+    (``AccountRow.plan_expired``; upstream claude-swap #499).
+
+    Deduped once per slot while lapsed; released when ``plan_expired`` returns
+    to False (subscription renewed). Never includes raw email addresses.
+    """
+    out: dict[str, Event] = {}
+    for key, row in _rows(snapshot).items():
+        if getattr(row, "vendor", "") != VENDOR_CLAUDE:
+            continue
+        if not bool(getattr(row, "plan_expired", False)):
+            continue
+        slot = getattr(row, "slot", "?")
+        alias = _safe_alias(row)
+        ledger_key = f"claude-plan-expired:{slot}"
+        out[ledger_key] = Event(
+            key=ledger_key,
+            kind="plan-expired",
+            severity=SEVERITY_WARN,
+            scope=key,
+            title=f"{vendor_label(VENDOR_CLAUDE)} #{slot} ({alias})",
+            subtitle="subscription lapsed",
+            message="Plan expired — renew subscription or remove slot from rotation",
         )
     return out
 
@@ -1223,6 +1348,225 @@ def _fable_burn_conditions(
     return out
 
 
+def _update_available_conditions(snapshot: Any) -> dict[str, Event]:
+    """``update:<ver>`` / ``update:runtime:<ver>`` — a newer Belkins Usage Panel release.
+
+    Reads ``snapshot.update_info`` defensively via ``getattr``. Skips mock
+    preview objects (``is_mock=True``) so previewing the UI banner never spams
+    real macOS Notification Center or Telegram.
+    """
+    out: dict[str, Event] = {}
+    info = getattr(snapshot, "update_info", None)
+    if info is None or not bool(getattr(info, "update_available", False)):
+        return out
+    if bool(getattr(info, "is_mock", False)):
+        return out
+    brand = str(getattr(info, "brand", "") or APP_BRAND).strip() or APP_BRAND
+    panel_avail = bool(getattr(info, "panel_update_available", False))
+    target_ver = str(getattr(info, "latest_version", "") or "").strip().lstrip("vV")
+    eng_avail = bool(getattr(info, "engine_update_available", False))
+    eng_ver = str(getattr(info, "engine_latest_version", "") or "").strip().lstrip("vV")
+    if panel_avail and target_ver:
+        ledger_key = f"update:{target_ver}"
+        title = f"{brand} v{target_ver} ready"
+    elif eng_avail and eng_ver:
+        ledger_key = f"update:runtime:{eng_ver}"
+        title = f"{brand} runtime v{eng_ver} ready"
+    elif target_ver:
+        ledger_key = f"update:{target_ver}"
+        title = f"{brand} v{target_ver} ready"
+    else:
+        return out
+    out[ledger_key] = Event(
+        key=ledger_key,
+        kind="update",
+        severity=SEVERITY_INFO,
+        scope=SCOPE_UPDATE,
+        title=title,
+        subtitle="New version available",
+        message=f"Run bswap update or click Update in {APP_BRAND}",
+    )
+    return out
+
+
+_RUNAWAY_WORDS: Final[Mapping[str, str]] = {
+    "fast": "grew fast and is still running",
+    "stuck": "detached and burning CPU",
+    "slow": "growing for hours",
+}
+
+
+def _capacity_settings(snapshot: Any) -> Mapping[str, Any]:
+    settings = getattr(snapshot, "settings", None)
+    return settings if isinstance(settings, Mapping) else SETTINGS_DEFAULTS
+
+
+def _capacity_on(settings: Mapping[str, Any], key: str) -> bool:
+    return bool(settings.get(key, SETTINGS_DEFAULTS[key]))
+
+
+def _capacity_conditions(snapshot: Any) -> dict[str, Event]:
+    """Capacity's standing conditions (SPEC-CAPACITY 4.11, 4.12), by stable machine key.
+
+    * ``capacity:critical`` (crit) while the state is critical;
+    * ``capacity:runaway:<pid>:<start_us>`` per runaway: the pid AND its start
+      time, because a pid alone is not an identity (trap 2.2) and a reused pid
+      must not inherit a "seen" mark;
+    * ``capacity:self`` while the panel is over its own cap (SPEC 4.9);
+    * ``capacity:big:<pid>:<start_us>`` per leftover that asks for attention
+      (``capacity.LEFTOVER_ATTENTION``) and holds 1 GB or more (SPEC 12.8);
+    * ``capacity:state:<state>`` for ``few_left``, ``swapping``, ``heat`` and
+      ``cpu``, only with ``capacity_notify_soft_states`` on.
+
+    The ledger turns "while" into "on entering": a state that holds for six
+    hours is one notification (trap 2.10). The engine's own windows (raised
+    after a minute, cleared after two) are what keep a flapping reading from
+    becoming a stream of them; this function adds none, so the two cannot
+    disagree.
+
+    Nothing is raised from a pass that failed (``ok`` False): its figures are
+    absent or old. Everything is gated on ``capacity_enabled`` and
+    ``capacity_notifications_enabled``. The wording uses the snapshot's own
+    reason sentence, labels and sizes (``capacity.fmt_size``): no argv and no
+    path can reach a notification, because none reaches the snapshot.
+    """
+    out: dict[str, Event] = {}
+    cap = getattr(snapshot, "capacity", None)
+    if cap is None or not bool(getattr(cap, "ok", False)):
+        return out
+    settings = _capacity_settings(snapshot)
+    if not _capacity_on(settings, "capacity_enabled") or not _capacity_on(
+        settings, "capacity_notifications_enabled"
+    ):
+        return out
+    from .capacity import (  # noqa: PLC0415 - one module, one format
+        LEFTOVER_ATTENTION,
+        STATE_CRITICAL,
+        STATE_WORDS,
+        fmt_size,
+    )
+
+    machine = getattr(cap, "machine", None)
+    reason = str(getattr(cap, "reason", "") or "").strip()
+    states = tuple(getattr(cap, "states", ()) or ())
+    state = str(getattr(cap, "state", "") or "")
+    if state and state not in states:
+        states = (state,) + states
+
+    def holder() -> str:
+        groups = list(getattr(cap, "tools", ()) or ()) + list(getattr(cap, "other_apps", ()) or ())
+        groups += [
+            _Holder(str(getattr(s, "name", "") or "a session"), int(getattr(s, "footprint", 0) or 0))
+            for s in (getattr(cap, "sessions", ()) or ())
+        ]
+        if not groups:
+            return ""
+        top = max(groups, key=lambda g: int(getattr(g, "footprint", 0) or 0))
+        label = str(getattr(top, "label", "") or "")[:48]
+        return f"largest holder: {label} {fmt_size(int(getattr(top, 'footprint', 0) or 0))}" if label else ""
+
+    if STATE_CRITICAL in states:
+        swap = int(getattr(machine, "swap_used", 0) or 0) if machine is not None else 0
+        out["capacity:critical"] = Event(
+            key="capacity:critical",
+            kind="capacity",
+            severity=SEVERITY_CRIT,
+            scope=SCOPE_CAPACITY,
+            title=f"{APP_TITLE} · memory critical",
+            subtitle=reason or f"macOS reports critical memory pressure, {fmt_size(swap)} in swap",
+            message=holder(),
+        )
+    for runaway in getattr(cap, "runaways", ()) or ():
+        try:
+            pid, start_us = int(runaway.pid), int(runaway.start_us)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        key = f"capacity:runaway:{pid}:{start_us}"
+        label = str(getattr(runaway, "label", "") or "a process")[:48]
+        owner = str(getattr(runaway, "owner", "") or "")[:48]
+        rule = str(getattr(runaway, "rule", "") or "")
+        growth = float(getattr(runaway, "growth_mb_min", 0.0) or 0.0)
+        cpu = float(getattr(runaway, "cpu_pct", 0.0) or 0.0)
+        detail = [_RUNAWAY_WORDS.get(rule, "runaway")]
+        if growth > 0:
+            detail.append(f"{growth:.0f} MB/min")
+        if cpu >= 1:
+            detail.append(f"{cpu:.0f}% CPU")
+        out[key] = Event(
+            key=key,
+            kind="capacity",
+            severity=SEVERITY_WARN,
+            scope=SCOPE_CAPACITY,
+            title=f"{APP_TITLE} · runaway process",
+            subtitle=f"{label}{f' ({owner})' if owner else ''} at {fmt_size(int(getattr(runaway, 'footprint', 0) or 0))}",
+            message=", ".join(detail),
+        )
+    if bool(getattr(cap, "self_over_cap", False)):
+        try:
+            cap_mb = int(settings.get("capacity_self_cap_mb", SETTINGS_DEFAULTS["capacity_self_cap_mb"]))
+        except (TypeError, ValueError):
+            cap_mb = int(SETTINGS_DEFAULTS["capacity_self_cap_mb"])
+        out["capacity:self"] = Event(
+            key="capacity:self",
+            kind="capacity",
+            severity=SEVERITY_WARN,
+            scope=SCOPE_CAPACITY,
+            title=f"{APP_TITLE} · over its memory cap",
+            subtitle=f"this panel holds {fmt_size(int(getattr(cap, 'self_footprint', 0) or 0))}, cap {cap_mb} MB",
+            message="it restarts itself to give the memory back; if it cannot, its menu says why",
+        )
+    for left in getattr(cap, "leftovers", ()) or ():
+        # SPEC-CAPACITY 12.8: a leftover that asks for attention and holds a
+        # gigabyte or more, once per identity (pid AND start time, trap 2.2).
+        # A listed one only ever appears in the full list; a small one is not
+        # worth an interruption. Label, size and evidence only (trap 2.9).
+        try:
+            pid, start_us = int(left.pid), int(left.start_us)
+            footprint = int(getattr(left, "footprint", 0) or 0)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        # ``heavy`` is the engine's own 1 GB line, held at 90% once reached: the bare floor
+        # here let a tree swinging around it drop out of the condition, be released by the
+        # ledger a minute later, and notify again on the next swing.
+        if str(getattr(left, "klass", "") or "") not in LEFTOVER_ATTENTION or not bool(getattr(left, "heavy", False)):
+            continue
+        key = f"capacity:big:{pid}:{start_us}"
+        label = str(getattr(left, "label", "") or "a process")[:48]
+        evidence = str(getattr(left, "evidence", "") or "")[:64]
+        out[key] = Event(
+            key=key,
+            kind="capacity",
+            severity=SEVERITY_WARN,
+            scope=SCOPE_CAPACITY,
+            title=f"{APP_TITLE} · left behind",
+            subtitle=f"{label} holds {fmt_size(footprint)}",
+            message=f"{evidence + '; ' if evidence else ''}the menu can stop it",
+        )
+    if _capacity_on(settings, "capacity_notify_soft_states"):
+        for soft in _CAPACITY_SOFT_STATES:
+            if soft not in states:
+                continue
+            key = f"capacity:state:{soft}"
+            out[key] = Event(
+                key=key,
+                kind="capacity",
+                severity=SEVERITY_WARN,
+                scope=SCOPE_CAPACITY,
+                title=f"{APP_TITLE} · {STATE_WORDS.get(soft, soft)}",
+                subtitle=reason,
+                message=holder() if soft in ("few_left", "swapping") else "",
+            )
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class _Holder:
+    """A session seen as a holder: its name as the label, its tree's footprint."""
+
+    label: str
+    footprint: int
+
+
 def rearms(key: str) -> bool:
     """Whether a held *key* is sent again after :data:`ATTENTION_REARM_SECONDS`.
 
@@ -1364,6 +1708,15 @@ def observed_scopes(snapshot: Any) -> set[str]:
         fleet_notes = getattr(snapshot, "fleet_notes", ()) or ()
         if not any("fleet unreadable" in str(note) for note in fleet_notes):
             scopes.add(SCOPE_FLEET)
+    upd_info = getattr(snapshot, "update_info", None)
+    if upd_info is not None and not bool(getattr(upd_info, "is_mock", False)):
+        scopes.add(SCOPE_UPDATE)
+    # Only a capacity pass that READ something speaks for capacity. No
+    # snapshot field (off, or not sampled yet) or ok=False (the table could not
+    # be read) holds every capacity key rather than releasing it.
+    cap = getattr(snapshot, "capacity", None) if snapshot is not None else None
+    if cap is not None and bool(getattr(cap, "ok", False)):
+        scopes.add(SCOPE_CAPACITY)
     return scopes
 
 
@@ -1559,15 +1912,32 @@ def load_telegram_credentials(
     """
     target = Path(path)
     try:
-        info = target.stat()
+        info = target.lstat()
     except FileNotFoundError:
         return None, f"no {target.name}"
     except OSError as exc:
         return None, f"cannot stat {target.name}: {type(exc).__name__}"
+    if stat.S_ISLNK(info.st_mode):
+        return None, f"{target.name} is a symlink; refusing credentials"
+    if not stat.S_ISREG(info.st_mode):
+        return None, f"{target.name} is not a regular file"
     if stat.S_IMODE(info.st_mode) & 0o077:
         return None, f"{target.name} is group/world readable; chmod 600 it"
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        fd = os.open(str(target), open_flags)
+        try:
+            finfo = os.fstat(fd)
+            if not stat.S_ISREG(finfo.st_mode):
+                return None, f"{target.name} is not a regular file"
+            if stat.S_IMODE(finfo.st_mode) & 0o077:
+                return None, f"{target.name} is group/world readable; chmod 600 it"
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                fd = -1
+                raw = json.loads(handle.read())
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         return None, f"{target.name} is not readable JSON ({type(exc).__name__})"
     if not isinstance(raw, Mapping):
@@ -1586,6 +1956,94 @@ def load_telegram_credentials(
 # ---------------------------------------------------------------------------
 # Senders
 # ---------------------------------------------------------------------------
+
+
+_REAL_SUBPROCESS = subprocess
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+_SPAWN_PASS_THROUGH = frozenset(
+    {
+        "close_fds",
+        "cwd",
+        "executable",
+        "extra_groups",
+        "group",
+        "pass_fds",
+        "preexec_fn",
+        "process_group",
+        "shell",
+        "start_new_session",
+        "umask",
+        "user",
+    }
+)
+
+
+def _inheritable_fds_above_stdio() -> bool:
+    """Return True if any FD above stdio (0..2) is inheritable (or unreadable)."""
+    try:
+        names = os.listdir("/dev/fd")
+    except OSError:
+        return True
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd <= 2:
+            continue
+        try:
+            if os.get_inheritable(fd):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_spawn_executable(name: Any, env: Any = None) -> str | None:
+    if not isinstance(name, str) or not name:
+        return None
+    if os.path.dirname(name):
+        return name
+    found = shutil.which(name, path=os.pathsep.join(os.get_exec_path(env)))
+    return None if found is None else os.path.abspath(found)
+
+
+def _stdlib_spawn_run(cmd: Sequence[str], *, _runner: Any = None, **kwargs: Any) -> Any:
+    """Stdlib Darwin fork-free ``posix_spawn`` fallback for ``subprocess.run``."""
+    runner = subprocess.run if _runner is None else _runner
+    if (
+        sys.platform == "darwin"
+        and isinstance(cmd, (list, tuple))
+        and bool(cmd)
+        and not (_SPAWN_PASS_THROUGH & kwargs.keys())
+    ):
+        executable = _resolve_spawn_executable(cmd[0], kwargs.get("env"))
+        if executable is not None and not _inheritable_fds_above_stdio():
+            return runner([executable, *cmd[1:]], close_fds=False, **kwargs)
+    return runner(cmd, **kwargs)
+
+
+def _spawn_run(cmd: Sequence[str], **kwargs: Any) -> Any:
+    """Fork-free macOS ``subprocess.run`` wrapper (upstream claude-swap #518).
+
+    Preserves test monkeypatches on ``notify.subprocess`` or ``subprocess.run``;
+    otherwise prefers ``claude_swap.spawn.run`` when importable and falls back
+    to CPython's Darwin ``posix_spawn`` path.
+    """
+    if subprocess is not _REAL_SUBPROCESS or getattr(subprocess, "run", None) is not _REAL_SUBPROCESS_RUN:
+        return subprocess.run(cmd, **kwargs)
+    try:
+        cswap_spawn = importlib.import_module("claude_swap.spawn")
+        cswap_run = getattr(cswap_spawn, "run", None)
+    except Exception:
+        cswap_run = None
+    if callable(cswap_run):
+        try:
+            return cswap_run(cmd, **kwargs)
+        except TypeError:
+            pass
+    return _stdlib_spawn_run(cmd, **kwargs)
 
 
 class MacSender:
@@ -1630,18 +2088,41 @@ class MacSender:
     def _try_osascript(self, event: Event) -> bool:
         runner = self._runner
         if runner is None:
-            import subprocess  # noqa: PLC0415 - only on the fallback path
-
             def runner(argv: Sequence[str]) -> Any:  # type: ignore[misc]
-                return subprocess.run(list(argv), check=True, capture_output=True, timeout=10)
+                return _spawn_run(list(argv), check=True, capture_output=True, timeout=10)
 
-        body = event.message or event.subtitle
-        subtitle = event.subtitle if event.message else ""
-        script = f"display notification {json.dumps(body)} with title {json.dumps(event.title)}"
+        body = str(event.message or event.subtitle)
+        title = str(event.title)
+        subtitle = str(event.subtitle) if event.message else ""
         if subtitle:
-            script += f" subtitle {json.dumps(subtitle)}"
+            argv = [
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)",
+                "-e",
+                "end run",
+                "--",
+                body,
+                title,
+                subtitle,
+            ]
+        else:
+            argv = [
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv)",
+                "-e",
+                "end run",
+                "--",
+                body,
+                title,
+            ]
         try:
-            runner(["osascript", "-e", script])
+            runner(argv)
         except Exception as exc:
             self._log(f"notify: osascript failed ({type(exc).__name__})")
             return False
@@ -1891,7 +2372,7 @@ class Notifier:
             return self._telegram_sender
         sig: tuple[int, int, int] | None = None
         try:
-            st = self._credentials_path.stat()
+            st = self._credentials_path.lstat()
             sig = (int(st.st_mtime_ns), int(st.st_size), int(stat.S_IMODE(st.st_mode)))
         except OSError:
             sig = None
@@ -1948,7 +2429,7 @@ class Notifier:
         if cost is not None and not getattr(cost, "is_partial", True):
             today_usd = float(getattr(getattr(cost, "today", None), "usd", 0.0) or 0.0)
             parts.append(f"Today {format_usd(today_usd)}")
-        return " | ".join(parts) if parts else "Usage Bar running (no active snapshot yet)"
+        return " | ".join(parts) if parts else f"{APP_BRAND} running (no active snapshot yet)"
 
     def poll_telegram_commands(
         self,

@@ -108,6 +108,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -601,18 +602,58 @@ class CodexQuota:
             return None
         primary = rate_limits.get("primary")
         secondary = rate_limits.get("secondary")
-        fh_pct: Pct | None = None
-        fh_resets: float | None = None
-        if isinstance(secondary, Mapping):
-            sec_win = secondary.get("window_minutes")
-            if isinstance(sec_win, (int, float)) and not isinstance(sec_win, bool) and int(sec_win) == 300:
-                fh_pct = _to_pct(secondary.get("used_percent"))
-                sec_res = secondary.get("resets_at")
-                if isinstance(sec_res, (int, float)) and not isinstance(sec_res, bool):
-                    fh_resets = float(sec_res)
         plan = rate_limits.get("plan_type")
         plan = plan if isinstance(plan, str) and plan else None
-        if not isinstance(primary, Mapping):
+
+        def _win_mins(bucket: Any) -> int | None:
+            if not isinstance(bucket, Mapping):
+                return None
+            w = bucket.get("window_minutes")
+            if isinstance(w, (int, float)) and not isinstance(w, bool):
+                return int(w)
+            return None
+
+        def _reset_ts(bucket: Any) -> float | None:
+            if not isinstance(bucket, Mapping):
+                return None
+            r = bucket.get("resets_at")
+            if isinstance(r, (int, float)) and not isinstance(r, bool):
+                return float(r)
+            return None
+
+        # Classify primary/secondary by window_minutes (<= 600 -> 5h, >= 1440 -> 7d/main)
+        # with positional fallback so swapped plans (primary=300m, secondary=10080m)
+        # never drop the weekly window while preserving legacy positional behaviour.
+        main_bucket: Mapping[str, Any] | None = None
+        fh_bucket: Mapping[str, Any] | None = None
+        if isinstance(primary, Mapping) and isinstance(secondary, Mapping):
+            p_win = _win_mins(primary)
+            s_win = _win_mins(secondary)
+            if p_win is not None and p_win <= 600 and s_win is not None and s_win >= 1440:
+                fh_bucket = primary
+                main_bucket = secondary
+            else:
+                main_bucket = primary
+                if s_win is not None and s_win <= 600:
+                    fh_bucket = secondary
+        elif isinstance(primary, Mapping):
+            p_win = _win_mins(primary)
+            if p_win is not None and p_win <= 600:
+                fh_bucket = primary
+            else:
+                main_bucket = primary
+        elif isinstance(secondary, Mapping):
+            s_win = _win_mins(secondary)
+            if s_win is not None and s_win <= 600:
+                fh_bucket = secondary
+            elif s_win is not None and s_win >= 1440:
+                main_bucket = secondary
+
+        fh_pct: Pct | None = (
+            _to_pct(fh_bucket.get("used_percent")) if fh_bucket is not None else None
+        )
+        fh_resets: float | None = _reset_ts(fh_bucket) if fh_bucket is not None else None
+        if main_bucket is None:
             if plan is None and fh_pct is None:
                 return None
             return cls(
@@ -621,20 +662,10 @@ class CodexQuota:
                 five_hour_pct=fh_pct,
                 five_hour_resets_at=fh_resets,
             )
-        window = primary.get("window_minutes")
-        resets = primary.get("resets_at")
         return cls(
-            used_percent=_to_pct(primary.get("used_percent")),
-            window_minutes=(
-                int(window)
-                if isinstance(window, (int, float)) and not isinstance(window, bool)
-                else None
-            ),
-            resets_at=(
-                float(resets)
-                if isinstance(resets, (int, float)) and not isinstance(resets, bool)
-                else None
-            ),
+            used_percent=_to_pct(main_bucket.get("used_percent")),
+            window_minutes=_win_mins(main_bucket),
+            resets_at=_reset_ts(main_bucket),
             plan_type=plan,
             observed_at=observed_at,
             five_hour_pct=fh_pct,
@@ -1199,22 +1230,25 @@ class CodexIndexer:
         tmp and propagates, like ``rollup._atomic_write_json``.
         """
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        tmp = f"{path}.tmp.{os.getpid()}"
+        parent = os.path.dirname(path) or "."
+        base = os.path.basename(path)
+        tmp: str | None = None
         try:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, data)
-            finally:
-                os.close(fd)
+            os.makedirs(parent, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
             return True
         except BaseException as exc:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
             if isinstance(exc, OSError):
                 return False
             raise
@@ -1921,6 +1955,23 @@ class CodexIndexer:
                     if replacement != stale:
                         self._states[gone] = replacement
                         self._states_dirty = True
+                # Port aged-out live-entry pruning from indexer.py so
+                # codex_scan_state.json stays bounded across months as old
+                # rollouts remain under ~/.codex/sessions.
+                for aged in [
+                    p
+                    for p, st_val in self._states.items()
+                    if p in seen_paths and st_val.mtime < window_start_epoch
+                ]:
+                    st_val = self._states[aged]
+                    if _windowed_ledger(st_val.ledger, since=window_start_key):
+                        continue
+                    if legacy_day_for_vanished(st_val, window_start=window_start_key) is not None:
+                        continue
+                    if self._attribution is not None:
+                        self._attribution.forget_path(aged)
+                    del self._states[aged]
+                    self._states_dirty = True
             if not self._complete:
                 self._complete = True
                 self._files_done = self._files_total

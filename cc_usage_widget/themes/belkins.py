@@ -1,32 +1,33 @@
-"""The ``belkins`` menu theme — Belkins AI Companion, Boss Raid Arena & 12-Item Poké Mart.
+"""The ``belkins`` menu theme — Belkins AI Companion, Boss Raid Arena & 12-Item Spark Vault.
 
-Custom flagship theme for Belkins Usage Bar (`bswap` / `belkins`), inspired by
+Custom flagship theme for Belkins Usage Panel (`bswap` / `belkins`), inspired by
 PokeTokenBar. Replaces all ``cswap`` references with ``bswap`` and organizes the
-dropdown into 5 clean, in-place tabs (`⚡ Party`, `Claude`, `Codex`, `🐾 Dex`,
-`🛒 Mart`):
+dropdown into 8 clean, in-place tabs (`Hub`, `Mac`, `Claude`, `Codex`, `AGY`, `Evo`,
+`Vault`, `Settings`; the Mac tab is the control room of SPEC-CAPACITY 13.5):
 
 1. **Belkins Companion Hero Card**: Live 14x14 pixel-art evolving AI companion
    (8 stages: Sparkbit -> Outreachik -> Pipelinex -> Contexton -> Belkinosaur
    -> Chronoflare -> Belkins Prime -> Omega Belkion), dynamic pad/XP themes,
    Shiny palette, Plasma Blade, Mini-Drone sidekick, ATK power, and SparkCoins.
-2. **⚡ Party Tab (Default)**: Clean command center showing active Claude and
-   Codex champions first, plus a smart grouped Needs-Attention summary card.
+2. **Hub Tab (Default)**: Clean command center showing active Claude and Codex
+   champions first, Antigravity & Gemini 4 strip, Reset Radar, and Telemetry.
 3. **Claude & Codex Tabs**: Dedicated fleet cards with spacious Party Stamina
-   rows for one-click account switching via ``bswap``.
-4. **🐾 Dex Tab**: Interactive **⚔️ Boss Raid Arena** (click to strike Raid
-   Bosses for SparkCoins & XP!) + sub-tabs for the **8-Stage Pokedex** (click
-   any unlocked stage to morph your Companion!) and **10 Trophy Badges**.
-5. **🛒 Mart Tab**: 12-item Belkins Poké Mart with **`⚔️ Gear & Lab`** (Context
-   Berry, repeatable Rare Token Candy, Deal Shades, Plasma Blade, Sovereign
-   Crown, Shiny Chroma Core) and **`🎨 Skins & Pets`** (Solar/Emerald/Nebula
-   Pads, Cyber Halo, Mini-Drone Sidekick, Cyber Arcade UI Skin).
+   rows for one-click account switching and per-account re-login via ``bswap``.
+4. **AGY Tab**: Live Antigravity & Gemini 4 availability matrix and quota buckets.
+5. **Evo Tab**: Interactive **Boss Raid Arena** (click to strike Raid Bosses for
+   SparkCoins & XP!) + sub-tabs for the **8-Stage Pokedex** and **14 Trophies**.
+6. **Vault Tab**: 12-item Belkins Spark Vault (`Relics & Lab` & `Skins & Bots`).
+7. **Settings Tab**: Compact 2-sub-tab Control Center (`Display` & `Engine & Updates`).
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import inspect
 import math
 import re
 import time
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from ..belkins_game import (
@@ -43,29 +44,38 @@ from ..belkins_game import (
     toggle_or_buy_shop_item,
 )
 from ..card_base import W, Block, Pen, register_role
-from ..contracts import format_pct, format_tokens, format_usd
+from ..contracts import APP_BRAND, WIDGET_VERSION, format_pct, format_tokens, format_usd
 from . import ThemeActions
 
 TABS: tuple[tuple[str, str], ...] = (
     ("party", "Hub"),
+    ("mac", "Mac"),
     ("claude", "Claude"),
     ("codex", "Codex"),
+    ("antigravity", "AGY"),
     ("dex", "Evo"),
     ("shop", "Vault"),
     ("config", "Settings"),
 )
+# SPEC-CAPACITY 13.5: every label keeps its measured need (icon and padding included,
+# .research/probes/mac-tab-budget.txt) plus at least 2 pt; the eight add up to the 336 pt bar.
+_TAB_WIDTHS: tuple[float, ...] = (36.0, 36.0, 50.0, 46.0, 37.0, 33.0, 41.0, 57.0)
 _TAB_ICONS: dict[str, str] = {
     "party": "square.grid.2x2.fill",
+    "mac": "memorychip",
     "claude": "sparkles",
     "codex": "terminal.fill",
+    "antigravity": "atom",
     "dex": "trophy.fill",
     "shop": "shield.lefthalf.filled",
     "config": "gearshape.fill",
 }
 _TAB_ACCENTS: dict[str, str] = {
     "party": "belkins_flame_rule",
+    "mac": "belkins_cmm_aqua",
     "claude": "belkins_claude_rule",
     "codex": "belkins_codex_rule",
+    "antigravity": "belkins_agy_rule",
     "dex": "belkins_gold_rule",
     "shop": "belkins_purple_rule",
     "config": "belkins_codex_rule",
@@ -73,13 +83,18 @@ _TAB_ACCENTS: dict[str, str] = {
 _ACTIVE_TAB: str = "party"
 _DEX_SUBTAB: str = "pokedex"     # "pokedex" | "trophies"
 _SHOP_SUBTAB: str = "gear"       # "gear" | "style"
+_AGY_SUBTAB: str = "gemini"      # "gemini" | "all"
+_CFG_SUBTAB: str = "display"     # "display" | "engine"
+_MAC_SUBTAB: str = "sessions"    # "sessions" | "worktrees" (SPEC-CAPACITY 14.8)
 _RESET_RADAR_EXPANDED: bool = False
 _LAST_SHOP_NOTE: str = ""
 _LAST_BOSS_NOTE: str = ""
 _LAST_CFG_NOTE: str = ""
+_LAST_AGY_NOTE: str = ""
 _LIVE_SETTINGS: dict[str, Any] = {}
 _LIVE_AUTOSWITCH: bool = True
 _LIVE_AUTOSWITCH_THRESHOLD: float = 85.0
+_LIVE_AUTOSWITCH_STRATEGY: str = "best"
 _HUB_VIEWS: tuple[str, ...] = ("luxury", "detailed", "bento", "cleanmymac")
 
 
@@ -118,9 +133,21 @@ def get_active_tab() -> str:
 
 
 def set_active_tab(tab_id: str) -> None:
-    global _ACTIVE_TAB
+    global _ACTIVE_TAB, _LAST_CFG_NOTE
     if any(t[0] == tab_id for t in TABS):
+        if tab_id != _ACTIVE_TAB:
+            _LAST_CFG_NOTE = ""
         _ACTIVE_TAB = tab_id
+
+
+def get_cfg_subtab() -> str:
+    return _CFG_SUBTAB
+
+
+def set_cfg_subtab(sub: str) -> None:
+    global _CFG_SUBTAB
+    if sub in ("display", "engine"):
+        _CFG_SUBTAB = sub
 
 
 def set_dex_subtab(sub: str) -> None:
@@ -133,6 +160,36 @@ def set_shop_subtab(sub: str) -> None:
     global _SHOP_SUBTAB
     if sub in ("gear", "style"):
         _SHOP_SUBTAB = sub
+
+
+def get_agy_subtab() -> str:
+    return _AGY_SUBTAB
+
+
+def set_agy_subtab(sub: str) -> None:
+    global _AGY_SUBTAB
+    if sub in ("gemini", "all"):
+        _AGY_SUBTAB = sub
+
+
+def get_mac_subtab() -> str:
+    return _MAC_SUBTAB
+
+
+def set_mac_subtab(sub: str) -> None:
+    global _MAC_SUBTAB
+    if sub in ("sessions", "worktrees"):
+        _MAC_SUBTAB = sub
+
+
+def _tab_bounds() -> list[tuple[str, str, float, float]]:
+    """Cumulative ``(tab_id, label, x0, x1)`` spans across the 336pt weighted tab bar."""
+    bounds: list[tuple[str, str, float, float]] = []
+    cur_x = CARD_X
+    for (tab_id, label), seg_w in zip(TABS, _TAB_WIDTHS):
+        bounds.append((tab_id, label, cur_x, cur_x + seg_w))
+        cur_x += seg_w
+    return bounds
 
 
 def _fmt_compact_coins(n: int) -> str:
@@ -198,10 +255,10 @@ F: dict[str, tuple[float, str, bool, bool, bool]] = {
 _WHITE = (255, 255, 255)
 _ROLES: tuple[tuple[str, tuple, tuple, Any], ...] = (
     ("belkins_cmm_canvas", (245, 246, 250, 0.97), (15, 18, 27, 0.96), None),
-    ("belkins_cmm_aqua", (12, 158, 126), (74, 242, 198), _WHITE),
+    ("belkins_cmm_aqua", (8, 114, 90), (74, 242, 198), _WHITE),
     ("belkins_cmm_icon", (100, 110, 132), (168, 178, 206), _WHITE),
-    ("belkins_cmm_sub", (96, 106, 128), (176, 186, 210), _WHITE),
-    ("belkins_cmm_coral", (226, 68, 52), (255, 116, 96), _WHITE),
+    ("belkins_cmm_sub", (84, 93, 114), (176, 186, 210), _WHITE),
+    ("belkins_cmm_coral", (188, 42, 32), (255, 116, 96), _WHITE),
     ("belkins_card", (255, 255, 255, 0.94), (255, 255, 255, 0.06), None),
     ("belkins_card_edge", (0, 0, 0, 0.06), (255, 255, 255, 0.11), None),
     ("belkins_tile_claude", (255, 255, 255, 0.94), (255, 255, 255, 0.06), None),
@@ -221,6 +278,10 @@ _ROLES: tuple[tuple[str, tuple, tuple, Any], ...] = (
     ("belkins_flame_rule", (242, 82, 34), (255, 102, 51), _WHITE),
     ("belkins_claude_rule", (217, 119, 87), (235, 138, 104), _WHITE),
     ("belkins_codex_rule", (16, 163, 127), (52, 211, 153), _WHITE),
+    ("belkins_agy_rule", (59, 130, 246), (96, 165, 250), _WHITE),
+    ("belkins_agy_pill", (59, 130, 246, 0.14), (96, 165, 250, 0.22), (255, 255, 255, 0.22)),
+    ("belkins_agy_text", (29, 78, 216), (147, 197, 253), _WHITE),
+    ("belkins_tile_agy", (245, 249, 255, 0.94), (30, 58, 138, 0.18), None),
     ("belkins_attn_rule", (255, 149, 0), (255, 159, 10), _WHITE),
     ("belkins_sprite_pad", (22, 24, 34, 0.82), (14, 16, 24, 0.62), None),
     ("belkins_sprite_edge", (242, 82, 34, 0.50), (255, 114, 62, 0.50), None),
@@ -233,7 +294,7 @@ _ROLES: tuple[tuple[str, tuple, tuple, Any], ...] = (
     ("belkins_boss_pad", (40, 14, 20, 0.82), (28, 10, 15, 0.62), None),
     ("belkins_boss_edge", (239, 68, 68, 0.70), (248, 113, 113, 0.75), None),
     ("belkins_gold_rule", (217, 155, 12), (250, 204, 21), _WHITE),
-    ("belkins_gold_text", (170, 112, 0), (250, 204, 21), _WHITE),
+    ("belkins_gold_text", (134, 82, 0), (250, 204, 21), _WHITE),
     ("belkins_gold_pill", (250, 190, 25, 0.16), (250, 204, 21, 0.20), (255, 255, 255, 0.22)),
     ("belkins_purple_rule", (147, 51, 234), (192, 132, 252), _WHITE),
     ("belkins_purple_text", (126, 34, 206), (216, 180, 254), _WHITE),
@@ -242,7 +303,7 @@ _ROLES: tuple[tuple[str, tuple, tuple, Any], ...] = (
     ("belkins_tab_active", (242, 82, 34, 0.16), (255, 102, 51, 0.28), None),
     ("belkins_tab_active_glass", (255, 255, 255, 0.88), (255, 255, 255, 0.15), None),
     ("belkins_tab_active_edge", (0, 0, 0, 0.12), (255, 255, 255, 0.30), None),
-    ("belkins_tab_active_fill", (242, 82, 34), (245, 92, 42), _WHITE),
+    ("belkins_tab_active_fill", (242, 82, 34), (196, 56, 12), _WHITE),
     ("belkins_tab_active_text", (20, 22, 28), (255, 255, 255), _WHITE),
     ("belkins_tab_inactive_text", (65, 70, 82, 0.90), (215, 222, 235, 0.82), _WHITE),
     ("belkins_subtab_bg", (0, 0, 0, 0.045), (255, 255, 255, 0.06), None),
@@ -253,11 +314,11 @@ _ROLES: tuple[tuple[str, tuple, tuple, Any], ...] = (
     ("belkins_xp_emerald", (16, 185, 129), (52, 211, 153), _WHITE),
     ("belkins_xp_nebula", (168, 85, 247), (192, 132, 252), _WHITE),
     ("belkins_xp_track", (0, 0, 0, 0.10), (255, 255, 255, 0.14), (255, 255, 255, 0.28)),
-    ("belkins_flame_text", (208, 62, 18), (255, 126, 74), _WHITE),
-    ("belkins_flame_pill", (242, 82, 34, 0.14), (255, 108, 58, 0.20), (255, 255, 255, 0.22)),
-    ("belkins_good_pill", (40, 167, 69, 0.14), (48, 209, 88, 0.18), (255, 255, 255, 0.22)),
-    ("belkins_warn_pill", (255, 149, 0, 0.14), (255, 159, 10, 0.20), (255, 255, 255, 0.22)),
-    ("belkins_crit_pill", (255, 59, 48, 0.14), (255, 69, 58, 0.20), (255, 255, 255, 0.22)),
+    ("belkins_flame_text", (182, 48, 8), (255, 138, 88), _WHITE),
+    ("belkins_flame_pill", (255, 243, 238), (255, 108, 58, 0.20), (255, 255, 255, 0.22)),
+    ("belkins_good_pill", (238, 252, 242), (48, 209, 88, 0.18), (255, 255, 255, 0.22)),
+    ("belkins_warn_pill", (255, 254, 245), (255, 159, 10, 0.20), (255, 255, 255, 0.22)),
+    ("belkins_crit_pill", (255, 244, 244), (255, 69, 58, 0.20), (255, 255, 255, 0.22)),
     ("belkins_badge_on", (250, 190, 25, 0.16), (250, 204, 21, 0.18), (255, 255, 255, 0.22)),
     ("belkins_badge_on_edge", (217, 155, 12, 0.35), (250, 204, 21, 0.38), None),
     ("belkins_badge_off", (0, 0, 0, 0.04), (255, 255, 255, 0.05), (255, 255, 255, 0.12)),
@@ -298,9 +359,20 @@ def _ensure_roles() -> None:
     _roles_done = True
 
 
+_REBRAND_CLAUDE_SWAP_RE = re.compile(r"(?<![\w.@/-])claude-swap(?![\w.@/-])", re.IGNORECASE)
+_REBRAND_CSWAP_RE = re.compile(r"(?<![\w.@/-])cswap(?![\w.@/-])")
+
+
 def _rebrand_bswap(s: str) -> str:
-    """Replace legacy ``cswap`` references with ``bswap``."""
-    return s.replace("cswap ", "bswap ").replace("`cswap`", "`bswap`").replace(": cswap", ": bswap")
+    """Safely replace standalone ``cswap`` -> ``bswap`` and ``claude-swap`` -> ``Belkins Usage Panel``.
+
+    Email/path-safe boundaries avoid mangling emails (``foo-cswap@bar.com``) or
+    dotfile/filesystem paths (``~/.claude-swap-backup``).
+    """
+    if not s:
+        return s
+    out = _REBRAND_CLAUDE_SWAP_RE.sub(APP_BRAND, s)
+    return _REBRAND_CSWAP_RE.sub("bswap", out)
 
 
 # ---------------------------------------------------------- draw helpers ---
@@ -1070,6 +1142,7 @@ class _Card:
             off += h
         return out
 
+
     def _painter(
         self,
         draw: Callable[[Any, float], float],
@@ -1102,13 +1175,22 @@ class _Card:
 # ------------------------------------------------ CleanMyMac Header ---
 
 
-def _companion_card(snapshot: Any, companion: CompanionState, actions: ThemeActions) -> _Card:
+def _companion_card(
+    snapshot: Any,
+    companion: CompanionState,
+    actions: ThemeActions,
+    *,
+    auto_slim: bool = False,
+) -> _Card:
     """Minimalist Luxury RPG Hero Header with Slim Hero toggle, Cache Mastery badge, and Belkins Game Emblem."""
-    register_role("belkins_rpg_gold", (214, 118, 12), (255, 184, 77), hover=_WHITE)
+    register_role("belkins_rpg_gold", (142, 76, 0), (255, 184, 77), hover=_WHITE)
     open_dash = getattr(actions, "open_dashboard", None)
     dash_enabled = bool(snapshot.settings.get("dashboard_enabled", True))
     act = open_dash if (callable(open_dash) and dash_enabled) else None
-    slim_mode = bool(_LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False)))
+    slim_mode = bool(
+        auto_slim
+        or _LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False))
+    )
     animate_enabled = bool(
         _LIVE_SETTINGS.get("belkins_animations_enabled", snapshot.settings.get("belkins_animations_enabled", True))
     )
@@ -1119,7 +1201,7 @@ def _companion_card(snapshot: Any, companion: CompanionState, actions: ThemeActi
         cur = bool(_LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False)))
         nxt = not cur
         _LIVE_SETTINGS["belkins_slim_hero"] = nxt
-        _LAST_CFG_NOTE = f"Hero Header: {'Slim ✓' if nxt else 'Full Emblem ✓'}"
+        _LAST_CFG_NOTE = "Hero: Slim ✓" if nxt else "Hero: Full ✓"
         if callable(getattr(actions, "set_setting", None)):
             actions.set_setting("belkins_slim_hero", nxt)
 
@@ -1202,10 +1284,14 @@ def _companion_card(snapshot: Any, companion: CompanionState, actions: ThemeActi
         )
 
     def on_hero_click_x(click_x: float) -> None:
-        is_slim = bool(_LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False)))
+        is_slim = bool(
+            auto_slim
+            or _LIVE_SETTINGS.get("belkins_slim_hero", snapshot.settings.get("belkins_slim_hero", False))
+        )
         if (is_slim and click_x >= X1 - 54.0) or (not is_slim and 196.0 <= click_x <= 224.0):
             if hero_blk is not None:
-                hero_blk.keep_open = True
+                # Structural height change (31pt <-> 68pt): close tracking cleanly before rebuild.
+                hero_blk.keep_open = False
             _toggle_slim()
             return
         if hero_blk is not None:
@@ -1221,7 +1307,7 @@ def _companion_card(snapshot: Any, companion: CompanionState, actions: ThemeActi
     ]
     if companion.cache_mastery_active:
         tip_lines.append(f"Prompt-Cache Mastery Active ({companion.cache_hit_pct:.1f}% hit ≥ 85%): +15% XP & Coin Bonus!")
-    tip_lines.append("Click to open Usage Dashboard (or click ▴/▾ to toggle Slim Hero)")
+    tip_lines.append("Click to open Command Center (or click ▴/▾ to toggle Slim Hero)")
     tip = "\n".join(tip_lines)
 
     class _HeaderWrap:
@@ -1284,6 +1370,7 @@ def _short_action(note: str, kind: str) -> list[tuple]:
 def _attention_spec(A: Any, snap: Any, actions: ThemeActions) -> dict[str, Any] | None:
     items = []
     by_slot = {r.slot: r for r in snap.accounts}
+    claude_relogin_fn = getattr(actions, "claude_relogin", None)
     for vendor, ref in A.needs_attention_rows(snap):
         if vendor == "claude":
             row = by_slot.get(ref)
@@ -1298,19 +1385,24 @@ def _attention_spec(A: Any, snap: Any, actions: ThemeActions) -> dict[str, Any] 
             )
             name = A._display_name(row) if row else f"slot {ref}"
             tip_text = f"{name} (slot {ref}) · {note}"
-            if raw_note and raw_note != note:
-                tip_text += f"\n{raw_note}"
+            slot_chip = f"bswap login {ref}"
+            if callable(claude_relogin_fn):
+                slot_action: Callable[[], Any] | None = lambda s=ref, fn=claude_relogin_fn: fn(s)
+            else:
+                slot_action = lambda cmd=slot_chip: _copy_cmd_to_pasteboard(cmd)
             items.append(
                 {
                     "key": f"belkins-attn-claude-{ref}",
+                    "slot": ref,
                     "name": name,
                     "provider": "Claude",
                     "state": state,
                     "state_role": "warn_text",
                     "cause": cause,
                     "age": age,
+                    "chip": slot_chip,
                     "action_segs": _short_action(note, kind),
-                    "action": None,
+                    "action": slot_action,
                     "tip": tip_text,
                 }
             )
@@ -1326,12 +1418,14 @@ def _attention_spec(A: Any, snap: Any, actions: ThemeActions) -> dict[str, Any] 
             items.append(
                 {
                     "key": f"belkins-attn-codex-{row.slot}",
+                    "slot": row.slot,
                     "name": A._quota_alias(row),
                     "provider": "Codex",
                     "state": row.attention_note,
                     "state_role": "crit_text" if row.attention_kind == "crit" else "warn_text",
                     "cause": detail,
                     "age": f"{A._age_label(row.usage_age_seconds)} ago" if row.usage_age_seconds else "",
+                    "chip": "Log in again" if act is not None else "Re-login",
                     "action_segs": segs,
                     "action": act,
                     "tip": "\n".join(
@@ -1359,6 +1453,7 @@ def _claude_bars(A: Any, row: Any, now: float) -> list[tuple[str, float, str, bo
             raw = next((r for n, r in row.scoped_resets_at if n == name), None)
             out.append((name, pct, A._reset_mark_text(raw, now), name in dead))
     return out
+
 
 
 _FABLE_ETA_TOOLTIP_MAX_MIN = 240.0
@@ -1462,15 +1557,46 @@ def _fleet_reset_radar(A: Any, snapshot: Any, now: float) -> Any | None:
         return None
     try:
         visible_quota = A._visible_quota_rows_of(snapshot)
+        radar_kwargs: dict[str, Any] = {
+            "account_notes": getattr(snapshot, "account_notes", None),
+            "now": now,
+            "fable_guard": bool(snapshot.settings.get("belkins_fable_guard", True)),
+        }
+        try:
+            sig = inspect.signature(builder)
+            if "antigravity" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                radar_kwargs["antigravity"] = getattr(snapshot, "antigravity", None)
+        except (TypeError, ValueError):
+            pass
         return builder(
             getattr(snapshot, "accounts", ()) or (),
             visible_quota,
-            account_notes=getattr(snapshot, "account_notes", None),
-            now=now,
-            fable_guard=bool(snapshot.settings.get("belkins_fable_guard", True)),
+            **radar_kwargs,
         )
     except Exception:
         return None
+
+
+def _format_relogin_in(login_expires_at: Any, now: float) -> str:
+    """Subtle Claude login expiry countdown when within 7 days (``0 < exp - now <= 7d``)."""
+    if login_expires_at is None or isinstance(login_expires_at, bool):
+        return ""
+    try:
+        exp = float(login_expires_at)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(exp):
+        return ""
+    secs = exp - float(now)
+    if secs <= 0.0 or secs > 7.0 * 86_400.0:
+        return ""
+    if secs >= 86_400.0:
+        days = max(1, int(secs // 86_400.0))
+        return f"re-login in {days}d"
+    hrs = max(1, int(math.ceil(secs / 3_600.0)))
+    return f"re-login in {hrs}h"
 
 
 def _claude_tip(
@@ -1523,6 +1649,14 @@ def _claude_tip(
                 parts.append(f"Fable burn: {eta_lbl}")
     if row.usage_is_stale:
         parts.append(f"reading {A._age_label(row.usage_age_seconds)} old")
+    prio = int(getattr(row, "priority", 0) or 0)
+    if prio > 0:
+        parts.append(f"priority tier P{prio}")
+    if bool(getattr(row, "plan_expired", False)):
+        parts.append("subscription lapsed (expired)")
+    relogin_in = _format_relogin_in(getattr(row, "login_expires_at", None), now)
+    if relogin_in:
+        parts.append(f"OAuth login expires soon ({relogin_in})")
     if row.disabled:
         parts.append("disabled (bswap disable): never auto-selected, still polled")
     parts.append("active login" if row.is_active else f"click to switch (bswap {row.slot})")
@@ -1618,6 +1752,9 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
             "bars": [] if note else _claude_bars(A, active, now),
             "captions": captions,
             "burn_eta_caption": burn_eta_caption,
+            "priority": int(getattr(active, "priority", 0) or 0),
+            "plan_expired": bool(getattr(active, "plan_expired", False)),
+            "relogin_in": _format_relogin_in(getattr(active, "login_expires_at", None), now),
             "tip": _claude_tip(
                 A,
                 active,
@@ -1695,6 +1832,9 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
                 "free_pct": free_pct,
                 "disabled": bool(r.disabled),
                 "no_fable": lacks_fable,
+                "priority": int(getattr(r, "priority", 0) or 0),
+                "plan_expired": bool(getattr(r, "plan_expired", False)),
+                "relogin_in": _format_relogin_in(getattr(r, "login_expires_at", None), now),
                 "is_next": bool(r is nxt),
                 "needs_relogin": False,
                 "label": binding[0] if binding else "",
@@ -1714,14 +1854,27 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
 
     thr = getattr(snap, "autoswitch_threshold", 85.0)
     thr_int = int(round(float(thr if thr is not None else 85.0)))
-    auto_on = bool(getattr(snap, "autoswitch_enabled", True))
+    strat_raw = str(getattr(snap, "autoswitch_strategy", _LIVE_AUTOSWITCH_STRATEGY) or "best").strip().lower()
+    _strat_short = {
+        "weekly-first": "Weekly",
+        "consume-first": "Consume",
+        "priority-consume-first": "Prio",
+    }
+    strat_tag = _strat_short.get(strat_raw, "")
+    if strat_tag and getattr(snap, "autoswitch_enabled", False):
+        right.append(f"Strategy: {strat_tag}")
+
+    def _claude_auto_pill_lbl(t_default: int = thr_int, s_default: str = strat_raw) -> str:
+        if not _LIVE_AUTOSWITCH:
+            return "Auto OFF"
+        pct_i = int(round(_LIVE_AUTOSWITCH_THRESHOLD or t_default))
+        cur_s = str(_LIVE_AUTOSWITCH_STRATEGY or s_default or "best").strip().lower()
+        tag = _strat_short.get(cur_s, "")
+        return f"⚡ {tag} {pct_i}%" if tag else f"⚡ Auto {pct_i}%"
+
     header_pills: list[tuple[Any, Any, Any, Callable[[], Any]]] = [
         (
-            lambda t_default=thr_int: (
-                f"⚡ Auto {int(round(_LIVE_AUTOSWITCH_THRESHOLD or t_default))}%"
-                if _LIVE_AUTOSWITCH
-                else "Auto OFF"
-            ),
+            _claude_auto_pill_lbl,
             lambda: "good_text" if _LIVE_AUTOSWITCH else "belkins_cmm_sub",
             lambda: "belkins_good_pill" if _LIVE_AUTOSWITCH else "belkins_plan_pill",
             lambda: _toggle_autoswitch_ui(actions),
@@ -1740,13 +1893,15 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
             relogin_fn if callable(relogin_fn) else (lambda: _copy_cmd_to_pasteboard("bswap add")),
         )
     )
+    base_room = f"{room[0]}/{len(accounts)} ready" if room else f"{len(accounts)} slots"
     return {
         "title": "Claude Party",
         "icon": "sparkles",
         "rule": "belkins_claude_rule",
         "right": " · ".join(right),
         "right_parts": right,
-        "room_badge": f"{room[0]}/{len(accounts)} ready" if room else f"{len(accounts)} slots",
+        "room_badge": base_room,
+        "strategy_tag": strat_tag,
         "header_pills": header_pills,
         "relogin_action": relogin_fn if callable(relogin_fn) else (lambda: _copy_cmd_to_pasteboard("bswap add")),
         "hero": hero,
@@ -1917,6 +2072,7 @@ def _codex_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) ->
         "right_parts": right,
         "room_badge": f"{parts.room}/{parts.total} ready" if parts else "",
         "header_pills": header_pills,
+        "relogin_action": new_login_fn if callable(new_login_fn) else None,
         "hero": hero,
         "rows": rows,
         "total_count": len(live),
@@ -1951,9 +2107,9 @@ def _short_reset_mark(mark: str, *, ultra_short: bool = False) -> str:
 def _attn_item(it: dict[str, Any]) -> Callable[[Any, float], float]:
     def draw(pen: Any, y0: float) -> float:
         b1 = y0 + 16.0
-        cmd_chip = next(
+        cmd_chip = str(it.get("chip") or "").strip() or next(
             (seg[0] for seg in (it.get("action_segs") or ()) if len(seg) >= 4 and seg[3] == "code"),
-            "bswap add" if it.get("provider") == "Claude" else "Re-login",
+            "bswap login" if it.get("provider") == "Claude" else "Re-login",
         )
         chip_w = text_w(pen, cmd_chip, "code") + 8.0
         pen.chip(
@@ -2022,7 +2178,7 @@ def _card_head(spec: dict[str, Any], *, one_line: bool = False, show_chevron: bo
             cur_r -= pw + 5.0
 
         room_badge = (spec.get("room_badge") or "").replace(" ready", "").strip()
-        if room_badge and (tx + tw + 8.0 + text_w(pen, room_badge, "caption_med") <= cur_r - 6.0):
+        if room_badge and (tx + tw + 8.0 + text_w(pen, f"·  {room_badge}", "caption_med") <= cur_r - 4.0):
             text(pen, f"·  {room_badge}", "caption_med", "belkins_cmm_sub", tx + tw + 7.5, base - 0.5)
         return base + HEAD_AFTER
 
@@ -2060,6 +2216,10 @@ def _card_head_click_x(
                 fn()
                 return
             cur_r -= pw + 5.0
+        # Dead-space click on provider header must NEVER dismiss the popover.
+        if block_ref:
+            for blk in block_ref:
+                blk.keep_open = True
 
     return on_click_x
 
@@ -2156,6 +2316,20 @@ def _hero(hero: dict[str, Any], *, compact: bool = False) -> Callable[[Any, floa
             plan_lbl = f"·  {plan_raw}"
             if (cur_x - nx) + 7.5 + text_w(pen, plan_lbl, "caption_med") <= name_max:
                 text(pen, plan_lbl, "caption_med", "belkins_cmm_sub", cur_x + 7.0, b1 - 0.5)
+                cur_x += 7.0 + text_w(pen, plan_lbl, "caption_med")
+        if not compact:
+            if bool(hero.get("plan_expired", False)):
+                lp_w = _pill_w(pen, "LAPSED")
+                if (cur_x + 5.5 + lp_w) <= (px1 - bw - 6.0):
+                    pen.pill("LAPSED", cur_x + 5.5, b1 - 0.5, F["tag"][0], role="crit_text", bg="belkins_crit_pill", weight="semibold")
+                    cur_x += 5.5 + lp_w
+        hero_prio = int(hero.get("priority", 0) or 0)
+        if hero_prio > 0:
+            pr_lbl = f"P{hero_prio}"
+            pr_w = _pill_w(pen, pr_lbl)
+            if (cur_x + 5.0 + pr_w) <= (px1 - bw - 6.0):
+                pen.pill(pr_lbl, cur_x + 5.0, b1 - 0.5, F["tag"][0], role="belkins_gold_text", bg="belkins_gold_pill", weight="semibold")
+                cur_x += 5.0 + pr_w
 
         # Sculptural Minimalist Mode for `Hub`: 1 Master Stamina Bar + 1 Whisper-Clean Telemetry Line
         if compact and not hero["status"]:
@@ -2250,6 +2424,12 @@ def _hero(hero: dict[str, Any], *, compact: bool = False) -> Callable[[Any, floa
             text(pen, clean_cap, "caption_med", txt_r, px0 + 19.5, y + 14.2, maxw=px1 - px0 - 25.0)
             ink = y + 21.0
 
+        relogin_in = str(hero.get("relogin_in") or "").strip()
+        if relogin_in and not compact:
+            rb = ink + 13.5
+            text(pen, f"⏱ {relogin_in}", "caption_med", "warn_text", px0 + 2.0, rb, maxw=px1 - px0 - 4.0)
+            ink = rb + 3.0
+
         return ink + 11.5
 
     def draw(pen: Any, y0: float) -> float:
@@ -2313,13 +2493,20 @@ def _row_hub(r: dict[str, Any]) -> Callable[[Any, float], float]:
                 )
                 rw += c_w + 6.0
 
-        # Left side: Account Name + quiet `NEXT` / `BEST` indicator only
+        # Left side: Account Name + quiet `NEXT` / `BEST` + optional `P<tier>` priority pill
         avail_w = max(60.0, (X1 - rw - 14.0) - x)
         tag_cap = next((c[0] for c in r["captions"] if c[1] == "tag"), "")
+        row_prio = int(r.get("priority", 0) or 0)
+        prio_lbl = f"P{row_prio}" if row_prio > 0 else ""
+        prio_w = (_pill_w(pen, prio_lbl) + 5.5) if prio_lbl else 0.0
         sub_w = (text_w(pen, tag_cap, "tag") + 10.0) if tag_cap in ("NEXT", "BEST") else 0.0
-        nw = text(pen, r["name"], "primary_med", "label", x, b, maxw=max(50.0, avail_w - sub_w))
-        if tag_cap in ("NEXT", "BEST") and (nw + sub_w <= avail_w + 4.0):
-            text(pen, tag_cap, "tag", "belkins_cmm_aqua", x + nw + 7.0, b - 0.5)
+        nw = text(pen, r["name"], "primary_med", "label", x, b, maxw=max(46.0, avail_w - sub_w - prio_w))
+        cx_row = x + nw
+        if tag_cap in ("NEXT", "BEST") and (cx_row - x + sub_w <= avail_w + 4.0):
+            text(pen, tag_cap, "tag", "belkins_cmm_aqua", cx_row + 7.0, b - 0.5)
+            cx_row += 7.0 + text_w(pen, tag_cap, "tag")
+        if prio_lbl and (cx_row - x + prio_w <= avail_w + 4.0):
+            pen.pill(prio_lbl, cx_row + 5.5, b - 0.5, F["tag"][0], role="belkins_gold_text", bg="belkins_gold_pill", weight="semibold")
 
         return b + 9.5
 
@@ -2437,25 +2624,40 @@ def _row(r: dict[str, Any]) -> Callable[[Any, float], float]:
             dot_c = "dead_fill" if disabled else ("belkins_good_fill" if (free_pct or 0) > 35 else "belkins_warn_fill")
             pen.circle(X0 + 3.0, b - 6.8, 5.4, dot_c)
 
-        tag_cap = "PAUSED" if disabled else next((c[0] for c in r["captions"] if c[1] == "tag"), "")
-        show_tag = tag_cap in ("NEXT", "BEST", "PAUSED", "NO FABLE")
-        tag_w = (_pill_w(pen, tag_cap) + 6.0) if show_tag else 0.0
+        plan_expired = bool(r.get("plan_expired", False))
+        prio = int(r.get("priority", 0) or 0)
+        relogin_in = str(r.get("relogin_in") or "").strip()
+
+        inline_badges: list[tuple[str, str, str]] = []
+        if disabled:
+            inline_badges.append(("PAUSED", "warn_text", "belkins_warn_pill"))
+        elif plan_expired:
+            inline_badges.append(("LAPSED", "crit_text", "belkins_crit_pill"))
+        else:
+            tag_cap = next((c[0] for c in r["captions"] if c[1] == "tag"), "")
+            if tag_cap in ("NEXT", "BEST", "NO FABLE"):
+                t_role = "warn_text" if tag_cap == "NO FABLE" else "belkins_cmm_aqua"
+                t_bg = "belkins_warn_pill" if tag_cap == "NO FABLE" else "belkins_tab_active_glass"
+                inline_badges.append((tag_cap, t_role, t_bg))
+        if prio > 0:
+            inline_badges.append((f"P{prio}", "belkins_gold_text", "belkins_gold_pill"))
+
+        badges_total_w = sum(_pill_w(pen, b_lbl) + 5.0 for b_lbl, _, _ in inline_badges)
         avail_w = max(48.0, right_edge - x)
         no_fable = bool(r.get("no_fable", False))
-        name_role = "belkins_cmm_sub" if (disabled or no_fable) else "label"
-        nw = text(pen, r["name"], "primary_med", name_role, x, b, maxw=max(42.0, avail_w - tag_w))
-        if show_tag and (x + nw + tag_w <= right_edge + 2.0):
-            t_role = "warn_text" if (disabled or tag_cap == "NO FABLE") else "belkins_cmm_aqua"
-            t_bg = "belkins_warn_pill" if (disabled or tag_cap == "NO FABLE") else "belkins_tab_active_glass"
-            pen.pill(
-                tag_cap,
-                x + nw + 5.5,
-                b - 0.5,
-                F["tag"][0],
-                role=t_role,
-                bg=t_bg,
-                weight="semibold",
-            )
+        name_role = "belkins_cmm_sub" if (disabled or no_fable or plan_expired) else "label"
+        nw = text(pen, r["name"], "primary_med", name_role, x, b, maxw=max(42.0, avail_w - badges_total_w))
+        bx_cur = x + nw + 5.0
+        for b_lbl, b_role, b_bg in inline_badges:
+            bw_p = _pill_w(pen, b_lbl)
+            if bx_cur + bw_p <= right_edge + 2.0:
+                pen.pill(b_lbl, bx_cur, b - 0.5, F["tag"][0], role=b_role, bg=b_bg, weight="semibold")
+                bx_cur += bw_p + 4.5
+
+        if relogin_in:
+            b_sub = b + 13.0
+            text(pen, f"⏱ {relogin_in}", "caption", "warn_text", x, b_sub, maxw=max(60.0, X1 - x))
+            return b_sub + 8.0
 
         return b + 11.0
 
@@ -2521,15 +2723,12 @@ def _provider_card(
     is_hub = not expand_attn
     head_block_ref: list[Block] = []
     head_click_x = _card_head_click_x(spec, one_line=is_hub, block_ref=head_block_ref)
-    relogin_fn = spec.get("relogin_action") or (lambda: _copy_cmd_to_pasteboard("bswap add"))
+    relogin_fn = spec.get("relogin_action")
+    if relogin_fn is None and key == "claude":
+        relogin_fn = lambda: _copy_cmd_to_pasteboard("bswap add")
     head_tip_parts = [spec["right"] or spec["title"]] + list(extra_notes or ())
     head_ax_parts = [f"{spec['title']}. {spec['right']}".strip(". ")] + list(extra_notes or ())
     head_pills = _select_header_pills(spec, one_line=is_hub)
-    default_head_lbl = (
-        str(head_pills[0][0]() if callable(head_pills[0][0]) else head_pills[0][0])
-        if head_pills
-        else ""
-    )
     card.add(
         _card_head(spec, one_line=is_hub),
         key=f"{key_prefix}-{key}-head",
@@ -2537,7 +2736,7 @@ def _provider_card(
         tooltip="\n".join(p for p in head_tip_parts if p),
         action=head_pills[0][3] if head_pills else None,
         on_click_x=head_click_x,
-        keep_open=("Auto" in default_head_lbl),
+        keep_open=True,
         no_hover_bg=True,
         block_ref=head_block_ref,
     )
@@ -2628,55 +2827,38 @@ def _provider_card(
                 )
         if attn_items:
             card.add(_hair(), key=f"{key_prefix}-{key}-attn-rule")
-
-            def _trigger_relogin() -> None:
-                _copy_cmd_to_pasteboard("bswap add")
-                if callable(relogin_fn):
-                    relogin_fn()
-
-            if len(attn_items) >= 2:
-                # Collapse multiple expired accounts into ONE calm, minimalist banner!
-                names_short = [it["name"].split(".")[0][:12] for it in attn_items]
-                shown_n = ", ".join(names_short[:3]) + (f" +{len(names_short) - 3}" if len(names_short) > 3 else "")
-                cmd_chip = "bswap add" if key == "claude" else "Re-login"
-                all_tips = "\n".join(it["tip"] for it in attn_items)
-
-                def draw_collapsed_attn(pen: Any, y0: float) -> float:
-                    b = y0 + 18.0
-                    cw = text_w(pen, cmd_chip, "code") + 8.0
-                    pen.chip(
-                        cmd_chip,
-                        X1 - cw,
-                        b,
-                        F["code"][0],
-                        role="belkins_flame_text",
-                        bg="belkins_flame_pill",
-                        weight=F["code"][1],
-                    )
-                    lbl_s = f"{len(attn_items)} need re-login"
-                    lw = text(pen, lbl_s, "primary_med", "warn_text", X0 + 4.0, b)
-                    rem_w = max(30.0, (X1 - cw - 10.0) - (X0 + 4.0 + lw + 8.0))
-                    text(pen, f"·  {shown_n}", "caption", "belkins_cmm_sub", X0 + 4.0 + lw + 7.0, b, maxw=rem_w)
-                    return b + 10.5
-
-                card.add(
-                    draw_collapsed_attn,
-                    key=f"{key_prefix}-{key}-attn-grouped",
-                    tooltip=all_tips,
-                    ax=_ax(all_tips),
-                    action=attn_items[0]["action"] or _trigger_relogin,
-                    **ROW_HL,
+            # Dedicated Claude & Codex tabs render INDIVIDUAL clickable attention
+            # rows so every expired slot / account_id can be re-logged directly.
+            for idx, it in enumerate(attn_items):
+                row_act = it.get("action")
+                if row_act is None and key == "claude":
+                    slot_ref = it.get("slot")
+                    if callable(relogin_fn):
+                        if slot_ref is not None:
+                            row_act = lambda s=slot_ref, fn=relogin_fn: fn(s)
+                        else:
+                            row_act = relogin_fn
+                    else:
+                        chip_cmd = str(it.get("chip") or "bswap add")
+                        row_act = lambda c=chip_cmd: _copy_cmd_to_pasteboard(c)
+                elif row_act is None and key == "codex":
+                    # Only bind Codex relogin fallback on actual relogin/auth issues
+                    # (never on "out of credits", and NEVER copy Claude's "bswap add"!).
+                    low_st = str(it.get("state") or "").lower()
+                    if callable(relogin_fn) and ("relogin" in low_st or "re-login" in low_st or "expired" in low_st):
+                        row_act = relogin_fn
+                row_key = (
+                    f"{key_prefix}-{key}-attn-single"
+                    if len(attn_items) == 1
+                    else f"{key_prefix}-{key}-attn-{idx}"
                 )
-            else:
-                it = attn_items[0]
-                act = it["action"] or _trigger_relogin
                 card.add(
                     _attn_item(it),
-                    key=f"{key_prefix}-{key}-attn-single",
+                    key=row_key,
                     tooltip=it["tip"],
                     ax=_ax(it["tip"]),
-                    action=act,
-                    **ROW_HL,
+                    action=row_act,
+                    **(ROW_HL if row_act is not None else {}),
                 )
     card.add(_gap(8.0), key=f"{key_prefix}-{key}-foot")
     return card
@@ -2705,7 +2887,7 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         global _LAST_CFG_NOTE
         nxt = not _guard_on()
         _LIVE_SETTINGS["belkins_thinking_guard"] = nxt
-        _LAST_CFG_NOTE = f"Thinking Guard: {'ON ✓ (holds busy turns to 96%)' if nxt else 'OFF'}"
+        _LAST_CFG_NOTE = "Guard: ON ✓" if nxt else "Guard: OFF"
         if actions is not None and callable(getattr(actions, "set_setting", None)):
             actions.set_setting("belkins_thinking_guard", nxt)
 
@@ -2734,7 +2916,7 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         ax=f"Active Claude CLI Sessions: {total_sess} running. Preserved-Thinking Guard {'ON' if _guard_on() else 'OFF'}",
         tooltip=(
             f"{total_sess} active Claude Code CLI processes across {len(by_dir)} workspaces.\n"
-            "Click [🛡️ Guard ON/OFF] to toggle Preserved-Thinking Guard (holds proactive switches up to 96% 5h / 98% weekly while sessions are busy).\n"
+            "Click [🛡️ Guard ON/OFF] to toggle Preserved-Thinking Guard (holds mid-turn proactive switches <=90s, up to 91.5% Fable / 88% proactive buffer, switching cleanly at turn boundary).\n"
             "Tip: Run `bswap claude` in a project to launch an org-locked session that never loses thinking!"
         ),
         action=_toggle_guard,
@@ -2868,7 +3050,7 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
                     X0 + 16.0 + nw + 6.0,
                     b - 0.5,
                     F["tag"][0],
-                    role="warn_text",
+                    role="crit_text",
                     bg="belkins_crit_pill",
                     weight="semibold",
                 )
@@ -2898,7 +3080,9 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
                         for blk in bref:
                             blk.keep_open = True
                         _copy_text(resume_s, actions)
-                        _LAST_CFG_NOTE = "Copied `claude --resume …` — paste in terminal to clear credits latch ✓"
+                        _LAST_CFG_NOTE = (
+                            "Copied `claude --resume …` — paste in terminal to clear credits latch ✓"
+                        )
                     elif lbl.startswith("Restore #") and own_s is not None and callable(switch_to_fn):
                         for blk in bref:
                             blk.keep_open = False
@@ -2909,12 +3093,12 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
                             blk.keep_open = True
                         if callable(pin_fn):
                             pin_fn(cwd_p, slot_val)
-                        _LAST_CFG_NOTE = f"Pinned {name_s} → #{slot_val} ✓"
+                        _LAST_CFG_NOTE = f"Pinned → #{slot_val} ✓"
                     elif lbl == "Unpin" and callable(unpin_fn):
                         for blk in bref:
                             blk.keep_open = True
                         unpin_fn(cwd_p)
-                        _LAST_CFG_NOTE = f"Unpinned {name_s} ✓"
+                        _LAST_CFG_NOTE = "Unpinned ✓"
 
                 def _on_cx(click_x: float) -> None:
                     m = _Measure()
@@ -2963,6 +3147,25 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
             **(ROW_HL if row_action is not None else {}),
         )
 
+    # SPEC-CAPACITY 13.5: the per-session memory, spend and state live on the Mac tab; this card
+    # keeps its folder controls and gains one row that goes there, the menu kept open.
+    def draw_mac_link(pen: Any, y0: float) -> float:
+        b = y0 + 14.0
+        symbol(pen, "memorychip", X0, b - 3.6, 9.5, "belkins_cmm_icon", "semibold")
+        text(pen, "Memory, spend and state per session", "caption_med", "belkins_cmm_sub", X0 + 16.0, b,
+             maxw=X1 - 40.0 - (X0 + 16.0))
+        text(pen, "Mac ▸", "caption_med", "belkins_cmm_aqua", X1 - 2.0, b, right=True)
+        return y0 + 20.0
+
+    card.add(
+        draw_mac_link,
+        key="belkins-claude-sessions-mac-link",
+        ax="Open the Mac tab: memory, spend and state for each session",
+        tooltip="Open the Mac tab: each session's account, spend today, memory and state",
+        action=lambda: set_active_tab("mac"),
+        keep_open=True,
+        **ROW_HL,
+    )
     card.add(_gap(8.0), key="belkins-claude-sessions-foot")
     return card
 
@@ -2971,19 +3174,21 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
 
 
 def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
-    """Segmented RPG glass pill strip (`Hub | Claude | Codex | Evo | Vault | Studio`) with bottom energy bar."""
+    """Weighted 8-tab RPG glass pill strip (`Hub | Mac | Claude | Codex | AGY | Evo | Vault | Settings`) with bottom energy bar."""
     del claude_count, codex_count
     bar_w = W - 2 * CARD_X
-    seg_w = bar_w / float(len(TABS))
+    bounds = _tab_bounds()
     bar_h = 30.0
     total_h = 35.0
     game_icons = {
         "party": "square.grid.2x2.fill",
+        "mac": "memorychip",
         "claude": "sparkles",
         "codex": "terminal.fill",
+        "antigravity": "atom",
         "dex": "trophy.fill",
         "shop": "shield.lefthalf.filled",
-        "config": "slider.horizontal.3",
+        "config": "gearshape.fill",
     }
 
     def paint(pen: Pen, w: float, h: float) -> None:
@@ -2999,23 +3204,23 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
         except Exception:
             NSBezierPath = None  # type: ignore[assignment]
 
-        active_idx = next((i for i, (tid, _) in enumerate(TABS) if tid == _ACTIVE_TAB), 0)
+        active_idx = next((i for i, (tid, _, _, _) in enumerate(bounds) if tid == _ACTIVE_TAB), 0)
         if not isinstance(pen, _Measure) and NSBezierPath is not None:
             NSColor.colorWithSRGBRed_green_blue_alpha_(1.0, 1.0, 1.0, 0.07).setFill()
-            for div_i in range(1, len(TABS)):
+            for div_i in range(1, len(bounds)):
                 if div_i in (active_idx, active_idx + 1):
                     continue
-                dx = CARD_X + div_i * seg_w
+                dx = bounds[div_i][2]
                 NSBezierPath.fillRect_(NSMakeRect(dx - 0.25, y + 7.0, 0.5, bar_h - 14.0))
 
-        for idx, (tab_id, label) in enumerate(TABS):
-            tx = CARD_X + idx * seg_w
+        for tab_id, label, tx, tx1 in bounds:
+            seg_w = tx1 - tx
             is_act = _ACTIVE_TAB == tab_id
             accent_role = _TAB_ACCENTS.get(tab_id, "belkins_cmm_aqua")
             if is_act:
-                px = tx + 2.0
+                px = tx + 1.5
                 py = y + 2.0
-                pw = seg_w - 4.0
+                pw = seg_w - 3.0
                 ph = bar_h - 4.0
                 draw_glass_tile(
                     pen,
@@ -3030,25 +3235,29 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
                 )
                 if not isinstance(pen, _Measure) and NSBezierPath is not None:
                     NSColor.colorWithSRGBRed_green_blue_alpha_(1.0, 1.0, 1.0, 0.16).setFill()
-                    NSBezierPath.fillRect_(NSMakeRect(px + 5.0, py + 0.8, max(2.0, pw - 10.0), 0.9))
-                eb_w = max(14.0, pw - 16.0)
+                    NSBezierPath.fillRect_(NSMakeRect(px + 4.0, py + 0.8, max(2.0, pw - 8.0), 0.9))
+                eb_w = max(12.0, pw - 14.0)
                 eb_x = px + (pw - eb_w) / 2.0
                 eb_y = py + ph - 3.2
                 pen.rrect(eb_x, eb_y, eb_w, 2.0, 1.0, accent_role)
 
             txt_role = "label" if is_act else "belkins_cmm_sub"
-            ic_role = "belkins_cmm_aqua" if is_act else "belkins_cmm_icon"
+            ic_role = (accent_role if tab_id == "antigravity" else "belkins_cmm_aqua") if is_act else "belkins_cmm_icon"
             ic_name = _TAB_ICONS.get(tab_id, game_icons.get(tab_id, "sparkles"))
             fk_lbl = "tag"
             tw_lbl = text_w(pen, label, fk_lbl)
             ic_sz = 7.2
             ic_adv = 10.2
             tot_w = ic_adv + tw_lbl
-            start_x = tx + max(2.2, (seg_w - tot_w) / 2.0)
+            start_x = tx + max(2.0, (seg_w - tot_w) / 2.0)
             mid_y = y + 13.8
             sw = symbol(pen, ic_name, start_x, mid_y, ic_sz, ic_role, "semibold")
-            txt_x = start_x + max(ic_adv - 0.5, (sw + 1.8) if sw > 0 else ic_adv)
-            avail_w = max(10.0, (tx + seg_w - 1.5) - txt_x)
+            txt_x = start_x + max(ic_adv - 0.5, (sw + 1.6) if sw > 0 else ic_adv)
+            # Some symbols draw wider than the 10.2 pt advance the widths were measured with
+            # (terminal.fill 11, trophy.fill and memorychip 10 at this size): the gap after the
+            # icon gives way, never the label.
+            txt_x = min(txt_x, (tx1 - 1.5) - tw_lbl)
+            avail_w = max(10.0, (tx1 - 1.5) - txt_x)
             text(
                 pen,
                 label,
@@ -3060,10 +3269,12 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
             )
 
     def on_click_x(click_x: float) -> None:
-        rel = max(0.0, min(bar_w - 1.0, click_x - CARD_X))
-        idx = int(rel // seg_w)
-        if 0 <= idx < len(TABS):
-            set_active_tab(TABS[idx][0])
+        clamped = max(CARD_X, min(CARD_X + bar_w - 0.01, float(click_x)))
+        for tab_id, _label, x0, x1 in bounds:
+            if x0 <= clamped < x1:
+                set_active_tab(tab_id)
+                return
+        set_active_tab(TABS[-1][0])
 
     def cycle_tab() -> None:
         ids = [t[0] for t in TABS]
@@ -3074,8 +3285,8 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
         total_h,
         paint,
         key="belkins-tab-bar",
-        tooltip="Switch Belkins Command Center tabs (Hub, Claude, Codex, Evo, Vault, Studio)",
-        ax="Belkins Tabs: Hub, Claude, Codex, Evo, Vault, Studio",
+        tooltip="Switch Belkins Command Center tabs (Hub, Mac, Claude, Codex, AGY, Evo, Vault, Settings)",
+        ax="Belkins Tabs: Hub, Mac, Claude, Codex, AGY, Evo, Vault, Settings",
         action=cycle_tab,
         on_click_x=on_click_x,
         keep_open=True,
@@ -3422,8 +3633,15 @@ def _reset_radar_card(
             else:
                 p_lbl, p_role, p_bg = "↺", "belkins_cmm_sub", "belkins_plan_pill"
 
-            glyph = "✦" if ev_vendor == "claude" else "◈"
-            glyph_role = "belkins_claude_rule" if ev_vendor == "claude" else "belkins_codex_rule"
+            if ev_vendor == "antigravity":
+                glyph = "✦"
+                glyph_role = "belkins_agy_rule"
+            elif ev_vendor == "claude":
+                glyph = "✦"
+                glyph_role = "belkins_claude_rule"
+            else:
+                glyph = "◈"
+                glyph_role = "belkins_codex_rule"
             label_s = f"{ev_alias} · {ev_window}" if ev_window else ev_alias
             lbl_role = "belkins_cmm_sub" if (ev_disabled or ev_no_fable) else "label"
             time_role = "good_text" if (ev_kind == "unlock" and ev_secs <= 3_600.0) else "belkins_cmm_sub"
@@ -3467,7 +3685,11 @@ def _reset_radar_card(
                 )
                 return b + 9.0
 
-            v_label = "Claude" if ev_vendor == "claude" else "Codex"
+            v_label = (
+                "Antigravity"
+                if ev_vendor == "antigravity"
+                else ("Claude" if ev_vendor == "claude" else "Codex")
+            )
             used_s = format_pct(getattr(ev, "used_pct", None))
             free_s = format_pct(getattr(ev, "free_pct", None))
             tip_lines = [
@@ -3541,6 +3763,100 @@ def _reset_radar_card(
     return card
 
 
+def _update_ready_banner_block(
+    snapshot: Any,
+    actions: ThemeActions,
+    *,
+    key_prefix: str = "belkins-hub",
+) -> Block | None:
+    """Sleek 36pt update banner at the top of Hub when a newer release is ready."""
+    info = getattr(snapshot, "update_info", None)
+    if info is None or not bool(getattr(info, "update_available", False)):
+        return None
+
+    brand = str(getattr(info, "brand", "") or APP_BRAND).strip() or APP_BRAND
+    cur_ver = str(getattr(info, "current_version", "") or WIDGET_VERSION).strip().lstrip("vV") or WIDGET_VERSION
+    latest_ver = str(getattr(info, "latest_version", "") or "").strip().lstrip("vV")
+    panel_avail = bool(getattr(info, "panel_update_available", False))
+    is_mock = bool(getattr(info, "is_mock", False))
+    eng_avail = bool(getattr(info, "engine_update_available", False))
+    eng_latest = str(getattr(info, "engine_latest_version", "") or "").strip().lstrip("vV")
+    release_url = str(getattr(info, "release_url", "") or "").strip()
+
+    if (panel_avail or is_mock) and latest_ver:
+        headline = f"Update Ready · {brand} v{latest_ver}"
+    else:
+        headline = f"Update Ready · {brand}"
+
+    pill_s = "Update ▸"
+    pill_hit_x = X1 - _pill_w(_Measure(), pill_s) - 6.0
+
+    def _run_update() -> None:
+        global _LAST_CFG_NOTE
+        _LAST_CFG_NOTE = f"Updating {brand}…"
+        fn = getattr(actions, "update_app", None)
+        if callable(fn):
+            fn()
+
+    def _open_notes_or_update() -> None:
+        open_fn = getattr(actions, "open_url", None)
+        if release_url and callable(open_fn):
+            open_fn(release_url)
+        else:
+            _run_update()
+
+    def on_banner_click(click_x: float) -> None:
+        if click_x >= pill_hit_x:
+            _run_update()
+        else:
+            _open_notes_or_update()
+
+    def paint_update_banner(pen: Pen, w: float, h: float) -> None:
+        _draw_cmm_backdrop(pen, w, h)
+        fill, edge, _ = _card_surface_roles("belkins_card", "belkins_flame_rule", None)
+        draw_glass_tile(pen, CARD_X, 2.0, W - 2 * CARD_X, 32.0, 9.0, fill, edge)
+        b = 21.8
+        symbol(pen, "arrow.down.circle.fill", X0 - 1.0, b - 4.0, 11.5, "belkins_flame_rule", "semibold")
+        pw = _pill_w(pen, pill_s)
+        pen.pill(
+            pill_s,
+            X1 - pw,
+            b - 0.5,
+            F["tag"][0],
+            role="belkins_flame_text",
+            bg="belkins_flame_pill",
+            weight="semibold",
+        )
+        text(
+            pen,
+            headline,
+            "caption_med",
+            "label",
+            X0 + 16.5,
+            b,
+            maxw=max(60.0, (X1 - pw - 6.0) - (X0 + 16.5)),
+        )
+
+    tip_lines = [headline]
+    if (panel_avail or is_mock) and latest_ver:
+        tip_lines.append(f"Current v{cur_ver} → v{latest_ver}")
+    elif eng_avail and eng_latest:
+        tip_lines.append(f"Current v{cur_ver} · runtime v{eng_latest} available")
+    tip_lines.append("Click Update ▸ to run `bswap update`, or click text for release notes.")
+
+    return Block(
+        36.0,
+        paint_update_banner,
+        key=f"{key_prefix}-update-banner",
+        ax=f"{headline}. Click Update to install or text to view release notes.",
+        tooltip="\n".join(tip_lines),
+        action=_run_update,
+        on_click_x=on_banner_click,
+        keep_open=False,
+        no_hover_bg=True,
+    )
+
+
 def _hub_bento_blocks(
     claude_spec: dict[str, Any] | None,
     codex_spec: dict[str, Any] | None,
@@ -3554,6 +3870,9 @@ def _hub_bento_blocks(
 ) -> list[Block]:
     """Build Unified Dual-Party Command Center supporting all 4 Hub View Styles (`luxury`, `detailed`, `bento`, `cleanmymac`)."""
     out: list[Block] = []
+    upd_banner = _update_ready_banner_block(snapshot, actions, key_prefix=key_prefix)
+    if upd_banner is not None:
+        out.append(upd_banner)
     tile_gap = 8.0
     tile_w = (W - 2 * CARD_X - tile_gap) / 2.0
     lx0 = CARD_X
@@ -3761,12 +4080,19 @@ def _hub_bento_blocks(
     else:
         # Mode 1 (`luxury`, Default) & Mode 2 (`detailed`, Expanded 2-Line Party Command Center)
         expand_all = view_mode == "detailed"
+        agy_would_show = bool(
+            snapshot.settings.get("antigravity_enabled", True)
+            and getattr(snapshot, "antigravity", None) is not None
+            and str(getattr(getattr(snapshot, "antigravity", None), "probe_mode", "") or "").lower() != "disabled"
+        )
+        dense_luxury = bool(view_mode == "luxury" and upd_banner is not None and agy_would_show and radar is not None)
+        card_gap = 2.0 if dense_luxury else 4.0
         if urgent_extras and not claude_spec and not codex_spec:
             extra_card = _Card("belkins_card", "belkins_card_edge", rule="belkins_attn_rule")
             for i, line in enumerate(urgent_extras):
                 extra_card.add(_attn_extra(line), key=f"{key_prefix}-attn-extra-{i}", tooltip=line, ax=line)
             extra_card.add(_gap(4.0), key=f"{key_prefix}-attn-extra-foot")
-            out += extra_card.blocks(4.0, 4.0)
+            out += extra_card.blocks(card_gap, card_gap)
 
         if claude_spec:
             out += _provider_card(
@@ -3775,7 +4101,7 @@ def _hub_bento_blocks(
                 key_prefix=key_prefix,
                 expand_attn=expand_all,
                 extra_notes=list(extras),
-            ).blocks(4.0, 4.0)
+            ).blocks(card_gap, card_gap)
 
         if codex_spec:
             out += _provider_card(
@@ -3784,7 +4110,20 @@ def _hub_bento_blocks(
                 key_prefix=key_prefix,
                 expand_attn=expand_all,
                 extra_notes=list(extras) if not claude_spec else None,
-            ).blocks(4.0, 4.0)
+            ).blocks(card_gap, card_gap)
+
+    # 3a. Compact Antigravity & Gemini 4 Glass Strip (36pt, across all 4 Hub views)
+    agy_strip = _hub_antigravity_strip_block(snapshot, key_prefix=key_prefix)
+    if agy_strip is not None:
+        out.append(agy_strip)
+
+    # 3a'. Mac capacity strip (36pt, all 4 Hub views; absent while Capacity is off)
+    cap_strip = _hub_capacity_strip_block(snapshot, actions, key_prefix=key_prefix)
+    if cap_strip is not None:
+        out.append(cap_strip)
+
+    dense_hub = bool(view_mode == "luxury" and upd_banner is not None and agy_strip is not None and radar is not None)
+    radar_gap = 2.0 if dense_hub else 4.0
 
     # 3b. Unified Fleet Reset Radar Card (compact top-3 + expandable top-8 in-menu!)
     if radar is not None:
@@ -3797,7 +4136,7 @@ def _hub_bento_blocks(
             key_prefix=f"{key_prefix}-radar",
         )
         if compact_radar is not None:
-            compact_blocks = compact_radar.blocks(4.0, 4.0)
+            compact_blocks = compact_radar.blocks(radar_gap, radar_gap)
             if len(radar_events) > 3:
                 for blk in compact_blocks:
                     blk.is_visible = lambda: not _RESET_RADAR_EXPANDED
@@ -3810,7 +4149,7 @@ def _hub_bento_blocks(
                     key_prefix=f"{key_prefix}-radar-exp",
                 )
                 if exp_radar is not None:
-                    exp_blocks = exp_radar.blocks(4.0, 4.0)
+                    exp_blocks = exp_radar.blocks(radar_gap, radar_gap)
                     for blk in exp_blocks:
                         blk.is_visible = lambda: bool(_RESET_RADAR_EXPANDED)
                     out += exp_blocks
@@ -3845,39 +4184,1963 @@ def _hub_bento_blocks(
                 dash_on = bool(snapshot.settings.get("dashboard_enabled", True))
                 dash_act = open_dash if (callable(open_dash) and dash_on) else None
 
-                def paint_telemetry(pen: Pen, w: float, h: float) -> None:
+                tel_block_h = 34.0 if dense_hub else 45.0
+                tel_pill_h = 28.0 if dense_hub else 38.0
+                tel_ty = 2.0 if dense_hub else 3.0
+                tel_base_off = 18.0 if dense_hub else 23.5
+
+                def paint_telemetry(
+                    pen: Pen,
+                    w: float,
+                    h: float,
+                    ty: float = tel_ty,
+                    th: float = tel_pill_h,
+                    boff: float = tel_base_off,
+                ) -> None:
                     _draw_cmm_backdrop(pen, w, h)
-                    ty = 3.0
-                    th = 38.0
-                    b = ty + 23.5
+                    b = ty + boff
                     fill, edge, _ = _card_surface_roles("belkins_card", "belkins_card_edge", None)
 
                     # Left Pill: Today (`⚡ Today` · `$388`)
-                    draw_glass_tile(pen, lx0, ty, tile_w, th, 12.0, fill, edge)
-                    symbol(pen, "bolt.fill", lx0 + 13.0, b - 3.8, 11.0, "belkins_flame_rule", "semibold")
+                    draw_glass_tile(pen, lx0, ty, tile_w, th, 10.0, fill, edge)
+                    symbol(pen, "bolt.fill", lx0 + 13.0, b - 3.8, 10.5, "belkins_flame_rule", "semibold")
                     text(pen, "Today", "primary_med", "belkins_cmm_sub", lx0 + 28.0, b)
                     text(pen, _compact_usd_str(usd_today), "hero_name", "label", lx0 + tile_w - 14.0, b, right=True)
 
                     # Right Pill: 30d (`◈ 30d` · `$58.1K`)
-                    draw_glass_tile(pen, rx0, ty, tile_w, th, 12.0, fill, edge)
-                    symbol(pen, "sparkles", rx0 + 13.0, b - 3.8, 11.0, "belkins_cmm_icon", "semibold")
+                    draw_glass_tile(pen, rx0, ty, tile_w, th, 10.0, fill, edge)
+                    symbol(pen, "sparkles", rx0 + 13.0, b - 3.8, 10.5, "belkins_cmm_icon", "semibold")
                     text(pen, "30d", "primary_med", "belkins_cmm_sub", rx0 + 28.0, b)
                     text(pen, _compact_usd_str(usd_30d), "hero_name", "label", rx0 + tile_w - 14.0, b, right=True)
 
                 burn_key = "belkins-party-burn-velocity" if key_prefix == "belkins-hub" else f"{key_prefix}-burn-velocity"
                 out.append(
                     Block(
-                        45.0,
+                        tel_block_h,
                         paint_telemetry,
                         key=burn_key,
                         ax=f"Today Burn {format_usd(usd_today)} ({xp_str}), 30d Spend {format_usd(usd_30d)}, 7d average {format_usd(avg_7d)} per day.",
-                        tooltip=f"Today: {format_usd(usd_today)} · {format_tokens(tok_today)} tokens ({xp_str})\n30d: {format_usd(usd_30d)} · {format_usd(avg_7d)}/d avg · {sess_cnt} active CLI sessions\nClick to open the full HTML Usage Dashboard.",
+                        tooltip=f"Today: {format_usd(usd_today)} · {format_tokens(tok_today)} tokens ({xp_str})\n30d: {format_usd(usd_30d)} · {format_usd(avg_7d)}/d avg · {sess_cnt} active CLI sessions\nClick to open the full HTML Command Center.",
                         action=dash_act,
                         no_hover_bg=True,
                     )
                 )
 
     return out
+
+
+# ----------------------------------------- Antigravity & Gemini Models Tab ---
+
+_AGY_PLACEHOLDER_RE = re.compile(r"\bMODEL_PLACEHOLDER_[A-Za-z0-9_]+\b", re.IGNORECASE)
+_AGY_EMAIL_RE = re.compile(r"[^\s@<>\"']+@[^\s@<>\"']+\.[^\s@<>\"']+")
+_AGY_SECRET_RE = re.compile(r"\b(?:AIza[0-9A-Za-z_\-]{20,}|Bearer\s+\S+)\b", re.IGNORECASE)
+_AGY_PLAN_LABELS: dict[str, str] = {
+    "auto": "Auto",
+    "free": "Free",
+    "pro": "Pro",
+    "ultra": "Ultra",
+    "enterprise": "Ent",
+}
+_AGY_MONTHS: tuple[str, ...] = (
+    "",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
+def _safe_agy_str(val: Any, *, max_len: int = 100) -> str:
+    """Defense-in-depth sanitizer: never render placeholders, emails, or secrets."""
+    s = str(val or "").strip()
+    if not s or _AGY_PLACEHOLDER_RE.fullmatch(s):
+        return ""
+    s = _AGY_PLACEHOLDER_RE.sub("", s)
+    s = _AGY_EMAIL_RE.sub("", s)
+    s = _AGY_SECRET_RE.sub("", s)
+    s = " ".join(s.split())
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 1)].rstrip() + "…"
+    return s
+
+
+def _short_ver(raw: Any) -> str:
+    """``'2.35.2'`` -> ``'2.35'``; ``''`` -> ``''``."""
+    s = _safe_agy_str(raw, max_len=24).lstrip("vV")
+    if not s:
+        return ""
+    parts = s.split(".")
+    return ".".join(parts[:2]) if len(parts) >= 2 else s
+
+
+def _parse_iso_dep_date(deprecation_date: Any) -> dt.date | None:
+    raw = _safe_agy_str(deprecation_date, max_len=24)
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw)
+    if not m:
+        return None
+    try:
+        return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _agy_sunset_label(deprecation_date: Any, now: float | None = None) -> str:
+    raw = _safe_agy_str(deprecation_date, max_len=24)
+    if not raw:
+        return ""
+    dep = _parse_iso_dep_date(raw)
+    if dep is not None:
+        mon_day = f"{_AGY_MONTHS[dep.month]} {dep.day}"
+        if now is not None:
+            try:
+                today = dt.datetime.fromtimestamp(float(now), tz=dt.timezone.utc).date()
+                if dep == today:
+                    return "Sunsetting today"
+                if dep < today:
+                    return f"Retired {mon_day}"
+            except (OSError, OverflowError, ValueError):
+                pass
+        return f"Sunset {mon_day}"
+    return f"Sunset {raw}"
+
+
+def _agy_ctx_label(context_tokens: Any) -> str:
+    if context_tokens is None or isinstance(context_tokens, bool):
+        return ""
+    try:
+        n = int(context_tokens)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return ""
+    if n >= 1_000_000:
+        val = n / 1_048_576.0 if n % 1_048_576 == 0 else n / 1_000_000.0
+        return f"{int(round(val))}M" if abs(val - round(val)) < 0.05 else f"{val:.1f}M"
+    if n >= 1_000:
+        return f"{int(round(n / 1_000.0))}K"
+    return str(n)
+
+
+def _agy_reset_countdown(resets_at_epoch: Any, reset_label: Any, now: float) -> str:
+    if resets_at_epoch is not None and not isinstance(resets_at_epoch, bool):
+        try:
+            ep = float(resets_at_epoch)
+        except (TypeError, ValueError):
+            ep = 0.0
+        if math.isfinite(ep) and ep > float(now):
+            secs = ep - float(now)
+            if secs < 60.0:
+                return "↺ <1m"
+            if secs < 3_600.0:
+                mins = max(1, int(round(secs / 60.0)))
+                return "↺ 1h" if mins >= 60 else f"↺ {mins}m"
+            if secs < 86_400.0:
+                hrs = max(1, int(round(secs / 3_600.0)))
+                return "↺ 1d" if hrs >= 24 else f"↺ {hrs}h"
+            days = max(1, int(round(secs / 86_400.0)))
+            return f"↺ {days}d"
+    lbl = _safe_agy_str(reset_label, max_len=24)
+    return f"↺ {lbl}" if lbl else ""
+
+
+def _agy_model_meta(row: Any, now: float | None = None) -> tuple[str, str]:
+    """Return ``(meta_text, role)`` for a compact 24pt model matrix row."""
+    status = str(getattr(row, "status", "plan_ok") or "plan_ok").lower()
+    dep_raw = getattr(row, "deprecation_date", None)
+    sunset = _agy_sunset_label(dep_raw, now=now)
+    if sunset:
+        # Avoid repeating the pill label when pill already displays Sunsetting today / Retired
+        if status in ("retired", "sunset_today") or sunset.startswith(("Retired", "Sunsetting")):
+            return "", "belkins_cmm_sub"
+        return sunset, "warn_text"
+    parts: list[str] = []
+    ctx = _agy_ctx_label(getattr(row, "context_tokens", None))
+    if ctx:
+        parts.append(ctx)
+    levels = tuple(getattr(row, "thinking_levels", ()) or ())
+    if levels:
+        top_lvl = _safe_agy_str(levels[-1], max_len=12)
+        if top_lvl:
+            parts.append(top_lvl)
+    elif getattr(row, "tier_badge", None):
+        tb = _safe_agy_str(getattr(row, "tier_badge", ""), max_len=12)
+        if tb and tb not in ("All", "Pro+"):
+            parts.append(tb)
+    return " · ".join(parts), "belkins_cmm_sub"
+
+
+def _agy_status_visual(row: Any, probe_mode: str, now: float | None = None) -> tuple[str, str, str, str]:
+    """Return ``(dot_role, pill_label, text_role, bg_role)`` for one model row."""
+    status = str(getattr(row, "status", "plan_ok") or "plan_ok").lower()
+    raw_lbl = _safe_agy_str(getattr(row, "status_label", ""), max_len=20)
+    live_verified = bool(getattr(row, "live_verified", False))
+    used_pct = getattr(row, "used_pct", None)
+    tier_badge = _safe_agy_str(getattr(row, "tier_badge", ""), max_len=12) or "Pro+"
+    dep = _parse_iso_dep_date(getattr(row, "deprecation_date", None))
+    today: dt.date | None = None
+    if dep is not None and now is not None:
+        try:
+            today = dt.datetime.fromtimestamp(float(now), tz=dt.timezone.utc).date()
+        except (OSError, OverflowError, ValueError):
+            today = None
+
+    if status == "retired" or (dep is not None and today is not None and dep < today):
+        ret_lbl = f"Retired {_AGY_MONTHS[dep.month]} {dep.day}" if dep is not None else (raw_lbl or "Retired")
+        return "belkins_crit_fill", ret_lbl, "crit_text", "belkins_crit_pill"
+    if status == "sunset_today" or (
+        dep is not None and today is not None and dep == today and status in ("ready", "plan_ok")
+    ):
+        return "belkins_warn_fill", "Sunsetting today", "warn_text", "belkins_warn_pill"
+    if status == "ready":
+        if probe_mode in ("live_api", "live_api+cli") and live_verified:
+            lbl = "Live API"
+        else:
+            lbl = raw_lbl or "Ready"
+        return "belkins_good_fill", lbl, "good_text", "belkins_good_pill"
+    if status == "plan_ok":
+        return "belkins_agy_rule", (raw_lbl or "Plan ✓"), "belkins_agy_text", "belkins_agy_pill"
+    if status == "warn":
+        lbl = f"{int(round(float(used_pct)))}%" if isinstance(used_pct, (int, float)) else (raw_lbl or "Warn")
+        return "belkins_warn_fill", lbl, "warn_text", "belkins_warn_pill"
+    if status == "capped":
+        return "belkins_crit_fill", "Capped", "crit_text", "belkins_crit_pill"
+    if status == "degraded":
+        return "belkins_warn_fill", "Degraded", "warn_text", "belkins_warn_pill"
+    if status == "locked":
+        return "dead_fill", (raw_lbl or tier_badge), "belkins_plan_text", "belkins_plan_pill"
+    return "belkins_crit_fill", (raw_lbl or "Unavail"), "crit_text", "belkins_crit_pill"
+
+
+def _agy_model_tooltip(row: Any, now: float | None = None) -> str:
+    name = _safe_agy_str(getattr(row, "display_name", ""), max_len=64) or "Gemini Model"
+    mid = _safe_agy_str(getattr(row, "model_id", ""), max_len=64)
+    st_lbl = _safe_agy_str(getattr(row, "status_label", ""), max_len=24) or str(getattr(row, "status", "") or "")
+    lines = [f"{name} ({mid}) · {st_lbl}" if mid else f"{name} · {st_lbl}"]
+    ctx = _agy_ctx_label(getattr(row, "context_tokens", None))
+    out_ctx = _agy_ctx_label(getattr(row, "output_tokens", None))
+    levels = tuple(_safe_agy_str(lv, max_len=12) for lv in (getattr(row, "thinking_levels", ()) or ()) if _safe_agy_str(lv))
+    meta_parts: list[str] = []
+    if ctx:
+        meta_parts.append(f"Context {ctx}")
+    if out_ctx:
+        meta_parts.append(f"Max out {out_ctx}")
+    if levels:
+        meta_parts.append("Thinking: " + "/".join(levels))
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
+    plans = tuple(_AGY_PLAN_LABELS.get(str(p).lower(), str(p).title()) for p in (getattr(row, "plans", ()) or ()))
+    if plans:
+        lines.append("Plans: " + ", ".join(plans))
+    sunset = _agy_sunset_label(getattr(row, "deprecation_date", None), now=now)
+    if sunset:
+        lines.append(f"Deprecation: {sunset}")
+    used = getattr(row, "used_pct", None)
+    if isinstance(used, (int, float)) and not isinstance(used, bool):
+        lines.append(f"Live bucket used: {format_pct(float(used))}")
+    return "\n".join(lines)
+
+
+def _hub_antigravity_strip_block(
+    snapshot: Any,
+    *,
+    key_prefix: str = "belkins-hub",
+) -> Block | None:
+    """Compact 36pt Antigravity & Gemini 4 glass strip shown below Claude/Codex on all 4 Hub views."""
+    if not bool(snapshot.settings.get("antigravity_enabled", True)):
+        return None
+    agy = getattr(snapshot, "antigravity", None)
+    if agy is None:
+        return None
+    probe_mode = str(getattr(agy, "probe_mode", "") or "").lower()
+    if probe_mode == "disabled":
+        return None
+
+    models = [
+        m
+        for m in (getattr(agy, "models", ()) or ())
+        if _safe_agy_str(getattr(m, "display_name", "")) and _safe_agy_str(getattr(m, "model_id", ""))
+    ]
+    g4 = [m for m in models if getattr(m, "family", "") == "gemini-4" and str(getattr(m, "status", "")).lower() != "retired"]
+    total = len(g4)
+    ready_cnt = sum(1 for m in g4 if str(getattr(m, "status", "")).lower() == "ready")
+    plan_cnt = sum(1 for m in g4 if str(getattr(m, "status", "")).lower() in ("ready", "plan_ok", "sunset_today"))
+    capped_cnt = sum(1 for m in g4 if str(getattr(m, "status", "")).lower() == "capped")
+    health = getattr(agy, "service_health", None)
+    h_status = str(getattr(health, "status", "") or "").lower()
+
+    if h_status == "outage":
+        status_phrase = "Outage"
+        dot_role = "belkins_crit_fill"
+    elif h_status == "degraded":
+        status_phrase = "Degraded"
+        dot_role = "belkins_warn_fill"
+    elif total > 0 and capped_cnt == total:
+        status_phrase = "Capped"
+        dot_role = "belkins_crit_fill"
+    elif ready_cnt > 0:
+        status_phrase = f"{ready_cnt}/{total} Ready"
+        dot_role = "belkins_good_fill"
+    elif total > 0:
+        status_phrase = f"{plan_cnt}/{total} ✓"
+        dot_role = "belkins_agy_rule"
+    else:
+        status_phrase = "Catalog"
+        dot_role = "belkins_agy_rule"
+
+    act = getattr(agy, "activity", None)
+    app_v = _short_ver(getattr(act, "app_version", "")) if act is not None else ""
+    ver_suffix = f" · App v{app_v}" if app_v else ""
+    label_txt = f"Antigravity · Gemini 4 ({status_phrase}){ver_suffix}"
+
+    def paint_strip(pen: Pen, w: float, h: float) -> None:
+        _draw_cmm_backdrop(pen, w, h)
+        fill, edge, _ = _card_surface_roles("belkins_tile_agy", "belkins_card_edge", None)
+        draw_glass_tile(pen, CARD_X, 2.0, W - 2 * CARD_X, 32.0, 9.0, fill, edge)
+        b = 21.8
+        symbol(pen, "atom", X0 - 3.0, b - 4.0, 11.0, "belkins_agy_rule", "semibold")
+        pen.circle(X0 + 11.0, b - 6.6, 5.0, dot_role)
+        pill_s = "Models ▸"
+        pw = _pill_w(pen, pill_s)
+        pen.pill(pill_s, X1 + 2.0 - pw, b - 0.5, F["tag"][0], role="belkins_agy_text", bg="belkins_agy_pill", weight="semibold")
+        text(
+            pen,
+            label_txt,
+            "caption_med",
+            "label",
+            X0 + 19.5,
+            b,
+            maxw=max(60.0, (X1 + 2.0 - pw - 5.0) - (X0 + 19.5)),
+        )
+
+    tip_lines = [label_txt]
+    if h_status in ("degraded", "outage"):
+        hl = _safe_agy_str(getattr(health, "headline", ""), max_len=100)
+        if hl:
+            tip_lines.append(f"GCP Gemini Health: {hl}")
+    tip_lines.append("Click to open the Antigravity & Gemini Models Availability tab")
+    tip = "\n".join(tip_lines)
+
+    return Block(
+        36.0,
+        paint_strip,
+        key=f"{key_prefix}-agy-strip",
+        ax=f"{label_txt}. Open Antigravity models tab.",
+        tooltip=tip,
+        action=lambda: set_active_tab("antigravity"),
+        keep_open=True,
+        no_hover_bg=True,
+    )
+
+
+def _hub_capacity_strip_block(
+    snapshot: Any,
+    actions: ThemeActions,
+    *,
+    key_prefix: str = "belkins-hub",
+) -> Block | None:
+    """Compact 36 pt Mac strip (SPEC-CAPACITY 4.13), modelled on the AGY strip.
+
+    ``Mac +4 · orbit-7c 2.1 GB · Browser 3.4 GB`` with the state word in a pill
+    tinted by the snapshot's severity; every other figure (machine lines,
+    every holder, the panel's own footprint) is in the tooltip. An alarm takes
+    the holders' place on the strip itself (``Mac +4 · node vitest · growing
+    fast``), and on a Mac whose state is calm the pill says ``runaway`` (or
+    ``over cap``) in the warning tone: this is the default layout, and a
+    tooltip is not where a process growing by gigabytes may hide.
+    Absent snapshot, absent strip. A failed pass reads "readings unavailable"
+    with its notes in the tooltip and draws no figure, and so does a reading the
+    control room calls not current (``control.machine_current``, SPEC-CAPACITY 13.8):
+    the strip then says ``reading not current`` and keeps no figure. A click
+    opens the Mac tab and keeps the menu open (SPEC-CAPACITY 13.5); Activity
+    Monitor moved to that tab's machine line.
+
+    A leftover that asks for attention (SPEC-CAPACITY 12.5) takes the alarm's
+    place when nothing outranks it (the order is in :func:`themes.capacity_view`:
+    the critical state and a runaway that is not itself a leftover come first),
+    ``Mac +4 · node vitest · left behind``, and the pill becomes the action:
+    ``Stop``, ``Stop 3`` (every proven one), ``stopping…`` (nothing to click) or
+    ``Force stop``. A click on the pill asks first (the menu closes for the sheet);
+    a click anywhere else on the strip, and Return or VoiceOver when no Stop is
+    offered, opens the Mac tab with the menu kept open. No new height: the strip
+    stays 36 pt.
+    """
+    from .. import control as CTL
+    from . import _cap_name, capacity_holders_line, capacity_view
+
+    view = capacity_view(getattr(snapshot, "capacity", None))
+    if view is None:
+        return None
+    room = getattr(snapshot, "control", None)
+    current = room is None or CTL.machine_current(room)
+    stop_act: Callable[[], Any] | None = None
+    stop_says = ""
+    if view.ok:
+        from ..capacity import headroom_token
+
+        token = headroom_token(snapshot.capacity) if current else ""
+        beside = view.alert_line or (capacity_holders_line(view, 2) if current else "")
+        head_txt = f"Mac {token}".strip()  # no figure when not current: the pill says so
+        label_txt = " · ".join(part for part in (head_txt, beside) if part)
+        state = view.detail.split(" · ")[-1] if view.detail else ""
+        pill_s = (view.alert_word if view.severity == "ok" else "") or state or "Mac"
+        pill_role = SEV_TEXT.get(view.tone, "label")
+        pill_bg = {"warn": "belkins_warn_pill", "crit": "belkins_crit_pill"}.get(view.tone, "belkins_good_pill")
+        dot_role = SEV_FILL.get(view.tone, "belkins_good_fill")
+        if not current:
+            # An old reading's state word would be drawn as if it held now: say what is known.
+            pill_s, pill_role, pill_bg, dot_role = "not current", "belkins_plan_text", "belkins_plan_pill", "dead_fill"
+        if view.leftover_pill:
+            pill_s = view.leftover_pill
+            pill_role = SEV_TEXT.get("warn", "label")
+            pill_bg = "belkins_warn_pill"
+            targets = tuple(view.leftover_targets)
+            if targets and view.leftover_force:
+                target = targets[0]
+                force_stop = getattr(actions, "capacity_force_stop", None)
+                if callable(force_stop):
+                    stop_act = lambda: force_stop(target)  # noqa: E731
+                stop_says = f"force stops {_cap_name(target.label)} after asking"
+            elif targets:
+                stop = getattr(actions, "capacity_stop", None)
+                if callable(stop):
+                    stop_act = lambda: stop(targets)  # noqa: E731
+                stop_says = (f"stops {_cap_name(targets[0].label)} after asking" if len(targets) == 1
+                             else f"stops all {len(targets)} left behind after asking")
+            else:
+                stop_says = "a Stop is under way, nothing to click"
+    else:
+        label_txt = "Mac · readings unavailable"
+        pill_s, pill_role, pill_bg, dot_role = "no reading", "belkins_plan_text", "belkins_plan_pill", "dead_fill"
+
+    tip_lines = [f"Mac: {view.headline}" if current else
+                 f"Mac: the last reading is not current (it was: {view.headline})"]
+    if view.ok:
+        tip_lines += [line for line in view.tooltip.split("\n")[1:] if line]
+    listed = False
+    for row in view.section_rows():
+        if row.group == "leftovers":
+            continue
+        tip_lines.append(f"{row.left}: {row.right}" if row.right else row.left)
+    lefts = view.group("leftovers")
+    if lefts:
+        tip_lines.append("Leftovers:")
+        for row in lefts:
+            tip_lines.append(f"  {row.left}: {row.right}" + (f", {row.note}" if row.note else ""))
+            listed = listed or str(getattr(row.leftover, "klass", "")) == "listed"
+        if listed:
+            tip_lines.append("A detached one is stopped with bswap capacity stop <token> "
+                             "(bswap capacity orphans lists the tokens).")
+    if stop_says:
+        tip_lines.append(f"{pill_s}: {stop_says}.")
+    tip_lines.append("Click to open the Mac tab" if not stop_says else "Click elsewhere to open the Mac tab")
+    tip = "\n".join(tip_lines)
+
+    def paint_strip(pen: Pen, w: float, h: float) -> None:
+        _draw_cmm_backdrop(pen, w, h)
+        fill, edge, _ = _card_surface_roles("belkins_card", "belkins_card_edge", None)
+        draw_glass_tile(pen, CARD_X, 2.0, W - 2 * CARD_X, 32.0, 9.0, fill, edge)
+        b = 21.8
+        symbol(pen, "memorychip", X0 - 3.0, b - 4.0, 11.0, "belkins_cmm_icon", "semibold")
+        pen.circle(X0 + 11.0, b - 6.6, 5.0, dot_role)
+        pw = _pill_w(pen, pill_s)
+        pen.pill(pill_s, X1 + 2.0 - pw, b - 0.5, F["tag"][0], role=pill_role, bg=pill_bg, weight="semibold")
+        text(
+            pen,
+            label_txt,
+            "caption_med",
+            "label",
+            X0 + 19.5,
+            b,
+            maxw=max(60.0, (X1 + 2.0 - pw - 5.0) - (X0 + 19.5)),
+        )
+
+    # The menu stays open for the tab switch and closes for a Stop, whose sheet waits for it to
+    # close: keep_open is set per click on the block itself, as the footer dock does.
+    strip_ref: list[Block] = []
+
+    def open_mac() -> None:
+        for blk in strip_ref:
+            blk.keep_open = True
+        set_active_tab("mac")
+
+    stop_click: Callable[[], None] | None = None
+    if stop_act is not None:
+        def stop_click(act: Callable[[], Any] = stop_act) -> None:
+            for blk in strip_ref:
+                blk.keep_open = False
+            act()
+
+    on_click_x: Callable[[float], None] | None = None
+    if stop_click is not None:
+        pill_x0 = X1 + 2.0 - _pill_w(_Measure(), pill_s)
+
+        def on_click_x(click_x: float) -> None:
+            # The pill, with the 4 pt of slack every Belkins pill row gives a finger.
+            if pill_x0 - 4.0 <= float(click_x) <= X1 + 6.0:
+                stop_click()
+            else:
+                open_mac()
+
+    if stop_says:
+        ax = f"{label_txt}. {pill_s} button: {stop_says}. A click elsewhere opens the Mac tab."
+    else:
+        ax = f"{label_txt}. {pill_s}. Opens the Mac tab."
+    block = Block(
+        36.0,
+        paint_strip,
+        key=f"{key_prefix}-cap-strip",
+        ax=ax,
+        tooltip=tip,
+        # Return and VoiceOver press the button the label names; a click goes by where it lands.
+        action=stop_click or open_mac,
+        on_click_x=on_click_x,
+        keep_open=stop_click is None,
+        no_hover_bg=True,
+    )
+    strip_ref.append(block)
+    return block
+
+
+# ------------------------------------------------- Mac tab (SPEC-CAPACITY 13.5) ---
+#
+# The control room's tab. Every word of a session row, the start-another sentence, the
+# helpers line and the fold line come from ``control`` (one spelling for the tab, the native
+# menus and the CLI); the machine's figures and the leftover rows come from
+# ``themes.capacity_view`` exactly as the Hub strip and section 12 draw them. Nothing here reads
+# a clock: a duration is taken at the room's own ``built_at``, so the same room draws the same
+# text whenever the menu is rebuilt.
+
+MAC_BUDGET_PT = 760.0
+"""The whole menu's height budget (SPEC-CAPACITY 13.5)."""
+MAC_ALWAYS_PT = 143.0
+"""What every tab shows in the worst case: the full hero 68, the tab bar 35 and the dock 40
+(.research/probes/mac-tab-budget.txt). The tab folds as if the full hero were always drawn."""
+MAC_ROW_PT = 24.0
+MAC_LINE_PT = 20.0
+MAC_CAPTION_PT = 14.0
+MAC_SENTENCE_LINE_PT = 15.0
+MAC_ATTENTION_SHOWN = 4
+"""Leftovers that ask for attention drawn one by one before the rest fold behind Stop all."""
+_MAC_NEEDS_YOU = ("credits", "limit", "waiting")
+_MAC_QUIET = ("idle", "shell")
+# A session row's columns, right to left from X1. Measured with _Measure on 4 Dec 2026 at the
+# widest texts the cells can give: "background 30m+" 92.0 pt (caption), "1023 MB" 46.1 pt,
+# "$99.99+" and "$1,235+" 43.4 pt, "#12" 20.1 pt (num_small). The name gets what is left:
+# 75 pt (about 13 characters in secondary_med), 126 pt when the memory column is dropped.
+_MAC_COL_STATE = 93.0
+_MAC_COL_MEM = 47.0
+_MAC_COL_SPEND = 44.0
+_MAC_COL_ACCT = 21.0
+_MAC_COL_GAP = 4.0
+_MAC_NAME_X = X0 + 12.0
+_MAC_STATE_DOT = {"credits": "belkins_crit_fill", "limit": "belkins_crit_fill",
+                  "waiting": "belkins_warn_fill", "working": "belkins_good_fill"}
+_MAC_STATE_TEXT = {"credits": "crit_text", "limit": "crit_text", "waiting": "warn_text"}
+_MAC_PLAIN_PILL = ("belkins_plan_text", "belkins_plan_pill")
+
+
+@dataclass(frozen=True)
+class MacFold:
+    """How far the Mac tab has folded to fit (SPEC-CAPACITY 13.5's order)."""
+
+    caption: bool = True
+    """The column caption over the session rows."""
+    hidden: tuple[Any, ...] = ()
+    """Session lines folded into ``control.more_line``: idle and shell first, then working."""
+    listed: bool = True
+    """Listed leftovers drawn one by one (False: one ``+N listed`` line)."""
+    attention_all: bool = True
+    """Every attention leftover drawn (False: the ones past four fold behind Stop all)."""
+    holders: bool = True
+    """The holders line drawn (False: its text moves into the machine line's tooltip)."""
+
+
+def _mac_fold_steps(room: Any) -> Any:
+    """Every fold, least first. Never folded: Card A's head and sentence, the alarms and notes,
+    and rows that wait, sit at a limit or are out of credits."""
+    fold = MacFold()
+    yield fold
+    fold = replace(fold, caption=False)
+    yield fold
+    sessions = tuple(getattr(room, "sessions", ()) or ())
+    order = {id(line): i for i, line in enumerate(sessions)}
+
+    def smallest(lines: list[Any]) -> list[Any]:
+        # An unread footprint is not known to be large: it folds first, then the smallest; among
+        # equals the row the model put lower goes first.
+        return sorted(lines, key=lambda ln: (-1 if ln.footprint is None else int(ln.footprint), -order[id(ln)]))
+
+    quiet = smallest([ln for ln in sessions if ln.state in _MAC_QUIET])
+    for i in range(1, len(quiet) + 1):
+        fold = replace(fold, hidden=tuple(quiet[:i]))
+        yield fold
+    busy = smallest([ln for ln in sessions if ln.state not in _MAC_NEEDS_YOU + _MAC_QUIET])
+    for j in range(1, len(busy) + 1):
+        fold = replace(fold, hidden=tuple(quiet) + tuple(busy[:j]))
+        yield fold
+    fold = replace(fold, listed=False)
+    yield fold
+    fold = replace(fold, attention_all=False)
+    yield fold
+    yield replace(fold, holders=False)
+
+
+def _mac_wrap(text_s: str, fk: str, width: float) -> list[str]:
+    """*text_s* in lines no wider than *width*, broken at spaces, measured. Nothing is cut."""
+    m = _Measure()
+    lines: list[str] = []
+    cur = ""
+    for word in text_s.split():
+        trial = f"{cur} {word}" if cur else word
+        if cur and text_w(m, trial, fk) > width:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _mac_sentence(room: Any) -> tuple[list[str], str, str]:
+    """The start-another sentence as drawn lines, its font and its role. Two lines of
+    ``secondary_med`` carry most sentences the model writes; a longer one steps down to
+    ``caption_med``, then to ``caption`` (the longest, both halves tight with the quota's switch
+    phrase, is 565 pt there: two lines of 308), and one longer still keeps every line: the
+    sentence is never cut. Its role is the model's tone (``control.sentence_tone``), the one
+    every surface uses; no tone is the plain label."""
+    from .. import control as CTL
+
+    if room is None:
+        sentence = "Start another: not known · sessions could not be read"
+    else:
+        sentence = str(room.start.sentence or "") or "Start another: not known"
+    for fk in ("secondary_med", "caption_med", "caption"):
+        lines = _mac_wrap(sentence, fk, W_INNER)
+        if len(lines) <= 2:
+            break
+    return lines, fk, SEV_TEXT.get(CTL.sentence_tone(None if room is None else room.start), "label")
+
+
+def _mac_line(text_s: str, role: str = "belkins_cmm_sub", *, fk: str = "caption_med", chevron: bool = False,
+              icon: str = "") -> Callable[[Any, float], float]:
+    """One 20 pt line of Card A or a fold line."""
+    def draw(pen: Any, y0: float) -> float:
+        b = y0 + 14.0
+        x = X0
+        if icon:
+            symbol(pen, icon, X0, b - 3.6, 9.5, role, "semibold")
+            x = X0 + 14.0
+        right = X1 - (12.0 if chevron else 0.0)
+        text(pen, text_s, fk, role, x, b, maxw=right - x)
+        if chevron:
+            symbol(pen, "chevron.right", X1 - 7.0, b - 3.4, 8.0, "belkins_cmm_sub", "semibold")
+        return y0 + MAC_LINE_PT
+
+    return draw
+
+
+def _mac_card_a(snapshot: Any, actions: ThemeActions, room: Any, view: Any, fold: MacFold, off: bool) -> _Card:
+    """Card A: the figure and the state, the sentence, the alarms and notes, one machine line
+    that opens Activity Monitor, one holders line."""
+    from .. import capacity as C
+    from .. import control as CTL
+    from . import capacity_holders_line
+
+    cap = getattr(snapshot, "capacity", None)
+    current = CTL.machine_current(room) if room is not None else not bool(getattr(cap, "stale", False))
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+
+    figure = ""
+    if view is None:
+        pill_s, (pill_role, pill_bg) = ("off" if off else "not read"), _MAC_PLAIN_PILL
+        head_tip = ("Mac readings are off. The session rows keep everything but memory." if off
+                    else "The Mac has not been read yet.")
+    elif not view.ok:
+        pill_s, (pill_role, pill_bg) = "no reading", _MAC_PLAIN_PILL
+        head_tip = view.tooltip
+    elif not current:
+        pill_s, (pill_role, pill_bg) = "not current", _MAC_PLAIN_PILL
+        head_tip = f"The last reading is not current (it was: {view.headline})."
+    else:
+        figure = C.headroom_token(cap)
+        word = view.head[len(figure):].lstrip(" ·") if figure and view.head.startswith(figure) else view.head
+        pill_s = word or "Mac"
+        pill_role = SEV_TEXT.get(view.tone, "label")
+        pill_bg = {"warn": "belkins_warn_pill", "crit": "belkins_crit_pill"}.get(view.tone, "belkins_good_pill")
+        head_tip = view.tooltip
+
+    def draw_head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        symbol(pen, "memorychip", X0, base - 4.2, 11.5, "belkins_cmm_aqua", "semibold")
+        tw = text(pen, "Mac", "title", "label", X0 + 18.0, base)
+        if figure:
+            text(pen, figure, "num", "label", X0 + 18.0 + tw + 7.0, base)
+        pw = _pill_w(pen, pill_s)
+        pen.pill(pill_s, X1 - pw, base - 0.5, F["tag"][0], role=pill_role, bg=pill_bg, weight="semibold")
+        return base + HEAD_AFTER
+
+    card.add(draw_head, key="belkins-mac-head", tooltip=head_tip,
+             ax=f"Mac{(' ' + figure) if figure else ''}: {pill_s}")
+
+    lines, fk, role = _mac_sentence(room)
+
+    def draw_sentence(pen: Any, y0: float) -> float:
+        for i, line in enumerate(lines):
+            text(pen, line, fk, role, X0, y0 + 11.5 + i * MAC_SENTENCE_LINE_PT)
+        return y0 + 4.0 + MAC_SENTENCE_LINE_PT * len(lines)
+
+    sentence = " ".join(lines)
+    card.add(draw_sentence, key="belkins-mac-sentence", tooltip=sentence, ax=sentence)
+
+    if view is not None and view.ok:
+        if cap.state == C.STATE_CRITICAL:
+            crit = next((t for t in view.tooltip.split("\n") if t.startswith("Memory pressure is critical")), "")
+            if crit:
+                # The words before the colon fit the line; the whole sentence is its tooltip.
+                card.add(_mac_line(crit.split(":")[0], "crit_text"), key="belkins-mac-critical", tooltip=crit,
+                         ax=crit)
+        attention_ids = {(int(lf.pid), int(lf.start_us)) for lf in tuple(cap.leftovers or ())
+                         if str(lf.klass) in C.LEFTOVER_ATTENTION}
+        for i, (row, run) in enumerate(zip(view.group("runaways"), tuple(cap.runaways or ()))):
+            if (int(run.pid), int(run.start_us)) in attention_ids:
+                continue  # it is drawn once, as the leftover row that can stop it
+            line_s = f"Runaway: {row.left} · {row.right}"
+            card.add(_mac_line(line_s, "warn_text"), key=f"belkins-mac-runaway-{i}", tooltip=row.tip, ax=line_s)
+        for row in view.group("self"):
+            if row.tone:
+                line_s = f"{row.left} · {row.right}"
+                card.add(_mac_line(line_s, "warn_text"), key="belkins-mac-self", ax=line_s,
+                         tooltip="The panel's own footprint is over its memory cap.")
+    if view is not None:
+        for i, row in enumerate(view.group("note")):
+            card.add(_mac_line(row.left, "warn_text", icon="exclamationmark.triangle.fill"),
+                     key=f"belkins-mac-note-{i}", tooltip=row.left, ax=row.left)
+    elif off:
+        off_s = "Mac readings are off: no memory figures"
+        card.add(_mac_line(off_s), key="belkins-mac-off", tooltip=off_s, ax=off_s)
+
+    holders = tuple(view.holders) if view is not None and view.ok else ()
+    holders_tip = "\n".join(f"{name}: {C.fmt_size(size)}" for name, size in holders)
+    machine_tip: list[str] = []
+    machine_role = "label"
+    if view is not None and view.ok and cap.machine is not None:
+        rows = {r.left: r for r in view.group("machine")}
+        m = cap.machine
+        parts = [f"Memory {rows['Memory'].right}" if "Memory" in rows else "Memory not read",
+                 f"swap {C.fmt_size(m.swap_used)}"]
+        if m.cpu_busy_pct is not None:
+            parts.append(f"CPU {m.cpu_busy_pct:.0f}%")
+        # An old reading keeps only its memory figure on the line, marked as the last one; the rest
+        # (holders too) stays in the tooltip, so nothing old is drawn as if it held now.
+        if current:
+            # Never an ellipsis in the middle of a figure (a real evening drew "… · CPU…"): the line
+            # keeps whole parts and drops what does not fit, the word "wanted" first, then CPU, then
+            # swap. Every part stays in the tooltip.
+            short = parts[0].replace(" wanted", "")
+            avail = (X1 - 12.0) - X0
+            fits = (" · ".join(c) for c in (parts, [short, *parts[1:]], parts[:2], [short, *parts[1:2]], [short]))
+            machine_s = next((s for s in fits if text_w(_Measure(), s, "caption_med") <= avail), short)
+        else:
+            machine_s = "Last reading: " + parts[0]
+        # Pressure is in the sentence and the tooltip; the line takes its tone (the line is full).
+        pressure = rows.get("Pressure")
+        if pressure is not None and pressure.tone:
+            machine_role = SEV_TEXT.get(pressure.tone, "label")
+        machine_tip = [f"{r.left}: {r.right}" for r in view.group("machine")]
+    else:
+        machine_s = "Open Activity Monitor"
+    if holders and not (fold.holders and current):
+        machine_tip += ["Holding most:" if current else "Holding most at the last reading:", holders_tip]
+    machine_tip.append("Click to open Activity Monitor")
+    opener = getattr(actions, "open_activity_monitor", None)
+    card.add(_mac_line(machine_s, machine_role, chevron=True), key="belkins-mac-machine",
+             tooltip="\n".join(machine_tip), ax=f"{machine_s}. Opens Activity Monitor.",
+             action=opener if callable(opener) else None, keep_open=False, **ROW_HL)
+
+    if holders and fold.holders and current:
+        holders_s = "Holding most: " + capacity_holders_line(view, 2) + (
+            f" · +{len(holders) - 2}" if len(holders) > 2 else "")
+        card.add(_mac_line(holders_s), key="belkins-mac-holders", tooltip=holders_tip, ax=holders_s)
+    card.add(_gap(6.0), key="belkins-mac-a-foot")
+    return card
+
+
+def _mac_card_s(room: Any, fold: MacFold, off: bool) -> _Card:
+    """Card S: one 24 pt row per session (name, account, spend today, memory, state), the
+    rest in its tooltip; the helpers in one line; what folded in one line. No row offers a
+    stop, an end or any signal."""
+    from .. import control as CTL
+
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    sessions = tuple(getattr(room, "sessions", ()) or ())
+    at = float(room.built_at) if room is not None else 0.0
+    heading = CTL.sessions_heading(room)
+    waiting = sum(1 for ln in sessions if ln.state in _MAC_NEEDS_YOU)
+    need_s = ""
+    if waiting:
+        need_s = (f"{waiting} waiting" if all(ln.state == "waiting" for ln in sessions if ln.state in _MAC_NEEDS_YOU)
+                  else f"{waiting} need you")
+
+    def draw_head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        symbol(pen, "terminal.fill", X0, base - 4.0, 11.5, "belkins_cmm_aqua", "semibold")
+        text(pen, heading, "title", "label", X0 + 18.0, base)
+        if need_s:
+            pw = _pill_w(pen, need_s)
+            pen.pill(need_s, X1 - pw, base - 0.5, F["tag"][0], role="warn_text", bg="belkins_warn_pill",
+                     weight="semibold")
+        return base + HEAD_AFTER
+
+    card.add(draw_head, key="belkins-mac-sessions-head", ax=heading + (f", {need_s}" if need_s else ""),
+             tooltip="Claude Code sessions on this Mac: account, spend today, memory and state.\n"
+                     "Helper sessions of other tools are counted in one line, not as rows.")
+
+    state_x0 = X1 - _MAC_COL_STATE
+    mem_r = state_x0 - _MAC_COL_GAP
+    spend_r = mem_r - (0.0 if off else _MAC_COL_MEM + _MAC_COL_GAP)
+    acct_r = spend_r - _MAC_COL_SPEND - _MAC_COL_GAP
+    name_w = (acct_r - _MAC_COL_ACCT - _MAC_COL_GAP) - _MAC_NAME_X
+
+    if sessions and fold.caption:
+        def draw_caption(pen: Any, y0: float) -> float:
+            b = y0 + 10.5
+            text(pen, "acct", "tag", "belkins_cmm_sub", acct_r, b, right=True)
+            text(pen, "today", "tag", "belkins_cmm_sub", spend_r, b, right=True)
+            if not off:
+                text(pen, "memory", "tag", "belkins_cmm_sub", mem_r, b, right=True)
+            text(pen, "state", "tag", "belkins_cmm_sub", state_x0, b)
+            return y0 + MAC_CAPTION_PT
+
+        card.add(draw_caption, key="belkins-mac-sessions-caption")
+    card.add(_hair(), key="belkins-mac-sessions-rule")
+
+    hidden = {id(ln) for ln in fold.hidden}
+    for i, line in enumerate(sessions):
+        if id(line) in hidden:
+            continue
+        cells = CTL.row_cells(line, at=at)
+
+        def draw_row(pen: Any, y0: float, cells: tuple[str, ...] = cells, state: str = line.state) -> float:
+            b = y0 + 16.5
+            pen.circle(X0 + 1.0, b - 7.6, 6.0, _MAC_STATE_DOT.get(state, "belkins_cmm_icon"))
+            name, acct, spend, mem, word = cells
+            text(pen, name, "secondary_med", "label", _MAC_NAME_X, b, maxw=name_w)
+            text(pen, acct, "num_small", "belkins_cmm_sub", acct_r, b, right=True, maxw=_MAC_COL_ACCT)
+            text(pen, spend, "num_small", "label", spend_r, b, right=True, maxw=_MAC_COL_SPEND)
+            if not off:
+                text(pen, mem, "num_small", "label", mem_r, b, right=True, maxw=_MAC_COL_MEM)
+            text(pen, word, "caption", _MAC_STATE_TEXT.get(state, "secondary"), state_x0, b, maxw=_MAC_COL_STATE)
+            return y0 + MAC_ROW_PT
+
+        name, acct, spend, mem, word = cells
+        card.add(draw_row, key=f"belkins-mac-session-{i}", tooltip=CTL.row_tip(line, at=at),
+                 ax=f"{name}: account {acct}, today {spend}" + ("" if off else f", memory {mem}") + f", {word}")
+
+    if room is None:
+        none_s = "Sessions could not be read: this is not a count of zero"
+        card.add(_mac_line(none_s, "warn_text"), key="belkins-mac-sessions-unread", tooltip=none_s, ax=none_s)
+    elif not sessions:
+        none_s = "No Claude Code session is running"
+        card.add(_mac_line(none_s), key="belkins-mac-sessions-none", ax=none_s)
+    more = CTL.more_line(tuple(ln for ln in sessions if id(ln) in hidden))
+    if more:
+        tip = "\n".join(CTL.row_cells(ln, at=at)[0] + " · " + CTL.row_cells(ln, at=at)[4]
+                        for ln in sessions if id(ln) in hidden)
+        card.add(_mac_line(more), key="belkins-mac-sessions-more", tooltip=tip, ax=more)
+    helpers = CTL.helpers_line(room)
+    if helpers:
+        card.add(_mac_line(helpers), key="belkins-mac-helpers", ax=helpers,
+                 tooltip="Sessions another tool started through Claude Code (sdk-cli). They write no "
+                         "transcript the panel reads, so their spend is not recorded.")
+    card.add(_gap(6.0), key="belkins-mac-s-foot")
+    return card
+
+
+def _mac_card_l(actions: ThemeActions, view: Any, fold: MacFold) -> _Card | None:
+    """Card L: the leftover rows with their Stop and evidence line exactly as section 12
+    built them, a Stop all in the head when several are proven. None without leftovers."""
+    from .. import capacity as C
+    from . import _card_leftover_row, capacity_row_action, leftover_action
+
+    if view is None or not view.ok:
+        return None  # no reading, nothing offered
+    lefts = view.group("leftovers")
+    if not lefts:
+        return None
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_attn_rule")
+    proven = tuple(r.leftover for r in lefts
+                   if str(r.leftover.klass) == C.LEFTOVER_PROVEN and leftover_action(r.leftover) == "stop")
+    attention = [r for r in lefts if str(r.leftover.klass) in C.LEFTOVER_ATTENTION]
+    listed = [r for r in lefts if str(r.leftover.klass) not in C.LEFTOVER_ATTENTION]
+    hidden_att = [] if fold.attention_all else attention[MAC_ATTENTION_SHOWN:]
+    hidden = {id(r) for r in hidden_att} | (set() if fold.listed else {id(r) for r in listed})
+    heading = f"Left behind · {len(lefts)}"
+    all_s = f"Stop all {len(proven)}" if len(proven) > 1 else ""
+    stop_all = getattr(actions, "capacity_stop", None)
+
+    def draw_head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        # The warning mark is for a leftover that asks for attention. Processes that are merely
+        # detached get a plain mark: three of them wore the triangle on a real evening.
+        if attention:
+            symbol(pen, "exclamationmark.triangle.fill", X0, base - 4.0, 11.0, "belkins_attn_rule", "semibold")
+        else:
+            symbol(pen, "hourglass", X0, base - 4.0, 11.0, "belkins_cmm_sub", "semibold")
+        text(pen, heading, "title", "label", X0 + 18.0, base)
+        if all_s:
+            pw = _pill_w(pen, all_s)
+            pen.pill(all_s, X1 - pw, base - 0.5, F["tag"][0], role="warn_text", bg="belkins_warn_pill",
+                     weight="semibold")
+        return base + HEAD_AFTER
+
+    head_kw: dict[str, Any] = {}
+    if all_s and callable(stop_all):
+        pill_x0 = X1 - _pill_w(_Measure(), all_s)
+
+        def act_all(targets: tuple[Any, ...] = proven) -> None:
+            stop_all(targets)
+
+        def on_head_x(click_x: float) -> None:
+            if pill_x0 - 4.0 <= float(click_x) <= X1 + 6.0:
+                act_all()
+
+        head_kw = {"action": act_all, "on_click_x": on_head_x, "keep_open": False}
+    card.add(draw_head, key="belkins-mac-left-head",
+             ax=heading + (f". {all_s} button: stops all {len(proven)} proven after asking." if all_s else ""),
+             tooltip=heading + (f"\n{all_s}: stops every proven leftover after asking." if all_s else ""),
+             **head_kw)
+    card.add(_hair(), key="belkins-mac-left-rule")
+
+    for i, row in enumerate(lefts):
+        if id(row) in hidden:
+            continue
+        act = leftover_action(row.leftover)
+        pill_s = {"stop": "Stop", "force": "Force stop"}.get(act, "")
+        tip = _card_leftover_row(row, C).tip
+
+        # Evidence decides the pill's tone: orange for a leftover that asks for attention, plain for
+        # one that is only detached (the panel cannot tell whether anything still needs it).
+        pill_role, pill_bg = (("warn_text", "belkins_warn_pill") if str(row.leftover.klass) in C.LEFTOVER_ATTENTION
+                              else _MAC_PLAIN_PILL)
+
+        def draw_left(pen: Any, y0: float, row: Any = row, pill_s: str = pill_s, pill_role: str = pill_role,
+                      pill_bg: str = pill_bg) -> float:
+            b = y0 + 16.5
+            right = X1
+            if pill_s:
+                pw = _pill_w(pen, pill_s)
+                pen.pill(pill_s, X1 - pw, b - 0.5, F["tag"][0], role=pill_role, bg=pill_bg,
+                         weight="semibold")
+                right = X1 - pw - 6.0
+            rw = text(pen, row.right, "caption_med", SEV_TEXT.get(row.tone, "secondary") if row.tone else
+                      "belkins_cmm_sub", right, b, right=True, maxw=150.0)
+            text(pen, row.left, "secondary_med", "label", X0, b, maxw=max(40.0, right - rw - 6.0 - X0))
+            if row.note:
+                text(pen, row.note, "caption", "belkins_cmm_sub", X0, b + 14.0, maxw=W_INNER)
+                return y0 + MAC_ROW_PT + 14.0
+            return y0 + MAC_ROW_PT
+
+        click = capacity_row_action(row, actions)
+        card.add(draw_left, key=f"belkins-mac-left-{i}", tooltip=tip,
+                 ax=f"{row.left}: {row.right}" + (f", {row.note}" if row.note else "")
+                    + (f". {pill_s} button: you are asked first." if pill_s else ""),
+                 action=click, keep_open=False, **(ROW_HL if click is not None else {}))
+
+    def fold_tip(rows: list[Any]) -> str:
+        return "\n".join(f"{r.left}: {r.right}" + (f", {r.note}" if r.note else "") for r in rows)
+
+    if hidden_att:
+        covered = all(r.leftover in proven for r in hidden_att) and bool(all_s)
+        more_s = (f"+{len(hidden_att)} more · covered by Stop all" if covered
+                  else f"+{len(hidden_att)} more left behind · listed in this line's tooltip")
+        card.add(_mac_line(more_s, "warn_text"), key="belkins-mac-left-more", tooltip=fold_tip(hidden_att),
+                 ax=more_s)
+    if listed and not fold.listed:
+        listed_s = f"+{len(listed)} listed · bswap capacity orphans"
+        card.add(_mac_line(listed_s), key="belkins-mac-left-listed", ax=listed_s,
+                 tooltip=fold_tip(listed) + "\nA detached one is stopped with bswap capacity stop <token> "
+                                            "(bswap capacity orphans lists the tokens).")
+    card.add(_gap(6.0), key="belkins-mac-l-foot")
+    return card
+
+
+def _mac_cards(snapshot: Any, actions: ThemeActions, room: Any, view: Any, fold: MacFold) -> list[Block]:
+    """The tab's blocks for one fold, every card built for it."""
+    off = _mac_off(snapshot)
+    return _mac_arrange(_mac_card_a(snapshot, actions, room, view, fold, off), _mac_card_s(room, fold, off),
+                        _mac_card_l(actions, view, fold), view)
+
+
+def _mac_off(snapshot: Any) -> bool:
+    settings = getattr(snapshot, "settings", None) or {}
+    return not bool(settings.get("capacity_enabled", True))
+
+
+def _mac_order(a: _Card, s: _Card, left: _Card | None, view: Any) -> list[_Card]:
+    """Card L goes above Card S while a leftover is the view's alarm: a dozen sessions must
+    not push the Stop rows down."""
+    from .. import capacity as C
+
+    if left is None:
+        return [a, s]
+    if view is not None and view.alert_word in set(C.LEFTOVER_WORDS.values()):
+        return [a, left, s]
+    return [a, s, left]
+
+
+def _mac_arrange(a: _Card, s: _Card, left: _Card | None, view: Any) -> list[Block]:
+    out: list[Block] = []
+    cards = _mac_order(a, s, left, view)
+    for i, card in enumerate(cards):
+        out += card.blocks(4.0, TAIL_GAP if i == len(cards) - 1 else 0.0)
+    return out
+
+
+def _card_h(card: _Card | None) -> float:
+    return 0.0 if card is None else sum(h for h, _, _ in card.parts)
+
+
+class _MacFolder:
+    """The fold of one rebuild, decided from heights without building every card at every step.
+
+    Card A depends on the fold only through ``holders`` and Card L only through ``listed`` and
+    ``attention_all``: each is built once per combination of its own flags and kept. Card S is
+    built once whole; a fold's height for it is arithmetic, since a session row is a fixed
+    ``MAC_ROW_PT``, the caption ``MAC_CAPTION_PT`` and the ``+N more`` line ``MAC_LINE_PT``.
+    Card S is built again only for the fold that is drawn. Each card's blocks add 4 pt before
+    it, and the last card ``TAIL_GAP`` after it, whatever their order."""
+
+    def __init__(self, snapshot: Any, actions: ThemeActions, room: Any, view: Any) -> None:
+        self.snapshot, self.actions, self.room, self.view = snapshot, actions, room, view
+        self.off = _mac_off(snapshot)
+        self.sessions = tuple(getattr(room, "sessions", ()) or ())
+        self._a: dict[bool, _Card] = {}
+        self._left: dict[tuple[bool, bool], _Card | None] = {}
+        self._s_whole: _Card | None = None
+
+    def _card_a(self, fold: MacFold) -> _Card:
+        if fold.holders not in self._a:
+            self._a[fold.holders] = _mac_card_a(self.snapshot, self.actions, self.room, self.view, fold, self.off)
+        return self._a[fold.holders]
+
+    def _card_l(self, fold: MacFold) -> _Card | None:
+        key = (fold.listed, fold.attention_all)
+        if key not in self._left:
+            self._left[key] = _mac_card_l(self.actions, self.view, fold)
+        return self._left[key]
+
+    def _whole_s(self) -> _Card:
+        if self._s_whole is None:
+            self._s_whole = _mac_card_s(self.room, MacFold(), self.off)
+        return self._s_whole
+
+    def height(self, fold: MacFold) -> float:
+        s_h = _card_h(self._whole_s())
+        if self.sessions and not fold.caption:
+            s_h -= MAC_CAPTION_PT
+        if fold.hidden:
+            s_h -= MAC_ROW_PT * len(fold.hidden)
+            s_h += MAC_LINE_PT
+        left = self._card_l(fold)
+        cards = 3 if left is not None else 2
+        return _card_h(self._card_a(fold)) + s_h + _card_h(left) + 4.0 * cards + TAIL_GAP
+
+    def blocks(self, fold: MacFold) -> list[Block]:
+        whole = fold.caption and not fold.hidden
+        s = self._whole_s() if whole else _mac_card_s(self.room, fold, self.off)
+        return _mac_arrange(self._card_a(fold), s, self._card_l(fold), self.view)
+
+
+def _mac_tab_blocks(snapshot: Any, actions: ThemeActions) -> list[Block]:
+    """The Mac tab, folded in SPEC-CAPACITY 13.5's order until it fits the 760 pt menu with
+    the 143 pt that every tab shows.
+
+    While the worker publishes a worktrees snapshot (SPEC-CAPACITY 14.8), a two-way bar sits
+    under Card A: ``Sessions`` draws what the tab drew before, folded with the bar's height
+    counted; ``Worktrees`` draws the worktrees view under the same Card A. Without a snapshot
+    there is no bar and the tab is byte for byte what it was."""
+    from .. import control as CTL
+    from . import capacity_view, worktrees_view
+
+    room = getattr(snapshot, "control", None)
+    if not isinstance(room, CTL.ControlRoom):
+        room = None
+    view = capacity_view(getattr(snapshot, "capacity", None))
+    wt_view = worktrees_view(getattr(snapshot, "worktrees", None))
+    bar = None if wt_view is None else _mac_subtab_card(room, wt_view)
+    bar_h = 0.0 if bar is None else _card_h(bar) + 4.0
+    budget = MAC_BUDGET_PT - MAC_ALWAYS_PT - bar_h
+    folder = _MacFolder(snapshot, actions, room, view)
+    chosen = MacFold()
+    for chosen in _mac_fold_steps(room):
+        if folder.height(chosen) <= budget:
+            break
+    blocks = folder.blocks(chosen)
+    if bar is None:
+        return blocks
+    card_a = folder._card_a(chosen)
+    head, side = blocks[: len(card_a.parts)], blocks[len(card_a.parts):]
+    for blk in side:
+        blk.is_visible = lambda: _MAC_SUBTAB == "sessions"
+    wt_budget = budget - (_card_h(card_a) + 4.0)
+    wt_blocks = _mac_worktree_blocks(actions, wt_view, wt_budget)
+    for blk in wt_blocks:
+        blk.is_visible = lambda: _MAC_SUBTAB == "worktrees"
+    return head + bar.blocks(4.0, 0.0) + side + wt_blocks
+
+
+# ------------------------------------------- Mac tab: worktrees (SPEC-CAPACITY 14.8) ---
+#
+# Every word comes from ``themes.worktrees_view``, the model the native menus draw too. The view
+# leads with what could be lost (red team K4): on this Mac 220 worktrees held work and none could
+# go. A row is its repository's folder name, its own folder name and its evidence phrase; a
+# click on a row reveals its folder through the worker by its token, never by a path.
+
+MAC_BAR_SPLIT = 0.5
+"""Where a click on the Sessions | Worktrees bar changes side, as a share of the card's width.
+The two labels at their longest (``Sessions (25)`` 69 pt, ``Worktrees (281)`` 77 pt with their
+icons, measured with _Measure on 4 Dec 2026) each fit half of the 308 pt bar with room."""
+_WT_PILL_PAD = 6.0
+
+
+def _mac_bar_labels(room: Any, wt_view: Any) -> tuple[str, str]:
+    """``Sessions (11)`` and ``Worktrees (281)``. A count that was not read is left out, never
+    drawn as zero."""
+    sessions = "Sessions" if room is None else f"Sessions ({len(tuple(room.sessions or ()))})"
+    worktrees = "Worktrees" if wt_view.count is None else f"Worktrees ({wt_view.count})"
+    return sessions, worktrees
+
+
+def _mac_subtab_card(room: Any, wt_view: Any) -> _Card:
+    """The two-way bar under Card A, in the AGY tab's pattern with its own state variable."""
+    left_s, right_s = _mac_bar_labels(room, wt_view)
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+
+    def draw(pen: Any, y0: float) -> float:
+        bar_y = y0 + 7.0
+        bar_h = 25.0
+        half_w = (W_INNER - 6.0) / 2.0
+        pen.rrect(X0, bar_y, W_INNER, bar_h, 6.5, "belkins_subtab_bg", stroke="belkins_inner_edge", stroke_width=0.6)
+        for idx, (sid, ic_name, label) in enumerate((("sessions", "terminal.fill", left_s),
+                                                    ("worktrees", "arrow.triangle.branch", right_s))):
+            sx = X0 + 2.5 + idx * (half_w + 1.0)
+            is_on = _MAC_SUBTAB == sid
+            if is_on:
+                pen.rrect(sx, bar_y + 2.0, half_w, bar_h - 4.0, 5.0, "belkins_good_pill", stroke="belkins_cmm_aqua",
+                          stroke_width=0.8)
+            role = "belkins_cmm_aqua" if is_on else "belkins_tab_inactive_text"
+            ic_sz = 8.5
+            tot_w = ic_sz + 4.5 + text_w(pen, label, "caption_med")
+            start_x = sx + max(4.0, (half_w - tot_w) / 2.0)
+            symbol(pen, ic_name, start_x, bar_y + 12.5, ic_sz, role, "semibold")
+            text(pen, label, "caption_med", role, start_x + ic_sz + 4.5, bar_y + 16.2,
+                 maxw=max(24.0, half_w - ic_sz - 10.0))
+        return bar_y + bar_h + 6.0
+
+    def on_click(click_x: float) -> None:
+        set_mac_subtab("sessions" if click_x < W * MAC_BAR_SPLIT else "worktrees")
+
+    card.add(draw, key="belkins-mac-subtabs", ax=f"Show {left_s} or {right_s}",
+             tooltip="Sessions: what runs on this Mac. Worktrees: git worktrees that could lose work, and the "
+                     "few that may go to the Trash.",
+             action=lambda: set_mac_subtab("worktrees" if _MAC_SUBTAB == "sessions" else "sessions"),
+             on_click_x=on_click, keep_open=True, no_hover_bg=True)
+    return card
+
+
+def _wt_submenu(rows: Any, actions: ThemeActions) -> tuple[tuple[str, str, Any], ...]:
+    """A group's rows as a native submenu: ``(names, figure, tooltip, action)`` per row (the
+    repository and folder, then the evidence and age); the action reveals the folder through the
+    worker, or is ``None`` for a row with no folder to show. ``app`` attaches it to the block's
+    menu item and fits each title, cutting the names first."""
+    from . import wt_can_reveal, wt_row_line, wt_row_parts
+
+    reveal = getattr(actions, "worktree_reveal", None)
+    out: list[tuple[str, str, str, Any]] = []
+    for row in rows:
+        act = (lambda r=row: reveal(r)) if callable(reveal) and wt_can_reveal(row) else None
+        line = wt_row_line(row)
+        out.append((*wt_row_parts(row), line + ("\nClick to show its folder in Finder." if act else ""), act))
+    return tuple(out)
+
+
+def _with_submenu(blocks: list[Block], key: str, rows: tuple[tuple[str, str, str, Any], ...]) -> None:
+    for blk in blocks:
+        if blk.key == key:
+            blk.submenu_rows = rows  # type: ignore[attr-defined]
+
+
+@dataclass(frozen=True)
+class WtFold:
+    """How far the Worktrees side has folded to fit: offered rows drawn one by one, whether each
+    carries its evidence as a second line, and trashed rows drawn one by one."""
+
+    offered: int = 6
+    notes: bool = True
+    trashed: int = 4
+
+
+def _wt_fold_steps(view: Any) -> Any:
+    from . import WORKTREES_OFFERED_SHOWN, WORKTREES_TRASHED_SHOWN
+
+    fold = WtFold(min(len(view.offered), WORKTREES_OFFERED_SHOWN), True,
+                  min(len(view.trashed), WORKTREES_TRASHED_SHOWN))
+    yield fold
+    # The evidence of an offered row is the same phrase on every one (only merged rows are
+    # offered); the head's tooltip and each row's keep it when the line goes.
+    fold = replace(fold, notes=False)
+    yield fold
+    while fold.trashed > 1 or fold.offered > 1:
+        fold = replace(fold, trashed=max(min(1, fold.trashed), fold.trashed - 1),
+                       offered=max(min(1, fold.offered), fold.offered - 1))
+        yield fold
+
+
+def _mac_worktree_blocks(actions: ThemeActions, view: Any, budget: float) -> list[Block]:
+    """The Worktrees side: what could be lost, then Can go with its button, then In the Trash,
+    then the rest, folded (:func:`_wt_fold_steps`) until it fits *budget*."""
+    cards: list[tuple[_Card, list[tuple[str, Any]]]] = []
+    chosen = WtFold()
+    for chosen in _wt_fold_steps(view):
+        cards = _wt_cards(actions, view, chosen)
+        h = sum(_card_h(c) for c, _subs in cards) + 4.0 * len(cards) + TAIL_GAP
+        if h <= budget:
+            break
+    out: list[Block] = []
+    for i, (card, subs) in enumerate(cards):
+        blocks = card.blocks(4.0, TAIL_GAP if i == len(cards) - 1 else 0.0)
+        for key, rows in subs:
+            _with_submenu(blocks, key, rows)
+        out += blocks
+    return out
+
+
+def _wt_cards(actions: ThemeActions, view: Any, fold: WtFold) -> list[tuple[_Card, list[tuple[str, Any]]]]:
+    cards = [_wt_card_main(actions, view)]
+    if view.ok and view.offered:
+        cards.append(_wt_card_offered(actions, view, fold))
+    if view.ok and view.trashed:
+        cards.append(_wt_card_trashed(actions, view, fold))
+    return cards
+
+
+def _wt_wrap(text_s: str, fk: str, width: float) -> list[str]:
+    """:func:`_mac_wrap`, except that a count keeps the word after it on its line: a break in
+    "· 8 / could not be read" read as two facts. Nothing is cut."""
+    words = text_s.split()
+    chunks: list[str] = []
+    i = 0
+    while i < len(words):
+        if words[i].isdigit() and i + 1 < len(words):
+            chunks.append(f"{words[i]} {words[i + 1]}")
+            i += 2
+        else:
+            chunks.append(words[i])
+            i += 1
+    m = _Measure()
+    lines: list[str] = []
+    cur = ""
+    for chunk in chunks:
+        trial = f"{cur} {chunk}" if cur else chunk
+        if cur and text_w(m, trial, fk) > width:
+            lines.append(cur)
+            cur = chunk
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _wt_lines(text_s: str, role: str, key: str, fk: str = "caption", *, tooltip: str = "",
+              chevron: bool = False) -> tuple[Callable[[Any, float], float], str]:
+    """*text_s* wrapped at spaces onto as many 15 pt lines as it needs (nothing is cut)."""
+    width = W_INNER - (12.0 if chevron else 0.0)
+    lines = _wt_wrap(text_s, fk, width) or [text_s]
+
+    def draw(pen: Any, y0: float) -> float:
+        for i, line in enumerate(lines):
+            text(pen, line, fk, role, X0, y0 + 13.0 + i * MAC_SENTENCE_LINE_PT, maxw=width)
+        if chevron:
+            symbol(pen, "chevron.right", X1 - 7.0, y0 + 9.6, 8.0, "belkins_cmm_sub", "semibold")
+        return y0 + 5.0 + MAC_SENTENCE_LINE_PT * len(lines)
+
+    return draw, key
+
+
+def _wt_card_main(actions: ThemeActions, view: Any) -> tuple[_Card, list[tuple[str, Any]]]:
+    """The head, the count and when it was read, which repositories count, notes, the groups that
+    could lose work (each opening its rows in a native submenu), and the quiet rest."""
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    subs: list[tuple[str, Any]] = []
+    pill_s = "not read" if not view.ok else ("still reading" if view.partial else "")
+
+    def draw_head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        symbol(pen, "arrow.triangle.branch", X0, base - 4.0, 11.5, "belkins_cmm_aqua", "semibold")
+        text(pen, "Worktrees", "title", "label", X0 + 18.0, base)
+        if pill_s:
+            pw = _pill_w(pen, pill_s)
+            pen.pill(pill_s, X1 - pw, base - 0.5, F["tag"][0], role=_MAC_PLAIN_PILL[0], bg=_MAC_PLAIN_PILL[1],
+                     weight="semibold")
+        return base + HEAD_AFTER
+
+    card.add(draw_head, key="belkins-wt-head", tooltip=view.tooltip,
+             ax="Worktrees" + (f": {pill_s}" if pill_s else ""))
+    role = "label" if view.ok else "warn_text"
+    draw, key = _wt_lines(view.header, role, "belkins-wt-header", "caption_med")
+    card.add(draw, key=key, tooltip=view.header + "\n" + view.scope, ax=view.header)
+    draw, key = _wt_lines(view.scope, "belkins_cmm_sub", "belkins-wt-scope")
+    card.add(draw, key=key, tooltip=view.scope, ax=view.scope)
+    for i, note in enumerate(view.notes):
+        card.add(_mac_line(note, "warn_text", icon="exclamationmark.triangle.fill"), key=f"belkins-wt-note-{i}",
+                 tooltip=note, ax=note)
+    if not view.ok:
+        card.add(_gap(6.0), key="belkins-wt-foot")
+        return card, subs
+    card.add(_hair(), key="belkins-wt-rule")
+    for group in view.lost:
+        def draw_group(pen: Any, y0: float, g: Any = group) -> float:
+            b = y0 + 16.5
+            pen.circle(X0 + 1.0, b - 7.6, 6.0, "belkins_warn_fill")
+            right = f"{g.count} · {g.oldest}"
+            rw = text(pen, right, "caption_med", "belkins_cmm_sub", X1 - 12.0, b, right=True, maxw=150.0)
+            text(pen, g.title, "secondary_med", "label", _MAC_NAME_X, b, maxw=X1 - 12.0 - rw - 6.0 - _MAC_NAME_X)
+            symbol(pen, "chevron.right", X1 - 7.0, b - 3.4, 8.0, "belkins_cmm_sub", "semibold")
+            return y0 + MAC_ROW_PT
+
+        key = f"belkins-wt-group-{group.key}"
+        tip = (f"{group.title}: {group.count} with {group.what}, {group.oldest}.\n"
+               "Point at it to list them, the oldest first; a click on one shows its folder in Finder.")
+        card.add(draw_group, key=key, tooltip=tip, ax=f"{group.title}: {group.count}, {group.oldest}. {group.what}",
+                 action=_noop, keep_open=True, **ROW_HL)
+        subs.append((key, _wt_submenu(group.rows, actions)))
+    if view.lost_none:
+        card.add(_mac_line(view.lost_none[0].upper() + view.lost_none[1:]), key="belkins-wt-lost-none",
+                 tooltip=view.lost_none, ax=view.lost_none)
+    if view.rest is not None:
+        draw, key = _wt_lines(view.rest.what, "belkins_cmm_sub", "belkins-wt-rest", chevron=True)
+        card.add(draw, key=key, tooltip=view.rest.what + "\nPoint at it to list them.", ax=view.rest.what,
+                 action=_noop, keep_open=True, **ROW_HL)
+        subs.append((key, _wt_submenu(view.rest.rows, actions)))
+    if view.offered_none:
+        draw, key = _wt_lines(view.offered_none, "belkins_cmm_sub", "belkins-wt-go-none")
+        card.add(draw, key=key, tooltip=view.offered_none, ax=view.offered_none)
+    card.add(_gap(6.0), key="belkins-wt-foot")
+    return card, subs
+
+
+def _noop() -> None:
+    """A group row's click: the row is a submenu's parent, so the click itself does nothing and
+    keeps the menu open (an action makes the row highlight under the pointer)."""
+    return None
+
+
+def _wt_pill_row(left_s: str, right_s: str, pill_s: str, note: str) -> Callable[[Any, float], float]:
+    def draw(pen: Any, y0: float) -> float:
+        b = y0 + 16.5
+        pw = _pill_w(pen, pill_s)
+        pen.pill(pill_s, X1 - pw, b - 0.5, F["tag"][0], role=_MAC_PLAIN_PILL[0], bg=_MAC_PLAIN_PILL[1],
+                 weight="semibold")
+        right = X1 - pw - _WT_PILL_PAD
+        rw = text(pen, right_s, "caption_med", "belkins_cmm_sub", right, b, right=True, maxw=130.0)
+        text(pen, left_s, "secondary_med", "label", X0, b, maxw=max(40.0, right - rw - 6.0 - X0))
+        if note:
+            text(pen, note, "caption", "belkins_cmm_sub", X0, b + 14.0, maxw=W_INNER)
+            return y0 + MAC_ROW_PT + 14.0
+        return y0 + MAC_ROW_PT
+
+    return draw
+
+
+def _on_pill(pill_s: str, hit: Callable[[], Any], miss: Callable[[], Any] | None) -> Callable[[float], None]:
+    """A click on the pill at the row's right runs *hit*; anywhere else *miss* (or nothing)."""
+    x0 = X1 - _pill_w(_Measure(), pill_s)
+
+    def on_x(click_x: float) -> None:
+        if x0 - 4.0 <= float(click_x) <= X1 + 6.0:
+            hit()
+        elif miss is not None:
+            miss()
+
+    return on_x
+
+
+def _wt_card_offered(actions: ThemeActions, view: Any, fold: WtFold) -> tuple[_Card, list[tuple[str, Any]]]:
+    """``Can go to the Trash``: one button for all of them in the head, a Move pill on each row
+    (a click elsewhere on a row shows its folder), the rows past the fold in one line the button
+    still covers, and the size in the words of SPEC-CAPACITY 14.7."""
+    from . import wt_name, wt_size
+
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    subs: list[tuple[str, Any]] = []
+    trash = getattr(actions, "worktree_trash", None)
+    reveal = getattr(actions, "worktree_reveal", None)
+    every = tuple(view.offered)
+    button = view.button
+
+    def draw_head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        symbol(pen, "trash", X0, base - 4.0, 11.0, "belkins_cmm_aqua", "semibold")
+        pw = _pill_w(pen, button)
+        text(pen, view.offered_title, "title", "label", X0 + 18.0, base, maxw=X1 - pw - 8.0 - X0 - 18.0)
+        pen.pill(button, X1 - pw, base - 0.5, F["tag"][0], role=_MAC_PLAIN_PILL[0], bg=_MAC_PLAIN_PILL[1],
+                 weight="semibold")
+        return base + HEAD_AFTER
+
+    head_kw: dict[str, Any] = {}
+    if callable(trash):
+        def act_all(rows: tuple[Any, ...] = every) -> None:
+            trash(rows)
+
+        head_kw = {"action": act_all, "on_click_x": _on_pill(button, act_all, None), "keep_open": False}
+    card.add(draw_head, key="belkins-wt-go-head",
+             tooltip=f"{view.offered_title}\n{button}: you are asked first, and each folder is checked again "
+                     "before it moves.",
+             ax=f"{view.offered_title}. {button} button: you are asked first.", **head_kw)
+    card.add(_hair(), key="belkins-wt-go-rule")
+    for i, row in enumerate(every[: fold.offered]):
+        note = " ".join(str(row.evidence or "").split()) if fold.notes else ""
+        tip = f"{wt_name(row)}: {row.evidence}, {wt_size(row)}\nMove: you are asked first. A click elsewhere on " \
+              "the row shows its folder in Finder."
+        kw: dict[str, Any] = {}
+        if callable(trash):
+            def one(r: Any = row) -> None:
+                trash((r,))
+
+            show = (lambda r=row: reveal(r)) if callable(reveal) else None
+            kw = {"action": one, "on_click_x": _on_pill("Move", one, show), "keep_open": False, **ROW_HL}
+        card.add(_wt_pill_row(wt_name(row), wt_size(row), "Move", note), key=f"belkins-wt-go-{i}", tooltip=tip,
+                 ax=f"{wt_name(row)}: {wt_size(row)}, {row.evidence}. Move button: you are asked first.", **kw)
+    hidden = every[fold.offered:]
+    if hidden:
+        more_s = f"+{len(hidden)} more · covered by {button}"
+        card.add(_mac_line(more_s, chevron=True), key="belkins-wt-go-more", ax=more_s, action=_noop,
+                 keep_open=True, tooltip="\n".join(f"{wt_name(r)}: {wt_size(r)}" for r in hidden), **ROW_HL)
+        subs.append(("belkins-wt-go-more", _wt_submenu(hidden, actions)))
+    draw, key = _wt_lines(view.size_line, "belkins_cmm_sub", "belkins-wt-go-size")
+    card.add(draw, key=key, tooltip=view.size_line, ax=view.size_line)
+    card.add(_gap(6.0), key="belkins-wt-go-foot")
+    return card, subs
+
+
+def _wt_card_trashed(actions: ThemeActions, view: Any, fold: WtFold) -> tuple[_Card, list[tuple[str, Any]]]:
+    """``In the Trash, can be put back``: each row with Put back (asked first); the rows past
+    the fold in one line whose submenu puts each back."""
+    from . import wt_clock, wt_name
+
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    subs: list[tuple[str, Any]] = []
+    put_back = getattr(actions, "worktree_put_back", None)
+
+    def draw_head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        symbol(pen, "arrow.uturn.backward", X0, base - 4.0, 11.0, "belkins_cmm_aqua", "semibold")
+        text(pen, view.trashed_title, "title", "label", X0 + 18.0, base, maxw=W_INNER - 18.0)
+        return base + HEAD_AFTER
+
+    card.add(draw_head, key="belkins-wt-trash-head", ax=view.trashed_title,
+             tooltip=view.trashed_title + "\nPut back works while this panel keeps running and nothing prunes "
+                                          "git's record of the folder.")
+    card.add(_hair(), key="belkins-wt-trash-rule")
+    items = tuple(view.trashed)
+    for i, item in enumerate(items[: fold.trashed]):
+        moved = f"moved {wt_clock(item.moved_at)}"
+        kw: dict[str, Any] = {}
+        if callable(put_back):
+            def back(t: Any = item) -> None:
+                put_back(t)
+
+            kw = {"action": back, "keep_open": False, **ROW_HL}
+        card.add(_wt_pill_row(wt_name(item), moved, "Put back", ""), key=f"belkins-wt-trash-{i}",
+                 tooltip=f"{wt_name(item)}: {moved}\nPut back: you are asked first.",
+                 ax=f"{wt_name(item)}, {moved}. Put back button: you are asked first.", **kw)
+    hidden = items[fold.trashed:]
+    if hidden:
+        more_s = f"+{len(hidden)} more in the Trash"
+        card.add(_mac_line(more_s, chevron=True), key="belkins-wt-trash-more", ax=more_s, action=_noop,
+                 keep_open=True, tooltip="\n".join(wt_name(t) for t in hidden), **ROW_HL)
+        rows = tuple((f"Put back {wt_name(t)}", f"moved {wt_clock(t.moved_at)}",
+                      f"{wt_name(t)}: moved {wt_clock(t.moved_at)}\nYou are asked first.",
+                      (lambda t=t: put_back(t)) if callable(put_back) else None) for t in hidden)
+        subs.append(("belkins-wt-trash-more", rows))
+    card.add(_gap(6.0), key="belkins-wt-trash-foot")
+    return card, subs
+
+
+def _render_antigravity_tab(
+    snapshot: Any,
+    now: float,
+    actions: ThemeActions,
+    subtab: str = "gemini",
+) -> list[Block]:
+    """Dedicated `AGY` tab: Header + Status & Activity + Quota Buckets + Models Matrix + Quick Actions."""
+    blocks: list[Block] = []
+    enabled = bool(snapshot.settings.get("antigravity_enabled", True))
+    agy = getattr(snapshot, "antigravity", None)
+    probe_mode = str(getattr(agy, "probe_mode", "") or "").lower() if agy is not None else ""
+    cfg_plan = str(snapshot.settings.get("antigravity_plan", "auto") or "auto").lower()
+    plan_tier = str(getattr(agy, "plan_tier", cfg_plan) or cfg_plan).lower() if agy is not None else cfg_plan
+    plan_badge = _AGY_PLAN_LABELS.get(plan_tier, "Auto")
+
+    def _do_refresh() -> None:
+        global _LAST_AGY_NOTE
+        _LAST_AGY_NOTE = "Refreshing Antigravity probes…"
+        fn = getattr(actions, "refresh_antigravity", None)
+        if callable(fn):
+            fn()
+
+    def _do_open_app() -> None:
+        fn = getattr(actions, "open_antigravity_app", None)
+        if callable(fn):
+            fn()
+
+    def _do_copy_key() -> None:
+        global _LAST_AGY_NOTE
+        _copy_text("bswap agy key set", actions)
+        _LAST_AGY_NOTE = "Copied `bswap agy key set` ✓"
+
+    def _do_copy_hook() -> None:
+        global _LAST_AGY_NOTE
+        _copy_text("bswap agy hook", actions)
+        _LAST_AGY_NOTE = "Copied `bswap agy hook` ✓"
+
+    # Disabled state
+    if not enabled or probe_mode == "disabled":
+        card = _Card("belkins_card", "belkins_card_edge", rule="belkins_agy_rule")
+
+        def draw_disabled_head(pen: Any, y0: float) -> float:
+            base = y0 + HEAD_BASE
+            symbol(pen, "atom", X0, base - 4.0, 11.5, "belkins_agy_rule", "semibold")
+            text(pen, "Antigravity · Gemini", "title", "label", X0 + 18.0, base)
+            pw = _pill_w(pen, "Disabled")
+            pen.pill("Disabled", X1 - pw, base - 0.5, F["tag"][0], role="belkins_cmm_sub", bg="belkins_plan_pill", weight="semibold")
+            return base + HEAD_AFTER
+
+        def draw_disabled_body(pen: Any, y0: float) -> float:
+            b = y0 + 16.0
+            pw = _pill_w(pen, "Enable AGY")
+            pen.pill("Enable AGY", X1 - pw, b - 0.5, F["tag"][0], role="belkins_agy_text", bg="belkins_agy_pill", weight="semibold")
+            text(pen, "Antigravity monitoring is turned off in Settings.", "caption", "belkins_cmm_sub", X0, b, maxw=W_INNER - pw - 8.0)
+            return b + 12.0
+
+        def _enable_agy() -> None:
+            global _LAST_AGY_NOTE
+            _LIVE_SETTINGS["antigravity_enabled"] = True
+            if callable(getattr(actions, "set_setting", None)):
+                actions.set_setting("antigravity_enabled", True)
+            _do_refresh()
+
+        card.add(draw_disabled_head, key=f"belkins-agy-head-{subtab}", ax="Antigravity Gemini Disabled")
+        card.add(_hair(), key=f"belkins-agy-dis-rule-{subtab}")
+        card.add(
+            draw_disabled_body,
+            key=f"belkins-agy-dis-body-{subtab}",
+            ax="Enable Antigravity monitoring",
+            tooltip="Click to enable Antigravity & Gemini Models monitoring",
+            action=_enable_agy,
+            keep_open=True,
+            **ROW_HL,
+        )
+        card.add(_gap(6.0), key=f"belkins-agy-dis-foot-{subtab}")
+        return card.blocks(4.0, TAIL_GAP)
+
+    # Active / awaiting state
+    health = getattr(agy, "service_health", None) if agy is not None else None
+    h_status = str(getattr(health, "status", "unknown") or "unknown").lower()
+    h_headline = _safe_agy_str(getattr(health, "headline", ""), max_len=92) if health is not None else ""
+    act = getattr(agy, "activity", None) if agy is not None else None
+    api_status = getattr(agy, "api_http_status", None) if agy is not None else None
+    api_latency = getattr(agy, "api_latency_ms", None) if agy is not None else None
+    api_err = _safe_agy_str(getattr(agy, "api_error", ""), max_len=64) if agy is not None else ""
+    buckets = tuple(getattr(agy, "quota_buckets", ()) or ()) if agy is not None else ()
+    raw_models = tuple(getattr(agy, "models", ()) or ()) if agy is not None else ()
+    clean_models = [
+        m
+        for m in raw_models
+        if _safe_agy_str(getattr(m, "display_name", "")) and _safe_agy_str(getattr(m, "model_id", ""))
+    ]
+
+    # Probe mode pill text & colours
+    app_v = _short_ver(getattr(act, "app_version", "")) if act is not None else ""
+    if agy is None:
+        probe_lbl, probe_role, probe_bg = "Probing…", "belkins_cmm_sub", "belkins_plan_pill"
+    elif h_status == "outage":
+        probe_lbl, probe_role, probe_bg = "Outage", "crit_text", "belkins_crit_pill"
+    elif h_status == "degraded" or api_status in (401, 403, 429):
+        probe_lbl, probe_role, probe_bg = "Degraded", "warn_text", "belkins_warn_pill"
+    elif probe_mode == "live_api+cli":
+        probe_lbl, probe_role, probe_bg = "Live API+CLI", "good_text", "belkins_good_pill"
+    elif probe_mode == "live_api":
+        probe_lbl, probe_role, probe_bg = "Live API", "good_text", "belkins_good_pill"
+    elif probe_mode == "cli_live":
+        probe_lbl, probe_role, probe_bg = "CLI Live", "good_text", "belkins_good_pill"
+    elif probe_mode == "statusline":
+        probe_lbl, probe_role, probe_bg = "StatusLine", "belkins_agy_text", "belkins_agy_pill"
+    else:
+        probe_lbl = f"App v{app_v}" if app_v else "Catalog"
+        probe_role, probe_bg = "belkins_agy_text", "belkins_agy_pill"
+
+    # Card 1: Header + Status & Activity + Live Quota Buckets
+    status_card = _Card("belkins_card", "belkins_card_edge", rule="belkins_agy_rule")
+
+    def draw_agy_head(pen: Any, y0: float) -> float:
+        base = y0 + HEAD_BASE
+        symbol(pen, "atom", X0, base - 4.0, 11.5, "belkins_agy_rule", "semibold")
+        cur_r = X1
+        ref_lbl = "↻"
+        rw = _pill_w(pen, ref_lbl)
+        pen.pill(ref_lbl, cur_r - rw, base - 0.5, F["tag"][0], role="belkins_agy_text", bg="belkins_agy_pill", weight="semibold")
+        cur_r -= rw + 4.5
+        pw_mode = _pill_w(pen, probe_lbl)
+        pen.pill(probe_lbl, cur_r - pw_mode, base - 0.5, F["tag"][0], role=probe_role, bg=probe_bg, weight="semibold")
+        cur_r -= pw_mode + 4.5
+        pw_plan = _pill_w(pen, plan_badge)
+        if cur_r - pw_plan >= X0 + 120.0:
+            pen.pill(plan_badge, cur_r - pw_plan, base - 0.5, F["tag"][0], role="belkins_plan_text", bg="belkins_plan_pill", weight="semibold")
+            cur_r -= pw_plan + 4.5
+        text(pen, "Antigravity · Gemini", "title", "label", X0 + 18.0, base, maxw=max(60.0, cur_r - (X0 + 18.0) - 4.0))
+        return base + HEAD_AFTER - 2.0
+
+    def on_head_click_x(click_x: float) -> None:
+        m = _Measure()
+        rw = _pill_w(m, "↻")
+        if click_x >= (X1 - rw - 4.0):
+            _do_refresh()
+
+    status_card.add(
+        draw_agy_head,
+        key=f"belkins-agy-head-{subtab}",
+        ax=f"Antigravity Gemini, Plan {plan_badge}, Mode {probe_lbl}. Click refresh to re-probe.",
+        tooltip=f"Antigravity · Gemini\nPlan: {plan_badge} · Probe: {probe_lbl}\nClick ↻ to refresh live probes now.",
+        action=_do_refresh,
+        on_click_x=on_head_click_x,
+        keep_open=True,
+    )
+
+    def _draw_status_inner(pen: Any, y0: float) -> float:
+        px0 = X0 + 6.0
+        px1 = X1 - 6.0
+        inner_w = px1 - px0
+        if agy is None:
+            b = y0 + 17.5
+            text(pen, "Probing local Antigravity surfaces & Gemini health…", "caption", "belkins_cmm_sub", px0, b, maxw=inner_w)
+            return b + 11.0
+
+        # Line 1: Local surfaces & zero-PII activity
+        b1 = y0 + 16.5
+        ide_v = _short_ver(getattr(act, "ide_version", "")) if act is not None else ""
+        cli_ok = bool(getattr(act, "cli_installed", False)) if act is not None else False
+        cli_v = _short_ver(getattr(act, "cli_version", "")) if act is not None else ""
+        surf_parts = [
+            f"App v{app_v}" if (act is not None and getattr(act, "app_installed", False) and app_v) else ("App ✓" if (act is not None and getattr(act, "app_installed", False)) else "App —"),
+            f"IDE v{ide_v}" if (act is not None and getattr(act, "ide_installed", False) and ide_v) else ("IDE ✓" if (act is not None and getattr(act, "ide_installed", False)) else "IDE —"),
+            (f"CLI v{cli_v}" if cli_v else "CLI ✓") if cli_ok else "CLI —",
+        ]
+        surf_s = " · ".join(surf_parts)
+        act_24h = int(getattr(act, "active_24h", 0) or 0) if act is not None else 0
+        running_c = int(getattr(act, "running_conversations", 0) or 0) if act is not None else 0
+        act_s = f"{act_24h}/24h · {running_c} running" if (act_24h > 0 or running_c > 0) else "0/24h · idle"
+        aw = text(pen, act_s, "num_small", "belkins_cmm_sub", px1, b1, right=True, maxw=112.0)
+        text(pen, surf_s, "caption_med", "label", px0, b1, maxw=max(60.0, inner_w - aw - 8.0))
+
+        # Line 2: GCP Gemini Service Health + optional API HTTP latency/error
+        b2 = b1 + 16.0
+        if h_status == "operational":
+            h_dot, h_lbl, h_role = "belkins_good_fill", "Gemini Health: Operational", "good_text"
+        elif h_status == "degraded":
+            h_dot, h_lbl, h_role = "belkins_warn_fill", "Gemini Health: Degraded", "warn_text"
+        elif h_status == "outage":
+            h_dot, h_lbl, h_role = "belkins_crit_fill", "Gemini Health: Outage", "crit_text"
+        else:
+            h_dot, h_lbl, h_role = "dead_fill", "Gemini Health: Unchecked", "belkins_cmm_sub"
+        pen.circle(px0, b2 - 6.6, 5.4, h_dot)
+        api_right = ""
+        api_right_role = "belkins_cmm_sub"
+        if api_status == 200 and isinstance(api_latency, (int, float)):
+            api_right = f"API {int(round(float(api_latency)))}ms"
+            api_right_role = "good_text"
+        elif api_err:
+            api_right = api_err
+            api_right_role = "warn_text"
+        rw_api = text(pen, api_right, "num_small", api_right_role, px1, b2, right=True, maxw=105.0) if api_right else 0.0
+        text(pen, h_lbl, "caption_med", h_role, px0 + 10.5, b2, maxw=max(60.0, inner_w - 10.5 - rw_api - 6.0))
+        ink = b2 + 4.0
+
+        # Active incident headline if degraded/outage
+        if h_status in ("degraded", "outage") and h_headline:
+            b_inc = ink + 13.0
+            inc_role = "crit_text" if h_status == "outage" else "warn_text"
+            text(pen, h_headline, "caption", inc_role, px0 + 10.5, b_inc, maxw=inner_w - 12.0)
+            ink = b_inc + 4.0
+
+        # Live Quota Bucket Gauge Bars (when statusLine quota buckets exist)
+        for bkt in buckets[:4]:
+            b_q = ink + 16.0
+            b_lbl = _safe_agy_str(getattr(bkt, "label", "") or getattr(bkt, "bucket_id", ""), max_len=24) or "Quota"
+            b_disabled = bool(getattr(bkt, "disabled", False))
+            raw_u = getattr(bkt, "used_pct", None)
+            u_pct = float(raw_u) if isinstance(raw_u, (int, float)) and not isinstance(raw_u, bool) else None
+            if b_disabled or (u_pct is not None and u_pct >= 100.0):
+                b_sev, b_fill, b_txt_role = "crit", "belkins_crit_fill", "crit_text"
+            elif u_pct is not None and u_pct >= 85.0:
+                b_sev, b_fill, b_txt_role = "warn", "belkins_warn_fill", "warn_text"
+            else:
+                b_sev, b_fill, b_txt_role = "ok", "belkins_agy_rule", "label"
+            rst_s = _agy_reset_countdown(getattr(bkt, "resets_at_epoch", None), getattr(bkt, "reset_label", ""), now)
+            pct_s = "Capped" if b_disabled else format_pct(u_pct)
+            tw_rst = text(pen, rst_s, "num_small", "belkins_cmm_sub", px1, b_q, right=True, maxw=56.0) if rst_s else 0.0
+            pct_r = px1 - (tw_rst + 6.0 if tw_rst else 0.0)
+            tw_pct = text(pen, pct_s, "num_bar", b_txt_role, pct_r, b_q, right=True, maxw=46.0)
+            lbl_w = 86.0
+            text(pen, b_lbl, "caption_med", "belkins_cmm_sub", px0, b_q, maxw=lbl_w - 4.0)
+            bar_x = px0 + lbl_w
+            bar_w = max(36.0, (pct_r - tw_pct - 7.0) - bar_x)
+            luxury_bar(
+                pen,
+                bar_x,
+                b_q - 3.6,
+                bar_w,
+                100.0 if b_disabled else u_pct,
+                b_sev,
+                h=4.8,
+                fill_override=b_fill,
+            )
+            ink = b_q + 4.0
+
+        # Always reserve the 16.5pt status/hint strip across ALL probe modes so
+        # setting _LAST_AGY_NOTE on click never clips below the fixed-height block.
+        b_note = ink + 13.5
+        if _LAST_AGY_NOTE:
+            text(pen, _LAST_AGY_NOTE, "caption_med", "belkins_agy_text", px0, b_note, maxw=inner_w)
+        elif probe_mode == "local_catalog":
+            text(
+                pen,
+                "Run bswap agy key set or install agy CLI for live probes",
+                "caption",
+                "belkins_cmm_sub",
+                px0,
+                b_note,
+                maxw=inner_w,
+            )
+        else:
+            probed_ts = getattr(agy, "collected_at", None) or getattr(agy, "generated_at", None)
+            if isinstance(probed_ts, (int, float)) and not isinstance(probed_ts, bool) and now >= float(probed_ts):
+                age_s = max(0, int(round(now - float(probed_ts))))
+                if age_s < 60:
+                    age_lbl = f"{age_s}s ago"
+                elif age_s < 3600:
+                    age_lbl = f"{age_s // 60}m ago"
+                else:
+                    age_lbl = f"{age_s // 3600}h ago"
+                calm_status = f"Last probed {age_lbl} · {probe_lbl}"
+            else:
+                calm_status = f"{probe_lbl} active · Click ↻ to re-probe"
+            text(pen, calm_status, "caption", "belkins_cmm_sub", px0, b_note, maxw=inner_w)
+        ink = b_note + 3.0
+
+        return ink + 7.5
+
+    def draw_status_panel(pen: Any, y0: float) -> float:
+        end_y = _draw_status_inner(_Measure(), y0)
+        if not isinstance(pen, _Measure):
+            pen.rrect(
+                X0 - 2.0,
+                y0 + 1.5,
+                W_INNER + 4.0,
+                max(24.0, end_y - y0 - 4.5),
+                9.0,
+                "belkins_inner_panel",
+                stroke="belkins_inner_edge",
+                stroke_width=0.75,
+            )
+            _draw_status_inner(pen, y0)
+        return end_y
+
+    status_tip_parts = [f"Antigravity · Gemini ({probe_lbl}) · Plan {plan_badge}"]
+    if h_headline:
+        status_tip_parts.append(f"Health: {h_status} — {h_headline}")
+    if agy is not None:
+        for n in getattr(agy, "notes", ()) or ():
+            sn = _safe_agy_str(n, max_len=120)
+            if sn:
+                status_tip_parts.append(sn)
+    status_card.add(
+        draw_status_panel,
+        key=f"belkins-agy-status-{subtab}",
+        ax=". ".join(status_tip_parts),
+        tooltip="\n".join(status_tip_parts),
+    )
+    status_card.add(_gap(5.0), key=f"belkins-agy-status-foot-{subtab}")
+    blocks += status_card.blocks(4.0, 4.0)
+
+    # Card 2: Gemini & Antigravity Models Availability Matrix + Quick Actions
+    matrix_card = _Card("belkins_card", "belkins_card_edge", rule="belkins_agy_rule")
+    gemini_models = [
+        m
+        for m in clean_models
+        if getattr(m, "family", "") in ("gemini-4", "gemini-3") or getattr(m, "provider", "") == "google"
+    ]
+    shown_models = gemini_models if subtab == "gemini" else clean_models
+
+    def draw_agy_subtabs(pen: Any, y0: float) -> float:
+        bar_y = y0 + 7.0
+        bar_h = 25.0
+        half_w = (W_INNER - 6.0) / 2.0
+        pen.rrect(X0, bar_y, W_INNER, bar_h, 6.5, "belkins_subtab_bg", stroke="belkins_inner_edge", stroke_width=0.6)
+        tabs_sub = (
+            ("gemini", "atom", f"Gemini ({len(gemini_models)})"),
+            ("all", "square.grid.2x2.fill", f"All + Partner ({len(clean_models)})"),
+        )
+        for idx, (sid, ic_name, slabel) in enumerate(tabs_sub):
+            sx = X0 + 2.5 + idx * (half_w + 1.0)
+            is_on = _AGY_SUBTAB == sid
+            if is_on:
+                pen.rrect(sx, bar_y + 2.0, half_w, bar_h - 4.0, 5.0, "belkins_agy_pill", stroke="belkins_agy_rule", stroke_width=0.8)
+            txt_role = "belkins_agy_text" if is_on else "belkins_tab_inactive_text"
+            tw_lbl = text_w(pen, slabel, "caption_med")
+            ic_sz = 8.5
+            tot_w = ic_sz + 4.5 + tw_lbl
+            start_x = sx + max(4.0, (half_w - tot_w) / 2.0)
+            symbol(pen, ic_name, start_x, bar_y + 12.5, ic_sz, txt_role, "semibold")
+            text(
+                pen,
+                slabel,
+                "caption_med",
+                txt_role,
+                start_x + ic_sz + 4.5,
+                bar_y + 16.2,
+                maxw=max(24.0, half_w - ic_sz - 10.0),
+            )
+        return bar_y + bar_h + 6.0
+
+    def on_agy_subtab_click(click_x: float) -> None:
+        set_agy_subtab("gemini" if click_x < W / 2.0 else "all")
+
+    matrix_card.add(
+        draw_agy_subtabs,
+        key=f"belkins-agy-subtabs-{subtab}",
+        ax=f"Filter models: Gemini ({len(gemini_models)}) or All + Partner ({len(clean_models)})",
+        tooltip="Toggle between Gemini models and All + Partner models",
+        action=lambda: set_agy_subtab("all" if _AGY_SUBTAB == "gemini" else "gemini"),
+        on_click_x=on_agy_subtab_click,
+        keep_open=True,
+        no_hover_bg=True,
+    )
+    matrix_card.add(_hair(), key=f"belkins-agy-matrix-rule-{subtab}")
+
+    if not shown_models:
+        def draw_empty_models(pen: Any, y0: float) -> float:
+            b = y0 + 16.0
+            text(pen, "No model entries yet — click Refresh to probe.", "caption", "belkins_cmm_sub", X0 + 2.0, b, maxw=W_INNER - 4.0)
+            return y0 + 24.0
+
+        matrix_card.add(
+            draw_empty_models,
+            key=f"belkins-agy-empty-{subtab}",
+            ax="No Antigravity models loaded yet.",
+        )
+    else:
+        for idx, mrow in enumerate(shown_models):
+            disp = _safe_agy_str(getattr(mrow, "display_name", ""), max_len=40)
+            dot_role, pill_lbl, pill_role, pill_bg = _agy_status_visual(mrow, probe_mode, now=now)
+            meta_txt, meta_role = _agy_model_meta(mrow, now=now)
+            m_status = str(getattr(mrow, "status", "plan_ok") or "plan_ok").lower()
+            name_role = "belkins_cmm_sub" if m_status in ("locked", "unavailable", "retired") else "label"
+
+            def draw_model_row(
+                pen: Any,
+                y0: float,
+                d_role: str = dot_role,
+                nm: str = disp,
+                nm_role: str = name_role,
+                mt: str = meta_txt,
+                mt_role: str = meta_role,
+                pl: str = pill_lbl,
+                pr: str = pill_role,
+                pb: str = pill_bg,
+            ) -> float:
+                b = y0 + 16.0
+                pen.circle(X0 + 3.0, y0 + 9.2, 5.4, d_role)
+                pw = _pill_w(pen, pl)
+                pen.pill(pl, X1 - pw, b - 0.5, F["tag"][0], role=pr, bg=pb, weight="semibold")
+                right_lim = X1 - pw - 7.0
+                nx = X0 + 14.0
+                avail_total = max(48.0, right_lim - nx)
+                nw = text(pen, nm, "caption_med", nm_role, nx, b, maxw=avail_total)
+                if mt:
+                    mx = nx + nw + 6.0
+                    rem = right_lim - mx
+                    if rem >= 34.0:
+                        text(pen, mt, "tag", mt_role, mx, b - 0.3, maxw=rem)
+                return y0 + 24.0
+
+            mtip = _agy_model_tooltip(mrow, now=now)
+            matrix_card.add(
+                draw_model_row,
+                key=f"belkins-agy-model-{subtab}-{idx}",
+                ax=f"{disp}: {pill_lbl}" + (f", {meta_txt}" if meta_txt else ""),
+                tooltip=mtip,
+            )
+
+    matrix_card.add(_hair(), key=f"belkins-agy-actions-rule-{subtab}")
+
+    # Quick Actions Row: Open App · Refresh · Key Cmd · Hook Cmd (zero clip at W=360pt)
+    qa_items: list[tuple[str, Callable[[], None], bool, str]] = [
+        ("Open App", _do_open_app, False, "Launch /Applications/Antigravity.app"),
+        ("Refresh", _do_refresh, True, "Force live Antigravity & Gemini health/model probe"),
+        ("Key Cmd", _do_copy_key, True, "Copy `bswap agy key set` to configure Gemini API key"),
+        ("Hook Cmd", _do_copy_hook, True, "Copy `bswap agy hook` to print CLI statusLine snippet"),
+    ]
+    qa_block_ref: list[Block] = []
+    qa_gap = 4.0
+    qa_w = (W_INNER - qa_gap * (len(qa_items) - 1)) / float(len(qa_items))
+
+    def draw_quick_actions(pen: Any, y0: float) -> float:
+        by = y0 + 4.0
+        bh = 24.0
+        bt = by + 15.8
+        for idx, (lbl, _fn, _ko, _tip) in enumerate(qa_items):
+            sx = X0 + idx * (qa_w + qa_gap)
+            is_primary = idx == 0
+            bg = "belkins_agy_pill" if is_primary else "belkins_badge_off"
+            edge = "belkins_agy_rule" if is_primary else "belkins_badge_off_edge"
+            txt_r = "belkins_agy_text" if is_primary else "label"
+            pen.rrect(sx, by, qa_w, bh, 5.5, bg, stroke=edge, stroke_width=0.75)
+            text(pen, lbl, "tag", txt_r, sx + qa_w / 2.0, bt, center=True, maxw=qa_w - 4.0)
+        return by + bh + 6.0
+
+    def on_qa_click(click_x: float) -> None:
+        rel = max(0.0, min(W_INNER - 1.0, click_x - X0))
+        idx = min(len(qa_items) - 1, max(0, int(rel // (qa_w + qa_gap))))
+        _lbl, fn, keep_open_flag, _tip = qa_items[idx]
+        for blk in qa_block_ref:
+            blk.keep_open = keep_open_flag
+        fn()
+
+    matrix_card.add(
+        draw_quick_actions,
+        key=f"belkins-agy-actions-{subtab}",
+        ax="Antigravity Quick Actions: Open App, Refresh, Copy Key Cmd, Copy Hook Cmd",
+        tooltip="\n".join(f"{lbl}: {tip}" for lbl, _f, _ko, tip in qa_items),
+        action=_do_open_app,
+        on_click_x=on_qa_click,
+        keep_open=True,
+        no_hover_bg=True,
+        block_ref=qa_block_ref,
+    )
+    matrix_card.add(_gap(4.0), key=f"belkins-agy-foot-{subtab}")
+    blocks += matrix_card.blocks(4.0, TAIL_GAP)
+    return blocks
 
 
 def _dex_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
@@ -4180,7 +6443,8 @@ def _dex_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
                         b1,
                         maxw=col_w - 25.0,
                     )
-                    sub_txt = b_item.description if b_item.unlocked else b_item.progress_text
+                    short_prog = str(getattr(b_item, "short_progress", "") or b_item.progress_text)
+                    sub_txt = f"✓ {short_prog}" if b_item.unlocked else short_prog
                     sub_role = "belkins_gold_text" if b_item.unlocked else "secondary"
                     text(
                         pen,
@@ -4224,7 +6488,7 @@ def _shop_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
         pw = _pill_w(pen, wallet)
         pen.pill(wallet, X1 - pw, base - 0.5, F["tag"][0], role="belkins_gold_text", bg="belkins_gold_pill", weight="semibold")
         b2 = base + 16.0
-        sub = _LAST_SHOP_NOTE or "Every relic & mod upgrades your Companion, Boss ATK, or UI:"
+        sub = _LAST_SHOP_NOTE or "Relics & mods upgrade your Companion, Boss ATK, or UI:"
         text(pen, sub, "caption_med" if _LAST_SHOP_NOTE else "caption", "belkins_flame_text" if _LAST_SHOP_NOTE else "secondary", X0, b2, maxw=W_INNER)
         return b2 + 6.0
 
@@ -4348,11 +6612,8 @@ def _shop_card(snapshot: Any, companion: CompanionState, subtab: str) -> _Card:
     return card
 
 
-def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "header") -> _Card:
-    """`⚙️ Settings` Tab: Unified, Single-Screen Control Center for Views, Themes, Menu-Bar Header, Icon, Thresholds & Engine."""
-    del subtab
-    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_flame_rule")
-
+def _cfg_make_helpers(snapshot: Any, actions: ThemeActions) -> dict[str, Any]:
+    """Shared live-settings helpers for the Settings sub-tabs and shared footer card."""
     def _get_s(k: str, default: Any = None) -> Any:
         if k in _LIVE_SETTINGS:
             return _LIVE_SETTINGS[k]
@@ -4381,7 +6642,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "header") -
         global _LAST_CFG_NOTE
         _put_s("belkins_hub_view", mode)
         actions.set_setting("belkins_hub_view", mode)
-        _LAST_CFG_NOTE = f"Hub View → {label} ✓"
+        _LAST_CFG_NOTE = f"Hub → {label} ✓"
 
     def _set_theme(th: str, label: str) -> None:
         global _LAST_CFG_NOTE
@@ -4449,6 +6710,116 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "header") -
         actions.set_setting(k, val)
         _LAST_CFG_NOTE = label
 
+    return {
+        "get_s": _get_s,
+        "put_s": _put_s,
+        "cur_view": _cur_view,
+        "cur_icon": _cur_icon,
+        "cur_theme": _cur_theme,
+        "set_hub_view": _set_hub_view,
+        "set_theme": _set_theme,
+        "set_view": _set_view,
+        "set_icon": _set_icon,
+        "toggle_key": _toggle_key,
+        "set_val": _set_val,
+    }
+
+
+def _add_cfg_segmented_bar(
+    card: _Card,
+    row_key: str,
+    sec_label: str,
+    items: list[tuple[Any, str | None, Callable[[], bool], Callable[[], None], str]],
+    *,
+    keep_open: bool = True,
+    close_on_indices: tuple[int, ...] = (),
+) -> None:
+    """Compact horizontal segmented bar with keyboard/VoiceOver cycling and safe structural close."""
+    n = len(items)
+    gap_s = 4.0
+    seg_w = (W_INNER - gap_s * (n - 1)) / float(n)
+    blk_ref: list[Block] = []
+
+    def draw_seg(pen: Any, y0: float, seg_items: list = items) -> float:
+        if sec_label:
+            lbl_b = y0 + 11.0
+            text(pen, sec_label, "tag", "belkins_cmm_sub", X0, lbl_b)
+            bar_y = lbl_b + 3.0
+        else:
+            bar_y = y0 + 1.5
+        bar_h = 22.5
+        b_txt = bar_y + 15.0
+        for idx, (raw_lbl, sf_ic, is_on_fn, _act_fn, _tip) in enumerate(seg_items):
+            lbl = str(raw_lbl() if callable(raw_lbl) else raw_lbl)
+            sx = X0 + idx * (seg_w + gap_s)
+            on = bool(is_on_fn())
+            bg = "belkins_tab_active_fill" if on else "belkins_badge_off"
+            edge = "belkins_flame_rule" if on else "belkins_badge_off_edge"
+            pen.rrect(sx, bar_y, seg_w, bar_h, 5.5, bg, stroke=edge)
+            txt_r = "belkins_tab_active_text" if on else "belkins_tab_inactive_text"
+            if sf_ic:
+                fk_seg = "tag" if len(seg_items) >= 4 else "caption_med"
+                tw = text_w(pen, lbl, fk_seg)
+                ic_s = 6.6 if len(seg_items) >= 6 else (7.2 if len(seg_items) == 5 else 7.8)
+                ic_adv = 9.0 if len(seg_items) >= 6 else (10.0 if len(seg_items) == 5 else 11.0)
+                tot = ic_adv + tw
+                st_x = sx + max(1.5, (seg_w - tot) / 2.0)
+                sw = symbol(pen, sf_ic, st_x, bar_y + bar_h / 2.0, ic_s, txt_r, "semibold")
+                gap_ic = 1.2 if len(seg_items) >= 5 else 2.0
+                txt_x = st_x + max(ic_adv - 1.0, (sw + gap_ic) if sw > 0 else ic_adv)
+                text(pen, lbl, fk_seg, txt_r, txt_x, b_txt, maxw=max(12.0, (sx + seg_w - 1.2) - txt_x))
+            else:
+                fk_plain = "tag" if len(seg_items) >= 4 else "caption_med"
+                text(pen, lbl, fk_plain, txt_r, sx + seg_w / 2.0, b_txt, center=True, maxw=seg_w - 4.0)
+        return bar_y + bar_h + 2.0
+
+    def _invoke_idx(idx: int, seg_items: list = items) -> None:
+        if blk_ref and close_on_indices:
+            for blk in blk_ref:
+                blk.keep_open = False if idx in close_on_indices else keep_open
+        seg_items[idx][3]()
+
+    def on_seg_click(click_x: float, seg_items: list = items) -> None:
+        rel = max(0.0, min(W_INNER - 1.0, click_x - X0))
+        idx = min(len(seg_items) - 1, max(0, int(rel // (seg_w + gap_s))))
+        _invoke_idx(idx, seg_items)
+
+    def on_seg_cycle(seg_items: list = items) -> None:
+        active_idx = next((i for i, it in enumerate(seg_items) if bool(it[2]())), -1)
+        nxt_idx = (active_idx + 1) % len(seg_items) if seg_items else 0
+        _invoke_idx(nxt_idx, seg_items)
+
+    ax_labels = [str(i[0]() if callable(i[0]) else i[0]) for i in items]
+    card.add(
+        draw_seg,
+        key=row_key,
+        ax=f"{sec_label}: " + ", ".join(ax_labels),
+        tooltip="\n".join(i[4] for i in items if i[4]),
+        action=on_seg_cycle,
+        on_click_x=on_seg_click,
+        keep_open=keep_open,
+        no_hover_bg=True,
+        block_ref=blk_ref,
+    )
+
+
+def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") -> _Card:
+    """`⚙️ Settings` Tab: Compact 2-Sub-Tab Control Center (`Display` | `Engine & Updates`)."""
+    sub = "engine" if subtab == "engine" else "display"
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_flame_rule")
+    h = _cfg_make_helpers(snapshot, actions)
+    _get_s = h["get_s"]
+    _put_s = h["put_s"]
+    _cur_view = h["cur_view"]
+    _cur_icon = h["cur_icon"]
+    _cur_theme = h["cur_theme"]
+    _set_hub_view = h["set_hub_view"]
+    _set_theme = h["set_theme"]
+    _set_view = h["set_view"]
+    _set_icon = h["set_icon"]
+    _toggle_key = h["toggle_key"]
+    _set_val = h["set_val"]
+
     _ICON_SF_MAP: dict[str, str] = {
         "bolt": "bolt.fill",
         "companion": "sparkles",
@@ -4459,26 +6830,34 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "header") -
         "shield": "bolt.shield.fill",
     }
 
-    # 1. Header + Live Menu-Bar Preview Strip
-    def draw_cfg_head(pen: Any, y0: float) -> float:
-        base = y0 + HEAD_BASE
+    # 1. Header (+ Live Menu-Bar Preview Strip on `Display` sub-tab) with clamped feedback pill
+    def draw_cfg_head(pen: Any, y0: float, is_display: bool = (sub == "display")) -> float:
+        base = y0 + HEAD_BASE - 2.0
         symbol(pen, "gearshape.fill", X0, base - 4.0, 11.5, "belkins_flame_rule", "semibold")
-        text(pen, "Settings & View Studio", "title", "label", X0 + 18.0, base)
-        note_tag = _LAST_CFG_NOTE if _LAST_CFG_NOTE else f"VIEW: {_cur_hub_view(snapshot).upper()}"
-        pw = _pill_w(pen, note_tag)
+        raw_note = _LAST_CFG_NOTE if _LAST_CFG_NOTE else f"VIEW: {_cur_hub_view(snapshot).upper()}"
+        max_pill_w = 136.0
+        fitted_note = pen.fit(raw_note, F["tag"][0], "semibold", max_pill_w - 10.0)
+        pw = min(max_pill_w, _pill_w(pen, fitted_note))
+        pill_x = max(X0, X1 - pw)
+        title_x = X0 + 18.0
+        title_maxw = min(168.0, max(48.0, (pill_x - 6.0) - title_x))
+        title_lbl = "Settings & Studio" if is_display else "Settings · Engine"
+        text(pen, title_lbl, "title", "label", title_x, base, maxw=title_maxw)
         pen.pill(
-            note_tag,
-            X1 - pw,
+            fitted_note,
+            pill_x,
             base - 0.5,
             F["tag"][0],
             role="good_text" if _LAST_CFG_NOTE else "belkins_flame_text",
             bg="belkins_good_pill" if _LAST_CFG_NOTE else "belkins_flame_pill",
             weight="semibold",
         )
+        if not is_display:
+            return base + 8.0
 
         # Recessed Live Menu-Bar Preview Strip
-        strip_y = base + 8.0
-        strip_h = 26.0
+        strip_y = base + 7.0
+        strip_h = 24.0
         pen.rrect(
             X0,
             strip_y,
@@ -4489,7 +6868,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "header") -
             stroke="belkins_inner_edge",
             stroke_width=0.75,
         )
-        sb = strip_y + 17.0
+        sb = strip_y + 15.8
         text(pen, "LIVE MENU BAR", "tag", "secondary", X0 + 9.0, sb)
 
         live_fn = getattr(actions, "render_live_title", None)
@@ -4512,354 +6891,581 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "header") -
         pill_pad = 16.0
         mock_w = min(W_INNER - 115.0, max(54.0, tw_live + ic_w + pill_pad))
         mock_x = X1 - mock_w - 6.0
-        pen.rrect(mock_x, strip_y + 3.0, mock_w, strip_h - 6.0, 5.0, "belkins_badge_off", stroke="belkins_badge_on_edge")
+        pen.rrect(mock_x, strip_y + 2.5, mock_w, strip_h - 5.0, 5.0, "belkins_badge_off", stroke="belkins_badge_on_edge")
         tx = mock_x + 8.0
         if ic_sf:
-            sw_live = symbol(pen, ic_sf, tx, strip_y + 13.0, 9.5, "belkins_flame_text", "semibold")
+            sw_live = symbol(pen, ic_sf, tx, strip_y + strip_h / 2.0, 9.5, "belkins_flame_text", "semibold")
             tx += max(15.5, sw_live + 3.5)
         text(pen, live_str or "Icon Only", "caption_med", "label", tx, sb, maxw=mock_x + mock_w - tx - 5.0)
-        return strip_y + strip_h + 4.0
+        return strip_y + strip_h + 3.0
 
     card.add(
         draw_cfg_head,
-        key="belkins-cfg-head",
+        key=f"belkins-cfg-head-{sub}",
         ax="Settings and View Studio with Live Menu-Bar Preview",
         tooltip="Every change below updates your macOS menu-bar status item and Hub view immediately.",
     )
 
-    # Helper: Horizontal Segmented Control Bar (supports dynamic callable labels for ON/OFF state!)
-    def _add_segmented_bar(
-        row_key: str,
-        sec_label: str,
-        items: list[tuple[Any, str | None, Callable[[], bool], Callable[[], None], str]],
-        *,
-        keep_open: bool = True,
-    ) -> None:
-        n = len(items)
-        gap_s = 4.0
-        seg_w = (W_INNER - gap_s * (n - 1)) / float(n)
-
-        def draw_seg(pen: Any, y0: float, seg_items: list = items) -> float:
-            lbl_b = y0 + 14.0
-            text(pen, sec_label, "tag", "belkins_cmm_sub", X0, lbl_b)
-            bar_y = lbl_b + 4.5
-            bar_h = 26.0
-            b_txt = bar_y + 17.0
-            for idx, (raw_lbl, sf_ic, is_on_fn, _act_fn, _tip) in enumerate(seg_items):
-                lbl = str(raw_lbl() if callable(raw_lbl) else raw_lbl)
-                sx = X0 + idx * (seg_w + gap_s)
-                on = bool(is_on_fn())
-                bg = "belkins_tab_active_fill" if on else "belkins_badge_off"
-                edge = "belkins_flame_rule" if on else "belkins_badge_off_edge"
-                pen.rrect(sx, bar_y, seg_w, bar_h, 6.0, bg, stroke=edge)
-                txt_r = "belkins_tab_active_text" if on else "belkins_tab_inactive_text"
-                if sf_ic:
-                    fk_seg = "tag" if len(seg_items) >= 4 else "caption_med"
-                    tw = text_w(pen, lbl, fk_seg)
-                    ic_s = 6.6 if len(seg_items) >= 6 else (7.2 if len(seg_items) == 5 else 7.8)
-                    ic_adv = 9.0 if len(seg_items) >= 6 else (10.0 if len(seg_items) == 5 else 11.0)
-                    tot = ic_adv + tw
-                    st_x = sx + max(1.5, (seg_w - tot) / 2.0)
-                    sw = symbol(pen, sf_ic, st_x, bar_y + 13.0, ic_s, txt_r, "semibold")
-                    gap_ic = 1.2 if len(seg_items) >= 5 else 2.0
-                    txt_x = st_x + max(ic_adv - 1.0, (sw + gap_ic) if sw > 0 else ic_adv)
-                    text(pen, lbl, fk_seg, txt_r, txt_x, b_txt, maxw=max(12.0, (sx + seg_w - 1.2) - txt_x))
-                else:
-                    text(pen, lbl, "caption_med", txt_r, sx + seg_w / 2.0, b_txt, center=True, maxw=seg_w - 4.0)
-            return bar_y + bar_h + 3.5
-
-        def on_seg_click(click_x: float, seg_items: list = items) -> None:
-            rel = max(0.0, min(W_INNER - 1.0, click_x - X0))
-            idx = min(len(seg_items) - 1, max(0, int(rel // (seg_w + gap_s))))
-            seg_items[idx][3]()
-
-        ax_labels = [str(i[0]() if callable(i[0]) else i[0]) for i in items]
-        card.add(
-            draw_seg,
-            key=row_key,
-            ax=f"{sec_label}: " + ", ".join(ax_labels),
-            tooltip="\n".join(i[4] for i in items if i[4]),
-            action=lambda seg_items=items: seg_items[0][3](),
-            on_click_x=on_seg_click,
-            keep_open=keep_open,
-            no_hover_bg=True,
+    # 2. Settings Sub-Tab Switcher (`Display` | `Engine & Updates`)
+    def draw_cfg_subtabs(pen: Any, y0: float) -> float:
+        bar_y = y0 + 2.0
+        bar_h = 23.0
+        half_w = (W_INNER - 6.0) / 2.0
+        pen.rrect(X0, bar_y, W_INNER, bar_h, 6.0, "belkins_subtab_bg", stroke="belkins_inner_edge", stroke_width=0.75)
+        tabs_sub = (
+            ("display", "paintbrush.pointed.fill", "Display"),
+            ("engine", "cpu.fill", "Engine & Updates"),
         )
+        for idx, (sid, ic_name, slabel) in enumerate(tabs_sub):
+            sx = X0 + 2.5 + idx * (half_w + 1.0)
+            is_on = _CFG_SUBTAB == sid
+            if is_on:
+                pen.rrect(sx, bar_y + 2.0, half_w, bar_h - 4.0, 4.5, "belkins_tab_active_fill")
+            txt_role = "belkins_tab_active_text" if is_on else "belkins_tab_inactive_text"
+            tw_lbl = text_w(pen, slabel, "caption_med")
+            ic_sz = 8.5
+            tot_w = ic_sz + 4.5 + tw_lbl
+            start_x = sx + max(4.0, (half_w - tot_w) / 2.0)
+            symbol(pen, ic_name, start_x, bar_y + bar_h / 2.0, ic_sz, txt_role, "semibold")
+            text(
+                pen,
+                slabel,
+                "caption_med",
+                txt_role,
+                start_x + ic_sz + 4.5,
+                bar_y + 15.0,
+                maxw=max(24.0, half_w - ic_sz - 10.0),
+            )
+        return bar_y + bar_h + 3.0
 
-    # 1. Hub View Style (Switch between New Luxury View & Previous Views!)
-    _add_segmented_bar(
-        "belkins-cfg-hub-view-bar",
-        "HUB VIEW",
-        [
-            ("Luxury", "sparkles", lambda: _cur_hub_view(snapshot) == "luxury", lambda: _set_hub_view("luxury", "Luxury Minimal"), "Sculptural Master Stamina Hero + 1-line ready standby rows (Default)"),
-            ("Full Party", "bolt.fill", lambda: _cur_hub_view(snapshot) == "detailed", lambda: _set_hub_view("detailed", "Full Party"), "Expanded standby slots with Switch/Pause pills & multi-bar hero"),
-            ("2×2 Bento", "square.grid.2x2.fill", lambda: _cur_hub_view(snapshot) == "bento", lambda: _set_hub_view("bento", "2×2 Bento Tiles"), "Compact side-by-side 2×2 Game Bento tiles + 1-line Quest Banner"),
-            ("CleanMac", "shield.fill", lambda: _cur_hub_view(snapshot) == "cleanmymac", lambda: _set_hub_view("cleanmymac", "CleanMyMac Glass"), "CleanMyMac Fleet Protection Banner + cyan quota tiles"),
-        ],
-    )
+    def on_cfg_subtab_click(click_x: float) -> None:
+        set_cfg_subtab("display" if click_x < W / 2.0 else "engine")
 
-    # 2. App Theme (Switch between Belkins & Classic / Legacy Themes!)
-    _add_segmented_bar(
-        "belkins-cfg-theme-bar",
-        "THEME",
-        [
-            ("Belkins", "bolt.fill", lambda: _cur_theme() == "belkins", lambda: _set_theme("belkins", "Belkins ⚡"), "Belkins Companion, Boss Raid & Party Command Center"),
-            ("Cards", "rectangle.stack.fill", lambda: _cur_theme() == "cards", lambda: _set_theme("cards", "Cards"), "Classic native Cards theme"),
-            ("Apple", "apple.logo", lambda: _cur_theme() == "apple", lambda: _set_theme("apple", "Apple"), "Classic Apple native bars theme"),
-            ("Dense", "list.bullet", lambda: _cur_theme() == "dense", lambda: _set_theme("dense", "Dense"), "Compact Dense card theme"),
-            ("Glance", "doc.text", lambda: _cur_theme() == "glance", lambda: _set_theme("glance", "Glance"), "Glance text menu layout"),
-            ("Classic", "list.dash", lambda: _cur_theme() == "classic", lambda: _set_theme("classic", "Classic"), "Original Classic text menu layout"),
-        ],
-    )
-
-    # 3. Menu-Bar Icon (6-Segment Horizontal Picker)
-    _add_segmented_bar(
-        "belkins-cfg-icon-bar",
-        "HEADER ICON",
-        [
-            ("Game", "gamecontroller.fill", lambda: _cur_icon() == "cpu", lambda: _set_icon("cpu", "Game Crest"), "Crowned Cyber-Gamepad menu-bar icon"),
-            ("Sprite", "sparkles", lambda: _cur_icon() == "companion", lambda: _set_icon("companion", "Companion Sprite"), "Live 12x12 color pixel sprite of your active Companion"),
-            ("Bolt", "bolt.fill", lambda: _cur_icon() == "bolt", lambda: _set_icon("bolt", "Belkins Bolt"), "Belkins Lightning Bolt icon"),
-            ("Crown", "crown.fill", lambda: _cur_icon() == "crown", lambda: _set_icon("crown", "Crown"), "Sovereign Crown icon"),
-            ("Bars", "chart.bar.fill", lambda: _cur_icon() == "bars", lambda: _set_icon("bars", "Bars"), "Classic Usage Bars icon"),
-            ("None", "nosign", lambda: _cur_icon() == "none", lambda: _set_icon("none", "No Icon"), "Text only (hide menu-bar icon)"),
-        ],
-    )
-
-    # 4. Menu-Bar View Preset (4-Segment Horizontal Picker)
-    _add_segmented_bar(
-        "belkins-cfg-view-bar",
-        "HEADER PRESET",
-        [
-            ("Custom", "slider.horizontal.3", lambda: _cur_view() == "standard", lambda: _set_view("standard", "Custom Chips"), "Show the exact stats toggled below"),
-            ("Full Info", "chart.bar.fill", lambda: _cur_view() == "full", lambda: _set_view("full", "Full Info"), "Show Account + 5h% + 7d% + Codex% + Today Cost"),
-            ("Companion", "sparkles", lambda: _cur_view() == "companion", lambda: _set_view("companion", "Companion HUD"), "Show Companion Level/Form + 5h% + SparkCoins"),
-            ("Compact", "rectangle.compress.vertical", lambda: _cur_view() == "compact", lambda: _set_view("compact", "Compact V·C"), "Ultra-narrow V·C 100/100 view for crowded menu bars"),
-        ],
-    )
-
-    # 5. Visible Menu-Bar Stats (Compact 4-Column × 2-Row Chip Grid with explicit ON / OFF state!)
     card.add(
-        lambda pen, y0: text(pen, "HEADER STATS", "tag", "belkins_cmm_sub", X0, y0 + 14.0) and (y0 + 17.5),
-        key="belkins-cfg-chips-hdr",
+        draw_cfg_subtabs,
+        key=f"belkins-cfg-subtabs-{sub}",
+        ax="Settings sub-tabs: Display or Engine and Updates",
+        tooltip="Switch between Display controls and Engine, Auto-Switch, Alerts & Updates controls",
+        action=lambda: set_cfg_subtab("engine" if _CFG_SUBTAB == "display" else "display"),
+        on_click_x=on_cfg_subtab_click,
+        keep_open=True,
+        no_hover_bg=True,
     )
-    chip_rows = [
-        [
-            ("Alias", "person.fill", lambda: bool(_get_s("title_show_alias", True)), lambda: _toggle_key("title_show_alias", "Account Alias", True), "Show active Claude account alias"),
-            ("5h %", "bolt.fill", lambda: bool(_get_s("title_show_five_hour_pct", True)), lambda: _toggle_key("title_show_five_hour_pct", "5h Quota %", True), "Show active 5-hour quota %"),
-            ("7d %", "calendar", lambda: bool(_get_s("title_show_seven_day_pct", False)), lambda: _toggle_key("title_show_seven_day_pct", "7d Weekly %", False), "Show 7-day weekly quota %"),
-            ("Codex", "terminal.fill", lambda: bool(_get_s("title_show_codex_pct", False)), lambda: _toggle_key("title_show_codex_pct", "Codex %", False), "Show active Codex weekly %"),
-        ],
-        [
-            ("$ Cost", "dollarsign.circle.fill", lambda: bool(_get_s("title_show_cost", True)), lambda: _toggle_key("title_show_cost", "Today Cost", True), "Show today's notional USD spend ($/d)"),
-            ("Tokens", "number.square.fill", lambda: bool(_get_s("title_show_tokens", False)), lambda: _toggle_key("title_show_tokens", "Today Tokens", False), "Show today's token burn (e.g. 42M)"),
-            ("Level", "sparkles", lambda: bool(_get_s("title_show_companion", False)), lambda: _toggle_key("title_show_companion", "Companion Lv", False), "Show Companion Level & Stage in header"),
-            ("Boss", "flame.fill", lambda: bool(_get_s("title_show_boss", False)), lambda: _toggle_key("title_show_boss", "Raid Boss HP", False), "Show active Raid Boss HP% in header"),
-        ],
-    ]
-    chip_gap = 5.0
-    chip_w = (W_INNER - chip_gap * 3.0) / 4.0
-    for r_idx, c_row in enumerate(chip_rows):
-        def draw_chip_row(pen: Any, y0: float, row_items: list = c_row) -> float:
-            by = y0 + 2.0
-            bh = 25.0
-            bt = by + 16.5
-            for c_i, (clbl, _c_sf, on_fn, _act, _tip) in enumerate(row_items):
-                cx = X0 + c_i * (chip_w + chip_gap)
-                on = bool(on_fn())
-                bg = "belkins_good_pill" if on else "belkins_badge_off"
-                edge = "belkins_emerald_edge" if on else "belkins_badge_off_edge"
-                pen.rrect(cx, by, chip_w, bh, 5.5, bg, stroke=edge)
-                dot_role = "belkins_good_fill" if on else "dead_fill"
-                pen.circle(cx + 5.5, by + 9.8, 5.4, dot_role)
-                state_s = "ON" if on else "OFF"
-                state_r = "good_text" if on else "secondary"
-                text(pen, state_s, "tag", state_r, cx + chip_w - 5.0, bt, right=True)
-                txt_r = "label" if on else "belkins_tab_inactive_text"
-                tx_c = cx + 13.5
-                text(pen, clbl, "tag", txt_r, tx_c, bt, maxw=max(18.0, (cx + chip_w - 23.0) - tx_c))
-            return by + bh + 3.0
 
-        def on_chip_row_click(click_x: float, row_items: list = c_row) -> None:
-            rel = max(0.0, min(W_INNER - 1.0, click_x - X0))
-            idx = min(3, max(0, int(rel // (chip_w + chip_gap))))
-            row_items[idx][3]()
-
-        card.add(
-            draw_chip_row,
-            key=f"belkins-cfg-chip-row-{r_idx}",
-            ax="Menu-bar data chips: " + ", ".join(c[0] for c in c_row),
-            tooltip="\n".join(c[4] for c in c_row),
-            action=lambda row_items=c_row: row_items[0][3](),
-            on_click_x=on_chip_row_click,
-            keep_open=True,
-            no_hover_bg=True,
+    if sub == "display":
+        # 1. Hub View Style
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-hub-view-bar",
+            "HUB VIEW",
+            [
+                ("Luxury", "sparkles", lambda: _cur_hub_view(snapshot) == "luxury", lambda: _set_hub_view("luxury", "Luxury"), "Sculptural Master Stamina Hero + 1-line ready standby rows (Default)"),
+                ("Full Party", "bolt.fill", lambda: _cur_hub_view(snapshot) == "detailed", lambda: _set_hub_view("detailed", "Full Party"), "Expanded standby slots with Switch/Pause pills & multi-bar hero"),
+                ("2×2 Bento", "square.grid.2x2.fill", lambda: _cur_hub_view(snapshot) == "bento", lambda: _set_hub_view("bento", "2×2 Bento"), "Compact side-by-side 2×2 Game Bento tiles + 1-line Quest Banner"),
+                ("CleanMac", "shield.fill", lambda: _cur_hub_view(snapshot) == "cleanmymac", lambda: _set_hub_view("cleanmymac", "CleanMac"), "CleanMyMac Fleet Protection Banner + cyan quota tiles"),
+            ],
         )
 
-    # 6. Auto-Switch & Quota Alert Threshold (5-Segment Bar)
-    def _cur_thresh() -> int:
-        return int(round(float(_LIVE_AUTOSWITCH_THRESHOLD or 85.0)))
+        # 2. App Theme (structural rebuild -> keep_open=False so menu closes cleanly before rebuild)
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-theme-bar",
+            "THEME",
+            [
+                ("Belkins", "bolt.fill", lambda: _cur_theme() == "belkins", lambda: _set_theme("belkins", "Belkins"), "Belkins Companion, Boss Raid & Party Command Center"),
+                ("Cards", "rectangle.stack.fill", lambda: _cur_theme() == "cards", lambda: _set_theme("cards", "Cards"), "Classic native Cards theme"),
+                ("Apple", "apple.logo", lambda: _cur_theme() == "apple", lambda: _set_theme("apple", "Apple"), "Classic Apple native bars theme"),
+                ("Dense", "list.bullet", lambda: _cur_theme() == "dense", lambda: _set_theme("dense", "Dense"), "Compact Dense card theme"),
+                ("Glance", "doc.text", lambda: _cur_theme() == "glance", lambda: _set_theme("glance", "Glance"), "Glance text menu layout"),
+                ("Classic", "list.dash", lambda: _cur_theme() == "classic", lambda: _set_theme("classic", "Classic"), "Original Classic text menu layout"),
+            ],
+            keep_open=False,
+        )
 
-    def _set_auto_thresh(pct: int) -> None:
-        global _LIVE_AUTOSWITCH_THRESHOLD, _LAST_CFG_NOTE
-        _LIVE_AUTOSWITCH_THRESHOLD = float(pct)
-        _put_s("notification_threshold_pct", pct)
-        set_thr_fn = getattr(actions, "set_autoswitch_threshold", None)
-        if callable(set_thr_fn):
-            set_thr_fn(float(pct))
-        actions.set_setting("notification_threshold_pct", pct)
-        _LAST_CFG_NOTE = f"Auto-Switch & Alert → {pct}% ✓"
+        # 3. Menu-Bar Icon (6-Segment Horizontal Picker)
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-icon-bar",
+            "HEADER ICON",
+            [
+                ("Game", "gamecontroller.fill", lambda: _cur_icon() == "cpu", lambda: _set_icon("cpu", "Game"), "Crowned Cyber-Gamepad menu-bar icon"),
+                ("Sprite", "sparkles", lambda: _cur_icon() == "companion", lambda: _set_icon("companion", "Sprite"), "Live 12x12 color pixel sprite of your active Companion"),
+                ("Bolt", "bolt.fill", lambda: _cur_icon() == "bolt", lambda: _set_icon("bolt", "Bolt"), "Belkins Lightning Bolt icon"),
+                ("Crown", "crown.fill", lambda: _cur_icon() == "crown", lambda: _set_icon("crown", "Crown"), "Sovereign Crown icon"),
+                ("Bars", "chart.bar.fill", lambda: _cur_icon() == "bars", lambda: _set_icon("bars", "Bars"), "Classic Usage Bars icon"),
+                ("None", "nosign", lambda: _cur_icon() == "none", lambda: _set_icon("none", "None"), "Text only (hide menu-bar icon)"),
+            ],
+        )
 
-    _add_segmented_bar(
-        "belkins-cfg-thresh-bar",
-        "AUTO-SWITCH",
-        [
-            (
-                lambda: "Auto: ON" if _LIVE_AUTOSWITCH else "Auto: OFF",
-                "bolt.fill",
-                lambda: bool(_LIVE_AUTOSWITCH),
-                lambda: _toggle_autoswitch_ui(actions),
-                "Toggle automatic Claude account rotation before hitting the wall",
-            ),
-            ("80%", None, lambda: _cur_thresh() == 80, lambda: _set_auto_thresh(80), "Auto-switch & warn at 80% quota utilization"),
-            ("85%", None, lambda: _cur_thresh() == 85, lambda: _set_auto_thresh(85), "Auto-switch & warn at 85% quota utilization (default)"),
-            ("90%", None, lambda: _cur_thresh() == 90, lambda: _set_auto_thresh(90), "Auto-switch & warn at 90% quota utilization"),
-            ("95%", None, lambda: _cur_thresh() == 95, lambda: _set_auto_thresh(95), "Auto-switch & warn at 95% quota utilization"),
-        ],
-    )
+        # 4. Menu-Bar View Preset (4-Segment Horizontal Picker)
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-view-bar",
+            "HEADER PRESET",
+            [
+                ("Custom", "slider.horizontal.3", lambda: _cur_view() == "standard", lambda: _set_view("standard", "Custom"), "Show the exact stats toggled below"),
+                ("Full Info", "chart.bar.fill", lambda: _cur_view() == "full", lambda: _set_view("full", "Full Info"), "Show Account + 5h% + 7d% + Codex% + Today Cost"),
+                ("Companion", "sparkles", lambda: _cur_view() == "companion", lambda: _set_view("companion", "Companion"), "Show Companion Level/Form + 5h% + SparkCoins"),
+                ("Compact", "rectangle.compress.vertical", lambda: _cur_view() == "compact", lambda: _set_view("compact", "Compact"), "Ultra-narrow V·C 100/100 view for crowded menu bars"),
+            ],
+        )
 
-    # 7. Desktop Alerts & Codex Poll Speed (5-Segment Bar)
-    def _cur_poll() -> int:
-        return int(_get_s("codex_quota_interval_seconds", 300) or 300)
+        # 5. Visible Menu-Bar Stats (Compact 4-Column × 3-Row Chip Grid including ✦G4 & 🔓!)
+        card.add(
+            lambda pen, y0: text(pen, "HEADER STATS", "tag", "belkins_cmm_sub", X0, y0 + 11.0) and (y0 + 13.5),
+            key="belkins-cfg-chips-hdr",
+        )
+        chip_rows = [
+            [
+                ("Alias", "person.fill", lambda: bool(_get_s("title_show_alias", True)), lambda: _toggle_key("title_show_alias", "Alias", True), "Show active Claude account alias"),
+                ("5h %", "bolt.fill", lambda: bool(_get_s("title_show_five_hour_pct", True)), lambda: _toggle_key("title_show_five_hour_pct", "5h %", True), "Show active 5-hour quota %"),
+                ("7d %", "calendar", lambda: bool(_get_s("title_show_seven_day_pct", False)), lambda: _toggle_key("title_show_seven_day_pct", "7d %", False), "Show 7-day weekly quota %"),
+                ("Codex", "terminal.fill", lambda: bool(_get_s("title_show_codex_pct", False)), lambda: _toggle_key("title_show_codex_pct", "Codex %", False), "Show active Codex weekly %"),
+            ],
+            [
+                ("$ Cost", "dollarsign.circle.fill", lambda: bool(_get_s("title_show_cost", True)), lambda: _toggle_key("title_show_cost", "Cost", True), "Show today's notional USD spend ($/d)"),
+                ("Tokens", "number.square.fill", lambda: bool(_get_s("title_show_tokens", False)), lambda: _toggle_key("title_show_tokens", "Tokens", False), "Show today's token burn (e.g. 42M)"),
+                ("✦G4", "atom", lambda: bool(_get_s("title_show_antigravity", False)), lambda: _toggle_key("title_show_antigravity", "✦G4 Chip", False), "Show Antigravity Gemini 4 chip (✦G4) in the menu bar"),
+                # SPEC-CAPACITY 13.6: the Mac's headroom (+N) sits after the Antigravity chip in
+                # the title, so its switch sits beside that chip's switch here.
+                ("Mac", "memorychip", lambda: bool(_get_s("title_show_capacity", False)), lambda: _toggle_key("title_show_capacity", "Mac", False), "Show the Mac's headroom (+N, mem! when memory is critical) after the ✦G4 chip in the menu bar"),
+            ],
+            [
+                ("Level", "sparkles", lambda: bool(_get_s("title_show_companion", False)), lambda: _toggle_key("title_show_companion", "Level", False), "Show Companion Level & Stage in header"),
+                ("Boss", "flame.fill", lambda: bool(_get_s("title_show_boss", False)), lambda: _toggle_key("title_show_boss", "Boss HP", False), "Show active Raid Boss HP% in header"),
+                ("Coins", "star.fill", lambda: bool(_get_s("title_show_coins", False)), lambda: _toggle_key("title_show_coins", "Coins", False), "Show SparkCoins balance in menu bar"),
+                ("Fable", "bolt.shield.fill", lambda: bool(_get_s("title_show_scoped_pct", False)), lambda: _toggle_key("title_show_scoped_pct", "Fable %", False), "Show scoped Fable weekly % in menu bar"),
+            ],
+            [
+                ("🔓", "lock.open.fill", lambda: bool(_get_s("title_show_next_unlock", False)), lambda: _toggle_key("title_show_next_unlock", "Unlock Chip", False), "Show next capped seat unlock countdown (🔓3h) in the menu bar"),
+            ],
+        ]
+        chip_gap = 5.0
+        chip_w = (W_INNER - chip_gap * 3.0) / 4.0
+        for r_idx, c_row in enumerate(chip_rows):
+            def draw_chip_row(pen: Any, y0: float, row_items: list = c_row) -> float:
+                by = y0 + 1.5
+                bh = 22.0
+                bt = by + 14.8
+                for c_i, (clbl, _c_sf, on_fn, _act, _tip) in enumerate(row_items):
+                    cx = X0 + c_i * (chip_w + chip_gap)
+                    on = bool(on_fn())
+                    bg = "belkins_good_pill" if on else "belkins_badge_off"
+                    edge = "belkins_emerald_edge" if on else "belkins_badge_off_edge"
+                    pen.rrect(cx, by, chip_w, bh, 5.0, bg, stroke=edge)
+                    dot_role = "belkins_good_fill" if on else "dead_fill"
+                    pen.circle(cx + 5.5, by + 8.5, 5.0, dot_role)
+                    state_s = "ON" if on else "OFF"
+                    state_r = "good_text" if on else "secondary"
+                    text(pen, state_s, "tag", state_r, cx + chip_w - 5.0, bt, right=True)
+                    txt_r = "label" if on else "belkins_tab_inactive_text"
+                    tx_c = cx + 13.0
+                    text(pen, clbl, "tag", txt_r, tx_c, bt, maxw=max(18.0, (cx + chip_w - 23.0) - tx_c))
+                return by + bh + 2.0
 
-    _add_segmented_bar(
-        "belkins-cfg-poll-bar",
-        "ALERTS & POLLING",
-        [
-            (
-                lambda: "Bell: ON" if bool(_get_s("notifications_enabled", True)) else "Bell: OFF",
-                "bell.fill",
-                lambda: bool(_get_s("notifications_enabled", True)),
-                lambda: _toggle_key("notifications_enabled", "Desktop Alerts", True),
-                "Toggle macOS Notification Center quota alerts",
-            ),
-            ("1m", None, lambda: _cur_poll() == 60, lambda: _set_val("codex_quota_interval_seconds", 60, "Codex Poll → 1 min ✓"), "Poll live Codex quotas every 1 minute"),
-            ("5m", None, lambda: _cur_poll() == 300, lambda: _set_val("codex_quota_interval_seconds", 300, "Codex Poll → 5 min ✓"), "Poll live Codex quotas every 5 minutes (recommended)"),
-            ("10m", None, lambda: _cur_poll() == 600, lambda: _set_val("codex_quota_interval_seconds", 600, "Codex Poll → 10 min ✓"), "Poll live Codex quotas every 10 minutes"),
-            ("15m", None, lambda: _cur_poll() == 900, lambda: _set_val("codex_quota_interval_seconds", 900, "Codex Poll → 15 min ✓"), "Poll live Codex quotas every 15 minutes"),
-        ],
-    )
+            def on_chip_row_click(click_x: float, row_items: list = c_row) -> None:
+                rel = max(0.0, min(W_INNER - 1.0, click_x - X0))
+                idx = min(3, max(0, int(rel // (chip_w + chip_gap))))
+                if idx < len(row_items):  # the last row is not full: a click past its chips does nothing
+                    row_items[idx][3]()
 
-    _add_segmented_bar(
-        "belkins-cfg-radar-bar",
-        "RESET RADAR",
-        [
-            (
-                lambda: f"Unlock: {'ON' if bool(_get_s('title_show_next_unlock', False)) else 'OFF'}",
-                "lock.open.fill",
-                lambda: bool(_get_s("title_show_next_unlock", False)),
-                lambda: _toggle_key("title_show_next_unlock", "Next Unlock Chip", False),
-                "Show next capped Claude Fable / Codex unlock countdown (🔓3h) in the menu bar",
-            ),
-            (
-                lambda: f"Reset Bell: {'ON' if bool(_get_s('reset_imminent_alert_enabled', True)) else 'OFF'}",
-                "bell.badge.fill",
-                lambda: bool(_get_s("reset_imminent_alert_enabled", True)),
-                lambda: _toggle_key("reset_imminent_alert_enabled", "Reset & Credit Alerts", True),
-                "Notify once when a capped seat unlocks in <=15m or a Codex seat >=90% has usable reset credits",
-            ),
-        ],
-    )
+            def on_chip_row_cycle(row_items: list = c_row) -> None:
+                active_idx = next((i for i, it in enumerate(row_items) if bool(it[2]())), -1)
+                row_items[(active_idx + 1) % len(row_items)][3]()
 
-    # 8. Core Engine Switches & Classic Menu Tail (4-Segment Bar with explicit :ON / :OFF labels!)
+            card.add(
+                draw_chip_row,
+                key=f"belkins-cfg-chip-row-{r_idx}",
+                ax="Menu-bar data chips: " + ", ".join(c[0] for c in c_row),
+                tooltip="\n".join(c[4] for c in c_row),
+                action=on_chip_row_cycle,
+                on_click_x=on_chip_row_click,
+                keep_open=True,
+                no_hover_bg=True,
+            )
+    else:
+        # Engine & Updates sub-tab: Auto-Switch, Strategy, AGY Plan, Polling, Reset Radar, Modules
+        def _cur_thresh() -> int:
+            return int(round(float(_LIVE_AUTOSWITCH_THRESHOLD or 85.0)))
+
+        def _set_auto_thresh(pct: int) -> None:
+            global _LIVE_AUTOSWITCH_THRESHOLD, _LAST_CFG_NOTE
+            _LIVE_AUTOSWITCH_THRESHOLD = float(pct)
+            _put_s("notification_threshold_pct", pct)
+            set_thr_fn = getattr(actions, "set_autoswitch_threshold", None)
+            if callable(set_thr_fn):
+                set_thr_fn(float(pct))
+            actions.set_setting("notification_threshold_pct", pct)
+            _LAST_CFG_NOTE = f"Threshold → {pct}% ✓"
+
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-thresh-bar",
+            "AUTO-SWITCH",
+            [
+                (
+                    lambda: "ON" if _LIVE_AUTOSWITCH else "OFF",
+                    "bolt.fill",
+                    lambda: bool(_LIVE_AUTOSWITCH),
+                    lambda: _toggle_autoswitch_ui(actions),
+                    "Toggle automatic Claude account rotation before hitting the wall",
+                ),
+                ("80%", None, lambda: _cur_thresh() == 80, lambda: _set_auto_thresh(80), "Auto-switch & warn at 80% quota utilization"),
+                ("85%", None, lambda: _cur_thresh() == 85, lambda: _set_auto_thresh(85), "Auto-switch & warn at 85% quota utilization (default)"),
+                ("90%", None, lambda: _cur_thresh() == 90, lambda: _set_auto_thresh(90), "Auto-switch & warn at 90% quota utilization"),
+                ("95%", None, lambda: _cur_thresh() == 95, lambda: _set_auto_thresh(95), "Auto-switch & warn at 95% quota utilization"),
+            ],
+        )
+
+        def _cur_strategy() -> str:
+            return str(_LIVE_AUTOSWITCH_STRATEGY or "best")
+
+        def _set_strategy(val: str, label: str) -> None:
+            global _LIVE_AUTOSWITCH_STRATEGY, _LAST_CFG_NOTE
+            _LIVE_AUTOSWITCH_STRATEGY = val
+            fn = getattr(actions, "set_autoswitch_strategy", None)
+            if callable(fn):
+                fn(val)
+            _LAST_CFG_NOTE = f"Strategy → {label} ✓"
+
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-strategy-bar",
+            "STRATEGY",
+            [
+                ("Best", None, lambda: _cur_strategy() == "best", lambda: _set_strategy("best", "Best"), "Hold active seat until threshold, then pick best headroom"),
+                ("Weekly", None, lambda: _cur_strategy() == "weekly-first", lambda: _set_strategy("weekly-first", "Weekly"), "Hold active seat until threshold, then land on soonest weekly reset"),
+                ("Consume", None, lambda: _cur_strategy() == "consume-first", lambda: _set_strategy("consume-first", "Consume"), "Proactively drain soonest-expiring quota windows"),
+                ("Prio", None, lambda: _cur_strategy() == "priority-consume-first", lambda: _set_strategy("priority-consume-first", "Priority"), "Prefer higher-priority accounts (bswap priority) before reset order"),
+            ],
+        )
+
+        def _cur_agy_plan() -> str:
+            return str(_get_s("antigravity_plan", "auto") or "auto").lower()
+
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-agy-plan-bar",
+            "AGY PLAN",
+            [
+                ("Auto", None, lambda: _cur_agy_plan() == "auto", lambda: _set_val("antigravity_plan", "auto", "AGY Plan → Auto ✓"), "Infer Antigravity plan tier from CLI statusLine or default catalog"),
+                ("Free", None, lambda: _cur_agy_plan() == "free", lambda: _set_val("antigravity_plan", "free", "AGY Plan → Free ✓"), "Google Antigravity Free / Individual plan"),
+                ("Pro", None, lambda: _cur_agy_plan() == "pro", lambda: _set_val("antigravity_plan", "pro", "AGY Plan → Pro ✓"), "Google AI Pro plan (Gemini 4 Neon/Carbon/Hydrogen + Partner)"),
+                ("Ultra", None, lambda: _cur_agy_plan() == "ultra", lambda: _set_val("antigravity_plan", "ultra", "AGY Plan → Ultra ✓"), "Google AI Ultra plan (highest quota limits)"),
+                ("Ent", None, lambda: _cur_agy_plan() == "enterprise", lambda: _set_val("antigravity_plan", "enterprise", "AGY Plan → Ent ✓"), "Google Cloud / Antigravity Enterprise plan"),
+            ],
+        )
+
+        def _cur_poll() -> int:
+            return int(_get_s("codex_quota_interval_seconds", 300) or 300)
+
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-poll-bar",
+            "ALERTS & POLLING",
+            [
+                (
+                    lambda: "Bell: ON" if bool(_get_s("notifications_enabled", True)) else "Bell: OFF",
+                    "bell.fill",
+                    lambda: bool(_get_s("notifications_enabled", True)),
+                    lambda: _toggle_key("notifications_enabled", "Alerts", True),
+                    "Toggle macOS Notification Center quota alerts",
+                ),
+                ("1m", None, lambda: _cur_poll() == 60, lambda: _set_val("codex_quota_interval_seconds", 60, "Codex Poll → 1m ✓"), "Poll live Codex quotas every 1 minute"),
+                ("5m", None, lambda: _cur_poll() == 300, lambda: _set_val("codex_quota_interval_seconds", 300, "Codex Poll → 5m ✓"), "Poll live Codex quotas every 5 minutes (recommended)"),
+                ("10m", None, lambda: _cur_poll() == 600, lambda: _set_val("codex_quota_interval_seconds", 600, "Codex Poll → 10m ✓"), "Poll live Codex quotas every 10 minutes"),
+                ("15m", None, lambda: _cur_poll() == 900, lambda: _set_val("codex_quota_interval_seconds", 900, "Codex Poll → 15m ✓"), "Poll live Codex quotas every 15 minutes"),
+            ],
+        )
+
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-radar-bar",
+            "RESET RADAR",
+            [
+                (
+                    lambda: f"Unlock: {'ON' if bool(_get_s('title_show_next_unlock', False)) else 'OFF'}",
+                    "lock.open.fill",
+                    lambda: bool(_get_s("title_show_next_unlock", False)),
+                    lambda: _toggle_key("title_show_next_unlock", "Unlock Chip", False),
+                    "Show next capped Claude Fable / Codex unlock countdown (🔓3h) in the menu bar",
+                ),
+                (
+                    lambda: f"Reset Bell: {'ON' if bool(_get_s('reset_imminent_alert_enabled', True)) else 'OFF'}",
+                    "bell.badge.fill",
+                    lambda: bool(_get_s("reset_imminent_alert_enabled", True)),
+                    lambda: _toggle_key("reset_imminent_alert_enabled", "Reset Bell", True),
+                    "Notify once when a capped seat unlocks in <=15m or a Codex seat >=90% has usable reset credits",
+                ),
+            ],
+        )
+
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-engine-bar",
+            "MODULES",
+            [
+                (
+                    lambda: f"Guard: {'ON' if bool(_get_s('belkins_thinking_guard', True)) else 'OFF'}",
+                    "shield.lefthalf.filled",
+                    lambda: bool(_get_s("belkins_thinking_guard", True)),
+                    lambda: _toggle_key("belkins_thinking_guard", "Guard", True),
+                    "Briefly hold mid-turn auto-switches (<=90s, up to 91.5% Fable / 88% proactive buffer) while Claude is busy, switching cleanly at turn boundary",
+                ),
+                (
+                    lambda: f"Fable: {'ON' if bool(_get_s('belkins_fable_guard', True)) else 'OFF'}",
+                    "bolt.shield.fill",
+                    lambda: bool(_get_s("belkins_fable_guard", True)),
+                    lambda: _toggle_key("belkins_fable_guard", "Fable Guard", True),
+                    "Skip Team/Pro accounts without included Fable allowance so auto-switch never hits usage-credits walls",
+                ),
+                (
+                    lambda: f"Codex: {'ON' if bool(_get_s('codex_live_quota_enabled', False)) else 'OFF'}",
+                    "antenna.radiowaves.left.and.right",
+                    lambda: bool(_get_s("codex_live_quota_enabled", False)),
+                    lambda: _toggle_key("codex_live_quota_enabled", "Codex Live", False),
+                    "Enable live per-account Codex OAuth quota polling",
+                ),
+                (
+                    lambda: f"AGY: {'ON' if bool(_get_s('antigravity_enabled', True)) else 'OFF'}",
+                    "atom",
+                    lambda: bool(_get_s("antigravity_enabled", True)),
+                    lambda: _toggle_key("antigravity_enabled", "AGY", True),
+                    "Enable Antigravity & Gemini Models Availability tab and background probe",
+                ),
+            ],
+        )
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-engine-bar-2",
+            "",
+            [
+                (
+                    lambda: f"Cost: {'ON' if bool(_get_s('cost_tracking_enabled', True)) else 'OFF'}",
+                    "dollarsign.circle.fill",
+                    lambda: bool(_get_s("cost_tracking_enabled", True)),
+                    lambda: _toggle_key("cost_tracking_enabled", "Cost", True),
+                    "Track local transcript token & USD spend",
+                ),
+                (
+                    lambda: f"Anim: {'ON' if bool(_get_s('belkins_animations_enabled', True)) else 'OFF'}",
+                    "sparkles",
+                    lambda: bool(_get_s("belkins_animations_enabled", True)),
+                    lambda: _toggle_key("belkins_animations_enabled", "Anim", True),
+                    "Toggle retro pixel breathing/bobbing animations while menu is open",
+                ),
+                (
+                    lambda: f"Slim: {'ON' if bool(_get_s('belkins_slim_hero', False)) else 'OFF'}",
+                    "rectangle.compress.vertical",
+                    lambda: bool(_get_s("belkins_slim_hero", False)),
+                    lambda: _toggle_key("belkins_slim_hero", "Slim Hero", False),
+                    "Collapse the top Companion Hero into a crisp 1-line HUD banner",
+                ),
+                (
+                    lambda: f"Tail: {'ON' if bool(_get_s('belkins_native_tail', False)) else 'OFF'}",
+                    "list.bullet.rectangle",
+                    lambda: bool(_get_s("belkins_native_tail", False)),
+                    lambda: _toggle_key("belkins_native_tail", "Menu Tail", False),
+                    "Show classic macOS menu tail (Cost, Sessions, Resets, Settings) at bottom of dropdown",
+                ),
+            ],
+            close_on_indices=(2, 3),
+        )
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-engine-bar-3",
+            "",
+            [
+                (
+                    lambda: f"AutoChk: {'ON' if bool(_get_s('update_check_enabled', True)) else 'OFF'}",
+                    None,
+                    lambda: bool(_get_s("update_check_enabled", True)),
+                    lambda: _toggle_key("update_check_enabled", "Auto-Check", True),
+                    "Automatically check GitHub Releases for Belkins Usage Panel updates every 6 hours",
+                ),
+                (
+                    lambda: f"CdxAuto: {'ON' if bool(_get_s('codex_autoswitch_enabled', False)) else 'OFF'}",
+                    None,
+                    lambda: bool(_get_s("codex_autoswitch_enabled", False)),
+                    lambda: _toggle_key("codex_autoswitch_enabled", "Codex Auto", False),
+                    "Automatically switch ~/.codex/auth.json when the active Codex account hits its limit",
+                ),
+                (
+                    lambda: f"Expiry: {'ON' if bool(_get_s('expiring_quota_alert_enabled', True)) else 'OFF'}",
+                    None,
+                    lambda: bool(_get_s("expiring_quota_alert_enabled", True)),
+                    lambda: _toggle_key("expiring_quota_alert_enabled", "Expiry Alert", True),
+                    "Warn when unused weekly quota is about to expire before its reset window",
+                ),
+                (
+                    lambda: f"Keys: {'ON' if bool(_get_s('global_hotkeys_enabled', False)) else 'OFF'}",
+                    None,
+                    lambda: bool(_get_s("global_hotkeys_enabled", False)),
+                    lambda: _toggle_key("global_hotkeys_enabled", "Hotkeys", False),
+                    "Enable global hotkeys (⌃⌥B Switch Best, ⌃⌥U Refresh Now)",
+                ),
+            ],
+        )
+
+    card.add(_gap(5.0), key=f"belkins-cfg-foot-{sub}")
+    return card
+
+
+def _config_footer_card(snapshot: Any, actions: ThemeActions) -> _Card:
+    """Shared compact Version, Update Check & Tools card at bottom of Settings."""
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_flame_rule")
+    upd_info = getattr(snapshot, "update_info", None)
+    upd_avail = bool(getattr(upd_info, "update_available", False))
+    upd_panel_avail = bool(getattr(upd_info, "panel_update_available", False))
+    upd_is_mock = bool(getattr(upd_info, "is_mock", False))
+    upd_brand = str(getattr(upd_info, "brand", "") or APP_BRAND).strip() or APP_BRAND
+    upd_cur_ver = str(getattr(upd_info, "current_version", "") or WIDGET_VERSION).strip().lstrip("vV") or WIDGET_VERSION
+    upd_latest_ver = str(getattr(upd_info, "latest_version", "") or "").strip().lstrip("vV")
+    upd_eng_latest = str(getattr(upd_info, "engine_latest_version", "") or "").strip().lstrip("vV")
+    upd_release_url = str(getattr(upd_info, "release_url", "") or "").strip()
+    upd_checked_at = getattr(upd_info, "checked_at", None)
+
     def _trig_update() -> None:
         global _LAST_CFG_NOTE
         fn = getattr(actions, "update_app", None)
         if callable(fn):
             fn()
-        _LAST_CFG_NOTE = "Running bswap update in background…"
+        _LAST_CFG_NOTE = f"Updating {upd_brand}…"
+
+    def _trig_check_updates() -> None:
+        global _LAST_CFG_NOTE
+        fn = getattr(actions, "check_updates", None)
+        if callable(fn):
+            fn()
+        if upd_info is not None and not upd_avail:
+            _LAST_CFG_NOTE = "Up to date ✓"
+        else:
+            _LAST_CFG_NOTE = "Checking updates…"
 
     def _trig_dash() -> None:
         global _LAST_CFG_NOTE
         fn = getattr(actions, "open_dashboard", None)
         if callable(fn):
             fn()
-        _LAST_CFG_NOTE = "Opened HTML Dashboard in browser"
+        _LAST_CFG_NOTE = "Opened Dashboard ✓"
 
     def _trig_csv() -> None:
         global _LAST_CFG_NOTE
         fn = getattr(actions, "export_csv", None)
         if callable(fn):
             fn()
-        _LAST_CFG_NOTE = "Exported Usage CSV to ~/Downloads"
+        _LAST_CFG_NOTE = "Exported CSV ✓"
 
-    _add_segmented_bar(
-        "belkins-cfg-engine-bar",
-        "MODULES",
-        [
-            (
-                lambda: f"Guard: {'ON' if bool(_get_s('belkins_thinking_guard', True)) else 'OFF'}",
-                "shield.lefthalf.filled",
-                lambda: bool(_get_s("belkins_thinking_guard", True)),
-                lambda: _toggle_key("belkins_thinking_guard", "Thinking Guard (turn-boundary hold)", True),
-                "Briefly hold mid-turn auto-switches (<=90s, up to 91.5% Fable) while Claude is busy, switching cleanly at turn boundary",
-            ),
-            (
-                lambda: f"Fable: {'ON' if bool(_get_s('belkins_fable_guard', True)) else 'OFF'}",
-                "bolt.shield.fill",
-                lambda: bool(_get_s("belkins_fable_guard", True)),
-                lambda: _toggle_key("belkins_fable_guard", "Fable-Only Auto-Switch", True),
-                "Skip Team/Pro accounts without included Fable allowance so auto-switch never hits usage-credits walls",
-            ),
-            (
-                lambda: f"Codex: {'ON' if bool(_get_s('codex_live_quota_enabled', False)) else 'OFF'}",
-                "antenna.radiowaves.left.and.right",
-                lambda: bool(_get_s("codex_live_quota_enabled", False)),
-                lambda: _toggle_key("codex_live_quota_enabled", "Codex Live Quota", False),
-                "Enable live per-account Codex OAuth quota polling",
-            ),
-            (
-                lambda: f"Cost: {'ON' if bool(_get_s('cost_tracking_enabled', True)) else 'OFF'}",
-                "dollarsign.circle.fill",
-                lambda: bool(_get_s("cost_tracking_enabled", True)),
-                lambda: _toggle_key("cost_tracking_enabled", "Cost Tracking", True),
-                "Track local transcript token & USD spend",
-            ),
-            (
-                lambda: f"Anim: {'ON' if bool(_get_s('belkins_animations_enabled', True)) else 'OFF'}",
-                "sparkles",
-                lambda: bool(_get_s("belkins_animations_enabled", True)),
-                lambda: _toggle_key("belkins_animations_enabled", "Idle Animations", True),
-                "Toggle retro pixel breathing/bobbing animations while menu is open",
-            ),
-            (
-                lambda: f"Slim: {'ON' if bool(_get_s('belkins_slim_hero', False)) else 'OFF'}",
-                "rectangle.compress.vertical",
-                lambda: bool(_get_s("belkins_slim_hero", False)),
-                lambda: _toggle_key("belkins_slim_hero", "Slim Hero Banner", False),
-                "Collapse the top Companion Hero into a crisp 1-line HUD banner",
-            ),
-            (
-                lambda: f"Tail: {'ON' if bool(_get_s('belkins_native_tail', False)) else 'OFF'}",
-                "list.bullet.rectangle",
-                lambda: bool(_get_s("belkins_native_tail", False)),
-                lambda: _toggle_key("belkins_native_tail", "Classic Menu Tail", False),
-                "Show classic macOS menu tail (Cost, Sessions, Resets, Settings) at bottom of dropdown",
-            ),
-        ],
+    ver_pill_s = "Update ▸" if upd_avail else "Check"
+    if upd_avail and (upd_panel_avail or upd_is_mock) and upd_latest_ver:
+        ver_label = f"{upd_brand} · v{upd_latest_ver} Ready"
+    elif upd_avail:
+        ver_label = f"{upd_brand} · Update Ready"
+    else:
+        ver_label = f"{upd_brand} v{upd_cur_ver}"
+    ver_pill_hit_x = (X1 - 6.0) - _pill_w(_Measure(), ver_pill_s) - 4.0
+
+    def draw_version_row(pen: Any, y0: float) -> float:
+        strip_y = y0 + 4.0
+        strip_h = 24.0
+        edge_role = "belkins_flame_rule" if upd_avail else "belkins_inner_edge"
+        pen.rrect(
+            X0,
+            strip_y,
+            W_INNER,
+            strip_h,
+            6.0,
+            "belkins_inner_panel",
+            stroke=edge_role,
+            stroke_width=0.9 if upd_avail else 0.75,
+        )
+        sb = strip_y + 15.8
+        ic_name = "arrow.down.circle.fill" if upd_avail else "checkmark.seal.fill"
+        ic_role = "belkins_flame_rule" if upd_avail else "belkins_good_fill"
+        symbol(pen, ic_name, X0 + 8.0, strip_y + strip_h / 2.0, 10.0, ic_role, "semibold")
+        pw = _pill_w(pen, ver_pill_s)
+        pill_x = X1 - pw - 6.0
+        pen.pill(
+            ver_pill_s,
+            pill_x,
+            sb - 0.5,
+            F["tag"][0],
+            role="belkins_flame_text" if upd_avail else "belkins_plan_text",
+            bg="belkins_flame_pill" if upd_avail else "belkins_plan_pill",
+            weight="semibold",
+        )
+        text(
+            pen,
+            ver_label,
+            "caption_med",
+            "belkins_flame_text" if upd_avail else "label",
+            X0 + 24.0,
+            sb,
+            maxw=max(60.0, (pill_x - 6.0) - (X0 + 24.0)),
+        )
+        return strip_y + strip_h + 2.0
+
+    def on_version_row_click(click_x: float) -> None:
+        if upd_avail:
+            if click_x >= ver_pill_hit_x:
+                _trig_update()
+            else:
+                open_fn = getattr(actions, "open_url", None)
+                if upd_release_url and callable(open_fn):
+                    open_fn(upd_release_url)
+                else:
+                    _trig_update()
+        else:
+            _trig_check_updates()
+
+    checked_suffix = ""
+    if isinstance(upd_checked_at, (int, float)) and upd_checked_at > 0:
+        try:
+            checked_suffix = f" · checked {dt.datetime.fromtimestamp(float(upd_checked_at)).strftime('%H:%M')}"
+        except (OSError, OverflowError, ValueError):
+            checked_suffix = ""
+    ver_tip = (
+        f"{ver_label} — click Update ▸ to run `bswap update`"
+        if upd_avail
+        else f"{ver_label} (up to date{checked_suffix}) — click Check to look for updates"
+    )
+    if upd_avail and not (upd_panel_avail or upd_is_mock) and upd_eng_latest:
+        ver_tip = f"{ver_label} (runtime v{upd_eng_latest}) — click Update ▸ to run `bswap update`"
+    card.add(
+        draw_version_row,
+        key="belkins-cfg-version-row",
+        ax=ver_tip,
+        tooltip=ver_tip,
+        action=_trig_update if upd_avail else _trig_check_updates,
+        on_click_x=on_version_row_click,
+        keep_open=not upd_avail,
+        no_hover_bg=True,
     )
 
-    _add_segmented_bar(
+    tools_update_lbl = (
+        f"Update v{upd_latest_ver}"
+        if upd_avail and (upd_panel_avail or upd_is_mock) and upd_latest_ver
+        else ("Update Ready" if upd_avail else "Update App")
+    )
+    _add_cfg_segmented_bar(
+        card,
         "belkins-cfg-actions-bar",
         "TOOLS",
         [
-            ("Update App", "arrow.triangle.2.circlepath", lambda: False, _trig_update, "Pull latest Belkins Usage Bar from GitHub & restart (`bswap update`)"),
-            ("Web Dashboard", "safari.fill", lambda: False, _trig_dash, "Open the local Belkins HTML Usage & Companion Dashboard"),
+            (
+                tools_update_lbl,
+                "arrow.triangle.2.circlepath",
+                lambda: upd_avail,
+                _trig_update,
+                "Update Belkins Usage Panel & runtime (bswap update)",
+            ),
+            ("Cmd Center", "safari.fill", lambda: False, _trig_dash, "Open the local Belkins Usage Panel HTML Command Center"),
             ("Export CSV", "square.and.arrow.down.fill", lambda: False, _trig_csv, "Export daily token & USD history to ~/Downloads"),
         ],
         keep_open=False,
     )
 
-    card.add(_gap(8.0), key="belkins-cfg-foot")
+    card.add(_gap(5.0), key="belkins-cfg-foot")
     return card
 
 
@@ -4883,7 +7489,7 @@ def _tag_blocks(
 
 
 def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
-    """CleanMyMac-style bottom utility dock (`[🎮]   Open Command Center   [⊞] [↻] [⚙️] [⏻]`)."""
+    """CleanMyMac-style bottom utility dock (`[▤]   Open Command Center   [⊞] [↻] [⚙️] [⏻]`)."""
     btn_sz = 26.0
     btn_gap = 4.5
     dock_blk: Block | None = None
@@ -4895,11 +7501,11 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
         mid_y = y + btn_sz / 2.0
         fill, edge, _ = _card_surface_roles("belkins_glass_btn", "belkins_glass_btn_edge", None)
 
-        # Left square Game / Command Center button (`gamecontroller.fill` -> `trophy.fill` fallback)
+        # Left square Command Center button (`macwindow` -> `chart.bar.fill` fallback)
         lx = CARD_X
         draw_glass_tile(pen, lx, y, btn_sz, btn_sz, 6.5, fill, edge)
         sw_left = pen.symbol(
-            "gamecontroller.fill",
+            "macwindow",
             lx + btn_sz / 2.0,
             mid_y,
             11.0,
@@ -4909,7 +7515,7 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
         )
         if sw_left <= 0.0:
             pen.symbol(
-                "trophy.fill",
+                "chart.bar.fill",
                 lx + btn_sz / 2.0,
                 mid_y,
                 10.5,
@@ -4958,7 +7564,7 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
                 nxt_v = _HUB_VIEWS[(_HUB_VIEWS.index(cur_v) + 1) % len(_HUB_VIEWS)]
                 _LIVE_SETTINGS["belkins_hub_view"] = nxt_v
                 actions.set_setting("belkins_hub_view", nxt_v)
-                _LAST_CFG_NOTE = f"Hub View → {nxt_v.title()} ✓"
+                _LAST_CFG_NOTE = f"Hub → {nxt_v.title()} ✓"
                 set_active_tab("party")
             elif slot == 1:
                 if dock_blk is not None:
@@ -4984,7 +7590,7 @@ def _footer_dock_block(snapshot: Any, actions: ThemeActions) -> Block:
         40.0,
         paint,
         key="belkins-footer-dock",
-        tooltip="Open Command Center Dashboard, Cycle Hub View (Luxury / Full Party / 2×2 Bento / CleanMyMac), Refresh, Settings, or Quit",
+        tooltip="Open Command Center, Cycle Hub View (Luxury / Full Party / 2×2 Bento / CleanMyMac), Refresh, Settings, or Quit",
         ax="Open Command Center, Cycle Hub View, Refresh, Settings, Quit",
         action=actions.open_dashboard,
         on_click_x=on_click_x,
@@ -5002,7 +7608,7 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
     from .. import app as A
     from .. import render as R
 
-    global _LIVE_AUTOSWITCH, _LIVE_AUTOSWITCH_THRESHOLD
+    global _LIVE_AUTOSWITCH, _LIVE_AUTOSWITCH_THRESHOLD, _LIVE_AUTOSWITCH_STRATEGY
     _ensure_roles()
     acts = actions or ThemeActions()
     _LIVE_SETTINGS.clear()
@@ -5013,10 +7619,24 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
     _LIVE_AUTOSWITCH_THRESHOLD = float(
         raw_thr if raw_thr is not None else (_LIVE_SETTINGS.get("notification_threshold_pct", 85.0) or 85.0)
     )
+    _LIVE_AUTOSWITCH_STRATEGY = str(getattr(snapshot, "autoswitch_strategy", "best") or "best")
     companion = companion_from_snapshot(snapshot)
 
-    # 1. Always-visible Companion Hero + Segmented 6-Tab Bar
-    hero_card = _companion_card(snapshot, companion, acts)
+    attn = _attention_spec(A, snapshot, acts)
+    radar = _fleet_reset_radar(A, snapshot, now)
+    initial_hub = _cur_hub_view(snapshot)
+    upd_ready = bool(getattr(getattr(snapshot, "update_info", None), "update_available", False))
+    agy_live = bool(
+        snapshot.settings.get("antigravity_enabled", True)
+        and getattr(snapshot, "antigravity", None) is not None
+        and str(getattr(getattr(snapshot, "antigravity", None), "probe_mode", "") or "").lower() != "disabled"
+    )
+    # When Update Ready + Reset Radar + AGY strip are ALL visible simultaneously
+    # on Hub / luxury, auto-compact the top hero to keep popover height <= 760pt.
+    auto_slim_hero = bool(initial_hub == "luxury" and upd_ready and agy_live and radar is not None)
+
+    # 1. Always-visible Companion Hero + Segmented 7-Tab Bar
+    hero_card = _companion_card(snapshot, companion, acts, auto_slim=auto_slim_hero)
     blocks: list[Block] = hero_card.blocks(TOP_GAP, 2.0)
 
     claude_sp = _claude_spec(A, R, snapshot, now, acts)
@@ -5026,9 +7646,6 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
     blocks.append(_tab_bar_block(claude_cnt, codex_cnt))
 
     # 2. Tab "party" ("Hub"): Pre-build all 4 Hub View Styles (`luxury`, `detailed`, `bento`, `cleanmymac`) for instant in-menu switching!
-    attn = _attention_spec(A, snapshot, acts)
-    radar = _fleet_reset_radar(A, snapshot, now)
-    initial_hub = _cur_hub_view(snapshot)
     for hub_mode in _HUB_VIEWS:
         kp = "belkins-hub" if hub_mode == initial_hub else f"belkins-hub-{hub_mode}"
         blocks += _tag_blocks(
@@ -5045,6 +7662,9 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
             "party",
             extra_pred=lambda m=hub_mode: _cur_hub_view(snapshot) == m,
         )
+
+    # 2b. Tab "mac" ("Mac"): the control room (SPEC-CAPACITY 13.5): the Mac, every session, leftovers
+    blocks += _tag_blocks(_mac_tab_blocks(snapshot, acts), "mac")
 
     # 3. Tab "claude": Full Claude Party Manager + Individual Re-Login Slots + Active Claude CLI Sessions
     if claude_sp:
@@ -5064,6 +7684,18 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
             _provider_card(codex_sp, codex_attn, key_prefix="belkins", expand_attn=True).blocks(4.0, TAIL_GAP),
             "codex",
         )
+
+    # 4b. Tab "antigravity" ("AGY"): Antigravity & Gemini Models Availability Matrix
+    blocks += _tag_blocks(
+        _render_antigravity_tab(snapshot, now, acts, "gemini"),
+        "antigravity",
+        extra_pred=lambda: _AGY_SUBTAB == "gemini",
+    )
+    blocks += _tag_blocks(
+        _render_antigravity_tab(snapshot, now, acts, "all"),
+        "antigravity",
+        extra_pred=lambda: _AGY_SUBTAB == "all",
+    )
 
     # 5. Tab "dex": Interactive Boss Raid Arena + Daily Crate + 8-Stage Pokedex / 14-Trophy Bento Grid
     blocks += _tag_blocks(
@@ -5089,9 +7721,19 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
         extra_pred=lambda: _SHOP_SUBTAB == "style",
     )
 
-    # 7. Tab "config": Unified Single-Screen Settings & View Studio
+    # 7. Tab "config": 2-Sub-Tab Settings (`Display` | `Engine & Updates`) + Shared Version/Tools Footer
     blocks += _tag_blocks(
-        _config_card(snapshot, acts).blocks(4.0, 4.0),
+        _config_card(snapshot, acts, "display").blocks(4.0, 2.0),
+        "config",
+        extra_pred=lambda: _CFG_SUBTAB == "display",
+    )
+    blocks += _tag_blocks(
+        _config_card(snapshot, acts, "engine").blocks(4.0, 2.0),
+        "config",
+        extra_pred=lambda: _CFG_SUBTAB == "engine",
+    )
+    blocks += _tag_blocks(
+        _config_footer_card(snapshot, acts).blocks(2.0, 4.0),
         "config",
     )
 

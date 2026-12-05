@@ -60,25 +60,29 @@ Honesty rules this module is responsible for (SPEC 4.3)
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import inspect
 import json
 import math
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 import threading
 import time
 import traceback
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Final, Iterable, Iterator, NamedTuple, Sequence
+from typing import Any, Callable, Final, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import rumps
 
-from . import fleet, menubar, notify as notify_mod, render, statebackup
+from . import contracts as _contracts_mod, fleet, menubar, notify as notify_mod, render, statebackup
 from .bridge import ns as _ns
 from .contracts import (
     ALERT_ACCOUNT_QUARANTINED,
@@ -87,6 +91,7 @@ from .contracts import (
     ALERT_GHOST_FLIP,
     ALERT_NO_TARGET,
     ALERT_UNMANAGED_LOGIN,
+    APP_BRAND,
     ATTENTION_PCT,
     CODEX_SCAN_STATE_PATH,
     CODEX_ACCOUNTS_REGISTRY_PATH,
@@ -102,6 +107,8 @@ from .contracts import (
     SETTINGS_DEFAULTS,
     SETTINGS_PATH,
     TITLE_ICON,
+    UPDATE_CHECK_FAILURE_TTL_SECONDS,
+    UPDATE_CHECK_TTL_SECONDS,
     VENDOR_CLAUDE,
     VENDOR_CODEX,
     AccountRow,
@@ -120,6 +127,7 @@ from .contracts import (
     local_day_key,
     merge_quota_rows,
     normalize_settings,
+    spawn_run,
     vendor_label,
 )
 
@@ -276,6 +284,9 @@ _TITLE_TOGGLES = (
     ("title_merge_alerts", "Merge alerts into ⚠N"),
     ("title_show_reset_credit", "Reset-credit marker (↺now)"),
     ("title_show_next_unlock", "Next unlock countdown (🔓3h)"),
+    ("title_show_antigravity", "Antigravity status (✦G4)"),
+    # SPEC-CAPACITY 13.6: the machine's room for another session, after the chip.
+    ("title_show_capacity", "Room for another session (+4)"),
 )
 
 _HEADER_VIEW_LABELS: dict[str, str] = {
@@ -407,6 +418,151 @@ _DESKTOP_TERMINAL = "terminal"  # CX-5: a codex_login .command, opened in Termin
 _CMD_CODEX_LOGIN = "codex_login"  # CX-5: payload = account_id | None
 _CMD_SWITCH_CODEX = "switch_codex"  # explicit user-clicked Codex account switch
 _CMD_SET_AUTOSWITCH_THRESHOLD = "set_autoswitch_threshold"
+_CMD_SET_AUTOSWITCH_STRATEGY = "set_autoswitch_strategy"
+_CMD_REFRESH_ANTIGRAVITY = "refresh_antigravity"
+_CMD_REFRESH_CAPACITY = "refresh_capacity"  # SPEC-CAPACITY 4.2: one forced pass, now
+# SPEC-CAPACITY 4.10. The person has already confirmed on the AppKit thread; the worker judges
+# each identity again and signals. Payloads are identities, never pids alone (trap 2.2):
+_CMD_CAPACITY_STOP = "capacity_stop"  # payload: tuple[tuple[int, int], ...] of (pid, start_us)
+_CMD_CAPACITY_FORCE_STOP = "capacity_force_stop"  # payload: (pid, start_us)
+_CMD_CHECK_UPDATE = "check_update"
+_CMD_EXTERNAL_WAKE = "external_wake"
+# SPEC-CAPACITY 14.5. The person has already confirmed on the AppKit thread; the worktrees job
+# judges each folder again at the move. Payloads are tokens (``worktrees.token_for``), never paths:
+_CMD_WORKTREE_TRASH = "worktree_trash"  # payload: tuple[str, ...] of tokens
+_CMD_WORKTREE_PUT_BACK = "worktree_put_back"  # payload: one token
+_CMD_WORKTREE_REVEAL = "worktree_reveal"  # payload: one token; the job resolves the folder for Finder
+_CMD_WORKTREE_NEWS = "worktree_news"
+"""Internal: the worktrees job hands a ``worktrees_job.WorktreeNews`` to the worker through this
+queue, so the worker thread stays the only publisher (SPEC 14.6). Nothing else submits it."""
+
+_WORKTREE_TOKEN_RE = re.compile(r"wt:[0-9a-f]{10}")
+"""The shape ``worktrees.token_for`` gives: ``wt:`` and ten hex characters."""
+
+
+def _worktree_tokens(name: str, payload: Any) -> tuple[str, ...] | None:
+    """The tokens a worktree command carries, or ``None`` when its payload is not the shape
+    promised: a non-empty tuple of tokens for :data:`_CMD_WORKTREE_TRASH`, one token for the
+    other two. A repeated token is acted on once: a second move of one folder is not a
+    second person's yes."""
+    def one(item: Any) -> str | None:
+        return item if isinstance(item, str) and _WORKTREE_TOKEN_RE.fullmatch(item) else None
+
+    if name != _CMD_WORKTREE_TRASH:
+        token = one(payload)
+        return None if token is None else (token,)
+    if not isinstance(payload, tuple) or not payload:
+        return None
+    out: list[str] = []
+    for item in payload:
+        token = one(item)
+        if token is None:
+            return None
+        if token not in out:
+            out.append(token)
+    return tuple(out)
+
+SELF_RESTART_EXIT_STATUS = 75
+"""The exit status of a Capacity self-restart (SPEC-CAPACITY 4.9, evidence E16).
+
+The LaunchAgent says ``KeepAlive {SuccessfulExit: false}``: launchd brings the
+panel back only after an exit it counts as a failure. The normal quit path
+(``shutdown`` -> ``rumps.quit_application`` -> ``NSApplication terminate``)
+ends in status 0, which launchd reads as "the user quit it" and leaves down.
+So a panel that has grown past ``capacity_self_cap_mb`` runs the same flush as
+a Quit and then leaves with this status instead. 75 is ``EX_TEMPFAIL`` in
+``sysexits.h``: "try again later", which is what it means here. ``__main__``
+reads launchd's ``last exit code`` for this value at start; seeing it there is
+how the next process knows a restart has just been spent on this, and holds
+its own until it has been up for :data:`SELF_RESTART_MIN_UPTIME_SECONDS`."""
+
+SELF_RESTART_MIN_UPTIME_SECONDS = 6 * 3600.0
+"""The loop guard of SPEC-CAPACITY 4.9: the panel restarts itself for its
+memory cap at most once in this much uptime.
+
+A process whose predecessor did NOT exit with :data:`SELF_RESTART_EXIT_STATUS`
+restarts at its first trip. One whose predecessor did waits until it has been
+up this long: a slow leak (hours to the cap) is then recycled every time
+with nobody involved, and a fast one - over the cap again within minutes, which
+a restart does not cure - is held to four restarts a day and shows a standing
+problem line in between. The first design refused every trip after a 75 for the
+life of the process; with a leak of tens of megabytes an hour that left every
+second trip waiting for a person while the panel went on growing, which is the
+failure the self check exists to stop."""
+
+CAPACITY_FIGURES_MAX_AGE_SECONDS = 300.0
+"""How long capacity figures may wait for somebody else's repaint.
+
+Every publish rebuilds the whole menu (SPEC-CAPACITY trap 2.8), and on a
+working Mac some capacity figure moves on nearly every ten-second pass: in a
+five-minute sample on the 48 GB development Mac with about nine sessions open
+(4 Dec 2026), 29 of 30 passes changed a rounded figure and one changed the
+state. So a pass that changed only figures publishes nothing: it stores them, and they are drawn by the next
+publish any job makes. A change of state, an alarm or a lost reading goes out
+at once. This is the ceiling for the rest: figures nobody has drawn for this
+long are published, so a panel with nothing else to say cannot show an old Mac."""
+
+CAPACITY_SELF_CAP_MARKER = "over its memory cap"
+"""Substring every self-check problem line carries, so a test (and a later
+rescan) can find the line without matching its figures."""
+
+CAPACITY_STOP_FOLLOW_UP_MARGIN_SECONDS = 0.5
+"""How long after ``capacity.STOP_GRACE_SECONDS`` the worker draws again after a
+Stop (SPEC-CAPACITY 12.4). The engine calls a stopped process "still running"
+once the grace has passed by ITS clock, measured from ``note_stop``; this
+second pass is scheduled after the last ``note_stop`` of the command, so the
+margin only has to cover the pass itself. Without the second pass the row
+would read "stopping…" until the regular interval came round."""
+
+CAPACITY_STOP_NOTE_MARKER = "Could not stop"
+"""Every line that tells a person a stop they confirmed was refused or failed
+starts with this (SPEC-CAPACITY 12.4), so the next stop command replaces them
+and a test can find them without matching their wording."""
+
+CAPACITY_STOP_NOTE_SECONDS = 300.0
+"""How long a "Could not stop" line stays in the menu's problem lines. It is
+told once and goes: a line about a click from an hour ago is noise."""
+
+
+def _capacity_identity(item: Any) -> tuple[int, int] | None:
+    """``(pid, start_us)`` as two positive ints, or ``None``. A bool is not a pid,
+    and a pid alone is not an identity (trap 2.2)."""
+    if not isinstance(item, tuple) or len(item) != 2:
+        return None
+    pid, start_us = item
+    if type(pid) is not int or type(start_us) is not int or pid <= 0 or start_us <= 0:
+        return None
+    return pid, start_us
+
+
+def _capacity_stop_identities(name: str, payload: Any) -> tuple[tuple[int, int], ...] | None:
+    """The identities a stop command carries, or ``None`` when its payload is not the
+    shape :data:`_CMD_CAPACITY_STOP` (a non-empty tuple of identities) or
+    :data:`_CMD_CAPACITY_FORCE_STOP` (one identity) promises. A repeated identity is
+    acted on once: a second SIGTERM to the same root is not a second person's yes."""
+    if name == _CMD_CAPACITY_FORCE_STOP:
+        one = _capacity_identity(payload)
+        return None if one is None else (one,)
+    if not isinstance(payload, tuple) or not payload:
+        return None
+    out: list[tuple[int, int]] = []
+    for item in payload:
+        ident = _capacity_identity(item)
+        if ident is None:
+            return None
+        if ident not in out:
+            out.append(ident)
+    return tuple(out)
+
+
+def _capacity_key(snap: Any, name: str) -> Any:
+    """``snap.urgent_key()`` or ``snap.display_key()``; ``None`` for no snapshot.
+    An object that has no such key compares by identity, so every change of
+    it counts: a stand-in can only make the worker publish more, never less."""
+    if snap is None:
+        return None
+    key = getattr(snap, name, None)
+    return key() if callable(key) else id(snap)
 
 
 def _log(message: str) -> None:
@@ -524,13 +680,21 @@ def copy_text(text: str) -> bool:
         _log(f"clipboard copy suppressed ({_NO_REVEAL_ENV})")
         return False
     try:
-        proc = subprocess.run(
-            ["pbcopy"],
-            input=payload.encode("utf-8"),
-            capture_output=True,
-            timeout=2.0,
-            check=False,
-        )
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            proc = subprocess.run(
+                ["pbcopy"],
+                input=payload.encode("utf-8"),
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+        else:
+            proc = spawn_run(
+                ["pbcopy"],
+                input_bytes=payload.encode("utf-8"),
+                timeout=2.0,
+                check=False,
+            )
         if proc.returncode == 0:
             return True
     except Exception as exc:
@@ -544,6 +708,293 @@ def copy_text(text: str) -> bool:
     except Exception as exc:
         _log(f"clipboard copy failed: {type(exc).__name__}")
         return False
+
+
+def _open_antigravity_app() -> bool:
+    """Open the Antigravity desktop app via fork-free ``open``.
+
+    Guarded by :data:`_NO_REVEAL_ENV` so tests never launch desktop apps.
+    Tries ``/Applications/Antigravity.app`` first and falls back to
+    ``open -a Antigravity``. Never raises.
+    """
+    if os.environ.get(_NO_REVEAL_ENV):
+        _log(f"open Antigravity suppressed ({_NO_REVEAL_ENV})")
+        return False
+    app_bundle = Path("/Applications/Antigravity.app")
+    cmds: list[list[str]] = []
+    if app_bundle.exists():
+        cmds.append(["open", str(app_bundle)])
+    cmds.append(["open", "-a", "Antigravity"])
+    for cmd in cmds:
+        try:
+            proc = spawn_run(cmd, timeout=3.0, check=False)
+            if proc.returncode == 0:
+                return True
+        except Exception as exc:
+            _log(f"open Antigravity failed: {type(exc).__name__}")
+    return False
+
+
+def _open_activity_monitor() -> bool:
+    """Open Activity Monitor (Capacity's "who holds the memory" link).
+
+    Built to :func:`_open_antigravity_app`'s shape and behind the same
+    :data:`_NO_REVEAL_ENV` guard, so a test run never launches an app. Opened
+    by bundle id through fork-free ``open``: the app has lived in
+    ``/System/Applications/Utilities`` since macOS 10.15 and in
+    ``/Applications/Utilities`` before, and the id is the same in both. Never
+    raises.
+    """
+    if os.environ.get(_NO_REVEAL_ENV):
+        _log(f"open Activity Monitor suppressed ({_NO_REVEAL_ENV})")
+        return False
+    try:
+        proc = spawn_run(["open", "-b", "com.apple.ActivityMonitor"], timeout=3.0, check=False)
+        return proc.returncode == 0
+    except Exception as exc:
+        _log(f"open Activity Monitor failed: {type(exc).__name__}")
+        return False
+
+
+def _open_activity_monitor_async() -> None:
+    """:func:`_open_activity_monitor` off the AppKit thread (``open`` can take a
+    second), inline under :data:`_NO_REVEAL_ENV` so tests see the call return."""
+    if os.environ.get(_NO_REVEAL_ENV):
+        _open_activity_monitor()
+        return
+    threading.Thread(target=_open_activity_monitor, name="cc-usage-open-activity", daemon=True).start()
+
+
+def _resolve_bswap_update_cmd() -> list[str]:
+    """Return the argv to run ``bswap update`` with clean fallbacks."""
+    bswap_bin = Path.home() / ".local" / "bin" / "bswap"
+    if bswap_bin.is_file():
+        return [str(bswap_bin), "update"]
+    which_bswap = shutil.which("bswap")
+    if which_bswap:
+        return [which_bswap, "update"]
+    return [sys.executable, "-m", "cc_usage_widget.bswap_cli", "update"]
+
+
+def _extended_launchd_path(base_path: str | None = None) -> str:
+    """Return a PATH containing user/Homebrew tool directories for launchd subprocesses."""
+    raw = os.environ.get("PATH", "") if base_path is None else base_path
+    parts = [p for p in raw.split(os.pathsep) if p]
+    home = Path.home()
+    extras = (
+        str(home / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        str(home / ".cargo" / "bin"),
+    )
+    for entry in extras:
+        if entry not in parts:
+            parts.append(entry)
+    return os.pathsep.join(parts)
+
+
+def _update_log_path() -> Path:
+    """Return the widget log file path under ``contracts.WIDGET_HOME``."""
+    return Path(_contracts_mod.WIDGET_HOME) / "logs" / "widget.log"
+
+
+def _launch_update_app() -> bool:
+    """Spawn ``bswap update`` with launchd-safe PATH and output logged to ``logs/widget.log``."""
+    if os.environ.get(_NO_REVEAL_ENV):
+        _log(f"update_app suppressed ({_NO_REVEAL_ENV})")
+        return False
+    cmd = _resolve_bswap_update_cmd()
+    env = dict(os.environ)
+    env["PATH"] = _extended_launchd_path(env.get("PATH", ""))
+    log_handle: Any = None
+    try:
+        try:
+            log_path = _update_log_path()
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(log_path.parent, 0o700)
+            except OSError:
+                pass
+            fd = os.open(
+                str(log_path),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            log_handle = os.fdopen(fd, "ab")
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            log_handle.write(f"[{stamp}] cc-usage-widget: update_app spawning {' '.join(cmd)}\n".encode("utf-8"))
+            log_handle.flush()
+        except OSError:
+            log_handle = None
+        out_stream = log_handle if log_handle is not None else subprocess.DEVNULL
+        subprocess.Popen(
+            cmd,
+            stdout=out_stream,
+            stderr=out_stream,
+            env=env,
+            start_new_session=True,
+        )
+        return True
+    except OSError as exc:
+        _log(f"update_app failed: {exc!r}")
+        return False
+    finally:
+        if log_handle is not None:
+            try:
+                log_handle.close()
+            except OSError:
+                pass
+
+
+def _has_claude_swap_signin() -> bool:
+    """Return True when ``claude_swap.signin`` (claude-swap >= 1.3) is available."""
+    if "claude_swap.signin" in sys.modules:
+        return sys.modules["claude_swap.signin"] is not None
+    if "claude_swap" in sys.modules and sys.modules["claude_swap"] is None:
+        return False
+    try:
+        return importlib.util.find_spec("claude_swap.signin") is not None
+    except Exception:
+        return False
+
+
+def _build_claude_relogin_script(
+    *,
+    slot: int | str | None = None,
+    has_signin: bool | None = None,
+) -> str:
+    """Build the zsh ``.command`` script for ``ThemeActions.claude_relogin``.
+
+    Prefers non-disruptive scratch sign-in ``bswap login [slot]`` when
+    ``claude_swap.signin`` is available (``claude-swap >= 1.3``), preserving
+    the ``claude login`` + ``bswap add`` fallback on ``< 1.3``.
+
+    Picks ONE CLI binary via ``if [ -x ... ]`` (never chaining retries on cancel),
+    notifies the live panel via :func:`cc_usage_widget.wake.notify_widget_wake`,
+    and self-deletes (``rm -f -- "$0"``) on clean finish.
+    """
+    use_signin = _has_claude_swap_signin() if has_signin is None else bool(has_signin)
+    slot_arg = ""
+    if slot is not None:
+        raw_slot = str(slot).strip()
+        if raw_slot.isdigit() and int(raw_slot) > 0:
+            slot_arg = f" {int(raw_slot)}"
+    py_q = shlex.quote(sys.executable)
+    pkg_root = shlex.quote(str(Path(__file__).resolve().parent.parent))
+    home_q = shlex.quote(str(Path(_contracts_mod.WIDGET_HOME)))
+    wake_cmd = (
+        f'PYTHONPATH={pkg_root} CC_USAGE_WIDGET_HOME={home_q} {py_q} -c '
+        '"from cc_usage_widget.wake import notify_widget_wake; '
+        'notify_widget_wake([\'accounts\'])" >/dev/null 2>&1 || true'
+    )
+    resolve_bin = (
+        'BSWAP_BIN=""\n'
+        'if [ -x "$HOME/.local/bin/bswap" ]; then\n'
+        '  BSWAP_BIN="$HOME/.local/bin/bswap"\n'
+        'elif command -v bswap >/dev/null 2>&1; then\n'
+        '  BSWAP_BIN="$(command -v bswap)"\n'
+        'elif command -v cswap >/dev/null 2>&1; then\n'
+        '  BSWAP_BIN="$(command -v cswap)"\n'
+        'fi\n'
+    )
+    if use_signin:
+        cmd_label = f"bswap login{slot_arg}"
+        return (
+            "#!/bin/zsh\n"
+            "clear\n"
+            f"echo '=== {APP_BRAND} · Non-Disruptive Claude Login ==='\n"
+            f"echo 'Signing in via scratch profile ({cmd_label}) — active session stays intact...'\n"
+            f"{resolve_bin}"
+            "rc=1\n"
+            'if [ -n "$BSWAP_BIN" ]; then\n'
+            f'  "$BSWAP_BIN" login{slot_arg}\n'
+            "  rc=$?\n"
+            "else\n"
+            "  echo 'Could not find bswap or cswap on PATH.'\n"
+            "fi\n"
+            f"{wake_cmd}\n"
+            "echo ''\n"
+            'if [ "$rc" -eq 0 ]; then\n'
+            "  echo '✓ Done! You can close this window.'\n"
+            '  rm -f -- "$0"\n'
+            "else\n"
+            "  echo 'Login did not complete cleanly (exit code '\"$rc\"').'\n"
+            "fi\n"
+        )
+    return (
+        "#!/bin/zsh\n"
+        "clear\n"
+        f"echo '=== {APP_BRAND} · Claude Account Login & Pool Sync ==='\n"
+        "echo '1. Signing in with Claude Code (claude login)...'\n"
+        "claude login\n"
+        "rc=$?\n"
+        "echo ''\n"
+        'if [ "$rc" -eq 0 ]; then\n'
+        f"  echo '2. Adding / refreshing slot in {APP_BRAND} (bswap add)...'\n"
+        f"{resolve_bin}"
+        '  if [ -n "$BSWAP_BIN" ]; then\n'
+        '    "$BSWAP_BIN" add\n'
+        "    rc=$?\n"
+        "  else\n"
+        "    echo 'Could not find bswap or cswap on PATH.'\n"
+        "    rc=1\n"
+        "  fi\n"
+        "fi\n"
+        f"{wake_cmd}\n"
+        "echo ''\n"
+        'if [ "$rc" -eq 0 ]; then\n'
+        "  echo '✓ Done! You can close this window.'\n"
+        '  rm -f -- "$0"\n'
+        "else\n"
+        "  echo 'Login did not complete cleanly (exit code '\"$rc\"').'\n"
+        "fi\n"
+    )
+
+
+def _write_claude_relogin_command(
+    script: str,
+    *,
+    widget_home: Path | None = None,
+) -> Path:
+    """Create ``belkins_claude_relogin.command`` safely under ``WIDGET_HOME`` at mode ``0o700``.
+
+    Uses ``O_WRONLY | O_CREAT | O_EXCL`` (with ``O_NOFOLLOW`` when available) so
+    a pre-planted symlink or world-readable file can never be followed or reused.
+    """
+    cmd_dir = Path(widget_home) if widget_home is not None else Path(_contracts_mod.WIDGET_HOME)
+    cmd_dir.mkdir(parents=True, exist_ok=True)
+    primary = cmd_dir / "belkins_claude_relogin.command"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        os.unlink(primary)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    target = primary
+    try:
+        fd = os.open(str(target), flags, 0o700)
+    except FileExistsError:
+        target = cmd_dir / f"belkins_claude_relogin_{os.getpid()}_{time.time_ns()}.command"
+        fd = os.open(str(target), flags, 0o700)
+    try:
+        try:
+            os.fchmod(fd, 0o700)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(script.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        os.chmod(target, 0o700)
+    except OSError:
+        pass
+    return target
 
 
 def _confirm(title: str, message: str, ok: str = "OK") -> bool:
@@ -571,6 +1022,33 @@ _SEEN_FAILURES: dict[tuple[str, str, str], int] = {}
 ``(scope, exception type, message)``."""
 
 _SEEN_FAILURES_LOCK = threading.Lock()
+
+
+def _short_failure(exc: BaseException) -> str:
+    """``KeyError at capacity.py:412``: the type and the innermost frame, nothing else.
+
+    For jobs that read other people's processes (Capacity). :func:`_describe`
+    logs the message and the full traceback, and an exception raised while an
+    argv or a working directory was in hand can carry either in its message;
+    SPEC-CAPACITY trap 2.9 says neither may reach a log line. The file name and
+    line are enough to find the bug.
+    """
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    where = f" at {os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb is not None else ""
+    return f"{type(exc).__name__}{where}"
+
+
+def _dispatch_to_main(work: Callable[[], None]) -> None:
+    """Run *work* on the AppKit main thread's queue (the fast-repaint route).
+
+    :meth:`CCUsageWidgetApp.shutdown` creates a ``rumps.Timer`` and stops the
+    sync timer: both must happen on the thread that owns the run loop, and the
+    Capacity self-restart is asked for from the worker."""
+    from Foundation import NSOperationQueue
+
+    NSOperationQueue.mainQueue().addOperationWithBlock_(work)
 
 
 def _describe(exc: BaseException, scope: str = "") -> str:
@@ -780,14 +1258,14 @@ def _fable_burn_rate_pct_per_min_of(source: Any) -> float | None:
     return _cached_nonneg_float_of(source, "fable_burn_rate_pct_per_min")
 
 
-def _session_limit_key(session: Any) -> tuple[int, str]:
-    """Stable in-memory dedup key ``(pid, session_id)`` for reactive limit wakeups."""
+def _session_limit_key(session: Any, active_slot: int | None = None) -> tuple[int, str, int | None]:
+    """Stable in-memory dedup key ``(pid, session_id, active_slot)`` for reactive limit wakeups."""
     try:
         pid = int(getattr(session, "pid", 0) or 0)
     except (TypeError, ValueError):
         pid = 0
     sid = str(getattr(session, "session_id", "") or "").strip()
-    return (pid, sid)
+    return (pid, sid, active_slot)
 
 
 def _title_note(note: str, kind: str = "") -> str:
@@ -981,6 +1459,28 @@ class UiSnapshot:
     fable_burn_rate_pct_per_min: float | None = None
     """Cached EWMA Fable burn velocity in percentage points per minute, or
     ``None`` when unavailable."""
+    antigravity: Any = None
+    """Latest sanitized :class:`~cc_usage_widget.antigravity.AntigravitySnapshot`,
+    or ``None`` when disabled or not yet collected."""
+    capacity: Any = None
+    """Latest :class:`~cc_usage_widget.capacity.CapacitySnapshot` (machine headroom,
+    session weights, AI tools by footprint), or ``None`` when Capacity is off or
+    has not sampled yet. Labels and folder names only: no argv, no paths."""
+    autoswitch_strategy: str = "best"
+    """Active claude-swap autoswitch strategy (``best``, ``weekly-first``,
+    ``consume-first``, or ``priority-consume-first``)."""
+    update_info: Any = None
+    """Latest :class:`~cc_usage_widget.updater.UpdateInfo`, or ``None`` when
+    disabled or not yet checked."""
+    control: Any = None
+    """Latest :class:`~cc_usage_widget.control.ControlRoom` (SPEC-CAPACITY 13.2):
+    every live session joined with its account, spend, memory and state, and the
+    "start another" verdict. Built on the worker; every surface reads it and
+    computes no figure of its own. ``None`` until the worker's first publish."""
+    worktrees: Any = None
+    """Latest :class:`~cc_usage_widget.worktrees.WorktreeSnapshot` (SPEC-CAPACITY 14), or
+    ``None`` while ``worktrees_enabled`` is off or nothing was read yet. Tokens, repository
+    and folder names only: no path, no branch name, no lock text."""
 
 
 # ---------------------------------------------------------------------------
@@ -1426,6 +1926,11 @@ def _account_row_label(
     return label
 
 
+_VERY_STALE_SWITCH_SECONDS: Final[float] = 12.0 * 3600.0
+"""Standby usage readings older than 12 hours have rolled past multiple 5h
+windows without a live poll, so they rank behind fresher standby seats."""
+
+
 def _switch_targets(accounts: Sequence[AccountRow]) -> tuple[AccountRow, ...]:
     """Rows the operator can switch TO, most headroom first (switch-ux).
 
@@ -1440,6 +1945,10 @@ def _switch_targets(accounts: Sequence[AccountRow]) -> tuple[AccountRow, ...]:
     above marked its weekly window ``(!)``; headroom is the *minimum* across
     windows, so the ranking has to be too. The 5-hour window breaks ties
     (it is the one a user acts on), then the slot.
+
+    Very-stale standby rows (``usage_age_seconds > 12h``) sort behind fresher
+    standby rows so a days-old unpolled reading whose 5h window expired never
+    outranks a live standby seat with verified headroom.
 
     A row whose windows the API did not report at all sorts AFTER every row
     that has numbers: "not reported" is not "empty", and guessing it is free
@@ -1463,12 +1972,15 @@ def _switch_targets(accounts: Sequence[AccountRow]) -> tuple[AccountRow, ...]:
     # A `cswap disable`d slot sorts LAST (UX-2, 2026-09-25): its windows read
     # emptiest precisely because the engine never uses it, so ranking it on
     # headroom put it at the top of the list. It stays a valid explicit target.
-    def _key(row: AccountRow) -> tuple[bool, bool, float, bool, float, int]:
+    def _key(row: AccountRow) -> tuple[bool, bool, bool, float, bool, float, int]:
         worst = row.max_pct
         five = row.five_hour_pct
+        age = getattr(row, "usage_age_seconds", None)
+        very_stale = age is not None and float(age) > _VERY_STALE_SWITCH_SECONDS
         return (
             bool(getattr(row, "disabled", False)),
             worst is None,
+            very_stale,
             worst if worst is not None else 0.0,
             five is None,
             five if five is not None else 0.0,
@@ -1963,14 +2475,14 @@ def _codex_fleet_heading(rows: Sequence[AccountRow], *, now: float) -> str:
 
 
 def _reset_clock_epoch(text: str | None, now: float) -> float | None:
-    """Epoch of a claude-swap reset clock, or ``None`` when it cannot be read.
+    """Epoch of a claude-swap reset clock or ISO-8601 timestamp, or ``None``.
 
-    claude-swap renders a reset as ``"20:39"`` when it falls today and as
-    ``"Jul 5 08:59"`` otherwise (``oauth.reset_clock_string``, local time).
-    This reads that string BACK — a re-expression of upstream's own value for
-    ordering, never a new figure (SPEC 4.3). The year is *now*'s, rolled
-    forward when that would put the reset half a year in the past (a
-    ``Jan 2`` read in late December). Anything else is ``None``.
+    claude-swap renders a reset as ``"20:39"`` when it falls today, as
+    ``"Jul 5 08:59"`` otherwise (``oauth.reset_clock_string``, local time),
+    or as an ISO-8601 instant (``"2026-11-30T16:00:00Z"``). Bare ``HH:MM``
+    stays on *now*'s local calendar day (so past-today clocks remain rolled
+    for fleet-room calculations); ISO-8601, weekday, ``Tom HH:MM``, and
+    calendar strings delegate to :func:`cc_usage_widget.resets.parse_reset_epoch`.
     """
     raw = (text or "").strip()
     if not raw:
@@ -1983,6 +2495,23 @@ def _reset_clock_epoch(text: str | None, now: float) -> float | None:
     if minutes is not None:
         when = base.replace(hour=minutes // 60, minute=minutes % 60, second=0, microsecond=0)
         return when.timestamp()
+    try:
+        from .resets import parse_reset_epoch
+
+        parsed = parse_reset_epoch(raw, now=now)
+        if parsed is not None:
+            return parsed
+    except Exception:
+        pass
+    # Fallback when `resets` is masked/unavailable: handle ISO-8601 and `%b %d %H:%M`.
+    try:
+        iso_text = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        parsed_dt = dt.datetime.fromisoformat(iso_text)
+        if parsed_dt.tzinfo is None:
+            return parsed_dt.timestamp()
+        return parsed_dt.timestamp()
+    except ValueError:
+        pass
     try:
         when = dt.datetime.strptime(f"{base.year} {raw}", "%Y %b %d %H:%M")
     except ValueError:
@@ -2223,6 +2752,42 @@ def _claude_room(snapshot: UiSnapshot) -> tuple[int, int] | None:
     return sum(1 for row in rows if _room(row)), len(rows)
 
 
+def _soonest_full_reset(snapshot: UiSnapshot, now_minutes: int) -> str | None:
+    """The soonest binding-window reset among the FULL accounts, verbatim, or ``None``.
+
+    One loop for the title's ``· next HH:MM`` (:meth:`CCUsageWidgetApp._title_fleet`)
+    and the control room's ``next HH:MM`` (``BackgroundWorker._quota_gate``), so the
+    two cannot drift (review S4). A row counts when it is switchable, not ``cswap
+    disable``d, carries no derived-usage note (its reset comes off the same last-good
+    read as its figure) and its binding window is at or over the threshold. Ordering
+    reads the reset as a clock only (:meth:`CCUsageWidgetApp._clock_minutes`): a dated
+    ``"Aug 24 14:50"`` is not a candidate. *now_minutes* is minutes since local
+    midnight, from the caller's own clock; the delta wraps through midnight, so a
+    reset at 00:20 is ahead of one at 23:50 when it is 23:55."""
+    threshold = snapshot.autoswitch_threshold
+    if threshold is None:
+        threshold = _TITLE_FLEET_THRESHOLD_DEFAULT
+    models = tuple(snapshot.autoswitch_models or ())
+    notes = snapshot.account_notes or {}
+    soonest: tuple[int, str] | None = None
+    for row in snapshot.accounts:
+        if not row.switchable or getattr(row, "disabled", False) or row.slot in notes:
+            continue
+        window = _binding_window(row, models)
+        if window is None or window[1] < threshold:
+            continue
+        # The binding window's own reset: for a 7d/scoped binding that is usually a
+        # dated string, which `_clock_minutes` rejects.
+        clock = _window_reset(row, window[0])
+        minutes = CCUsageWidgetApp._clock_minutes(clock)
+        if minutes is None:
+            continue
+        delta = (minutes - now_minutes) % (24 * 60)
+        if soonest is None or delta < soonest[0]:
+            soonest = (delta, str(clock))
+    return None if soonest is None else soonest[1]
+
+
 _REGISTRY_ATTRS = ("registry", "_registry")
 """Where a source might keep its ``codex_accounts.Registry`` (SPEC-CODEX 6).
 
@@ -2372,6 +2937,10 @@ class BackgroundWorker:
         sources: Sequence[TranscriptSource] | None = None,
         source_factory: Callable[[dict[str, Any], Any], Sequence[Any]] | None = None,
         notifier: Any | None = None,
+        antigravity: Any | None = None,
+        updater: Any | None = None,
+        settings_store: Any | None = None,
+        capacity: Any | None = None,
     ) -> None:
         self._publish_cb = publish
         self._notifier = notifier
@@ -2388,6 +2957,7 @@ class BackgroundWorker:
         self._rollups = rollups
         self._pricing = pricing
         self._persist_settings = persist_settings
+        self._settings_store = settings_store
         self._commands: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -2521,6 +3091,21 @@ class BackgroundWorker:
         may not open a store."""
         self._cost_session_rows: tuple[Any, ...] = ()
         """Today's most expensive sessions, same rule."""
+        self._spend_index: Any = None
+        """Today's :class:`~cc_usage_widget.control.SpendToday` for EVERY session
+        (not the top five), keyed by the full session id; ``None`` when the store
+        is off, failed or was emptied, which the control room draws as spend off."""
+        self._capacity_read_at: float | None = None
+        """Wall time of the last capacity pass the monitor answered. The monitor
+        returns the same snapshot for up to a minute while nothing visible moves,
+        so ``sampled_at`` alone would call a quiet reading old (SPEC 13.8)."""
+        self._control_clock: Any = None
+        """What time alone changes in the published room, as it was when built:
+        the loop's tick rebuilds only when a duration step or the age check moved."""
+        self._control_failing = False
+        self._control_said: Any = None
+        self._control_clock_fn: Callable[[], float] = time.time
+        """The wall clock the room is built and ticked against (a test sets a fake)."""
         self._last_backup: Any = None  # roadmap item 17
         """Newest ``backup-state-*`` directory, or ``None``.
 
@@ -2558,10 +3143,91 @@ class BackgroundWorker:
         self._last_codex_autoswitch_at: float = 0.0
         self._last_tg_poll_at: float = 0.0
         self._tg_poll_inflight: bool = False
-        self._seen_rate_limit_sessions: set[tuple[int, str]] = set()
-        """In-memory dedup set of ``(pid, session_id)`` keys currently observed
+        self._antigravity: Any | None = antigravity
+        self._antigravity_auto_wire: bool = False
+        self._next_antigravity: float = 0.0
+        self._capacity: Any | None = capacity
+        """The :class:`~cc_usage_widget.capacity.CapacityMonitor` (SPEC-CAPACITY 4.2).
+
+        Injected by tests; otherwise built lazily on THIS thread by the first
+        capacity job after :meth:`_wire_sources` has run. A worker that is
+        constructed but never run - every test in ``tests/`` that does not
+        inject one - therefore never reads the live process table."""
+        self._capacity_auto_wire: bool = False
+        self._next_capacity: float = 0.0
+        self._capacity_killer: Callable[[int, int], None] | None = None
+        """``None``: :mod:`capacity_stop` uses ``os.kill``, or nothing at all under
+        ``CC_USAGE_WIDGET_NO_REVEAL``. A test sets a recorder here."""
+        self._capacity_follow_up_at: float | None = None
+        """When the forced pass that follows a stop is due (monotonic), or
+        ``None``. Part of :meth:`_capacity_due_at`, so the loop's min() wakes for it."""
+        self._capacity_stop_note_until: float = 0.0
+        """When the "Could not stop" lines leave the problem lines (monotonic)."""
+        self._capacity_monotonic: Callable[[], float] = time.monotonic
+        """The clock of the stop's two passes. A seam: a test drives the five
+        seconds without waiting them."""
+        self._capacity_drawn: Any | None = None
+        self._capacity_drawn_at: float = 0.0
+        """The capacity snapshot the last publish carried, and when (monotonic):
+        what the menu can be showing. See :data:`CAPACITY_FIGURES_MAX_AGE_SECONDS`."""
+        self._capacity_failing: bool = False
+        """Set by a refresh that raised, cleared by the next one that did not.
+        A raising monitor is logged once per failing streak, not once per pass:
+        at the default 10 s pace that is 8,640 lines a day otherwise."""
+        self._worktree_job: Any = None
+        """The :class:`~cc_usage_widget.worktrees_job.WorktreeJob` (SPEC-CAPACITY 14.6): the
+        engine's own thread, the only code that touches the engine. ``None`` while
+        ``worktrees_enabled`` is off or before :meth:`_wire_sources` (a worker that is never
+        run reads no repository)."""
+        self._worktree_generation: int = 0
+        """Numbers each job; news from a job that has been replaced is dropped."""
+        self._worktree_root_running: str = ""
+        """The ``worktree_root`` the running job's engine was built with."""
+        self._worktrees_auto_wire: bool = False
+        self._worktree_engine_factory: Callable[[str], Any] | None = None
+        """A seam: ``factory(root) -> engine``. ``None`` builds the real engine over the live
+        process table, and only once :meth:`_wire_sources` has run. A test sets a fake."""
+        self._worktree_process_dirs: Callable[[], Iterable[str | None] | None] | None = None
+        """A seam: every process's working folder, read at discovery. ``None``: the live table."""
+        self._worktree_trasher: Callable[[str], str] | None = None
+        self._worktree_mover: Callable[[str, str], None] | None = None
+        """``None``: :mod:`worktrees_trash` uses the real Trash and rename, or nothing at all
+        under ``CC_USAGE_WIDGET_NO_REVEAL``. A test sets recorders here."""
+        self._worktree_note_until: float = 0.0
+        """When the "Could not move" lines leave the problem lines (monotonic)."""
+        self._worktree_carry: tuple[Any, ...] = ()
+        """The latest job's record of where the Trash put each folder it moved
+        (``WorktreeNews.carry``), given to the next job this worker starts, so Put back outlives
+        a switch off and on, a new root or a dead job. It holds paths: kept here only, never in
+        a snapshot, never logged."""
+        self._worktree_monotonic: Callable[[], float] = time.monotonic
+        """The clock of the note's expiry and of the job (a seam)."""
+        self._self_restart_cb: Callable[[], None] | None = None
+        """Asks the app to quit with :data:`SELF_RESTART_EXIT_STATUS`. ``None``
+        (every test, ``--dry-run``) means a cap trip is logged and nothing else."""
+        self._self_restart_refusal: str | None = None
+        """Why this process must never restart itself (not under launchd, a
+        test), or ``None`` when it may. Decided once at start by ``__main__``."""
+        self._self_restart_after_restart: bool = False
+        """The previous process left with :data:`SELF_RESTART_EXIT_STATUS`
+        (launchd's last exit code, read once by ``__main__``): this one holds a
+        trip until :data:`SELF_RESTART_MIN_UPTIME_SECONDS` of uptime."""
+        self._started_at: float = time.monotonic()
+        self._self_restart_uptime: Callable[[], float] = lambda: time.monotonic() - self._started_at
+        """Seconds this process has been up. The worker object lives as long
+        as the app does, so its own birth stands for the process's. A seam."""
+        self._self_restart_requested: bool = False
+        """Latched by the restart request: one per process, ever. A trip that
+        is held or can never restart latches nothing; its standing line is what
+        says it has been told, and goes when the panel is under its cap again."""
+        self._updater: Any | None = updater
+        self._updater_auto_wire: bool = False
+        self._next_update_check: float = 0.0
+        self._cached_strategy: str | None = None
+        self._seen_rate_limit_sessions: set[tuple[int, str, int | None]] = set()
+        """In-memory dedup set of ``(pid, session_id, active_slot)`` keys currently observed
         with ``hit_rate_limit=True`` so reactive local limit-hit wakeups fire
-        once per episode rather than every accounts tick."""
+        once per episode per active slot rather than every accounts tick."""
         """Earliest monotonic time the engine may be ticked again from the
         engine-only path. Held HERE, not in the loop-local deadline, because
         the top of every iteration is free to pull that deadline in to
@@ -2597,6 +3263,10 @@ class BackgroundWorker:
         self._stop.set()
         self._commands.put(("__stop__", None))
         self._stop_sources(timeout)
+        job, self._worktree_job = self._worktree_job, None
+        if job is not None:
+            # Ends after the slice in hand (a 2 s budget); a daemon thread either way.
+            job.stop(timeout)
         # The audit runs on its own daemon thread and touches the store. Give it
         # a moment to finish so a caller that tears its corpus down right after
         # `stop()` is not racing a scan of it.
@@ -2962,6 +3632,7 @@ class BackgroundWorker:
         if not enabled:
             self._cost_project_rows = ()
             self._cost_session_rows = ()
+            self._spend_index = None
             # Emptied, not just forgotten - the same thing `_rebuild_index`
             # does to it, and for the same reason. The cache is a decomposition
             # of days the scanners keep indexing while the feature is off, so a
@@ -3034,10 +3705,13 @@ class BackgroundWorker:
             pricing = self._pricing
             self._cost_project_rows = store.top_projects(today, pricing)
             self._cost_session_rows = store.top_sessions(today, pricing)
+            index = getattr(store, "session_index", None)
+            self._spend_index = index(today, pricing) if callable(index) else None
         except Exception as exc:
             _log(f"attribution publish failed: {_describe(exc)}")
             self._cost_project_rows = ()
             self._cost_session_rows = ()
+            self._spend_index = None
 
     def _mirror_attribution(self, keep_days: int) -> None:
         """Mirror the project decomposition into ``history.sqlite`` (item 6).
@@ -3273,10 +3947,13 @@ class BackgroundWorker:
             sub_usd = float(self._settings().get("monthly_subscription_usd", 0) or 0)
             try:
                 sig = inspect.signature(build_dashboard)
-                if "monthly_subscription_usd" in sig.parameters or any(
+                has_varkw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
+                )
+                if "monthly_subscription_usd" in sig.parameters or has_varkw:
                     dash_kwargs["monthly_subscription_usd"] = sub_usd
+                if "antigravity" in sig.parameters or has_varkw:
+                    dash_kwargs["antigravity"] = snapshot.antigravity
             except (TypeError, ValueError):
                 pass
             path = build_dashboard(
@@ -3424,6 +4101,37 @@ class BackgroundWorker:
         module that imports but yields no usable source is surfaced - that is a
         broken feature, not an absent one.
         """
+        self._antigravity_auto_wire = True
+        if self._antigravity is None and bool(self._settings().get("antigravity_enabled", True)):
+            self._antigravity = self._build_antigravity_monitor()
+            if self._antigravity is not None:
+                self._next_antigravity = 0.0
+                try:
+                    cached_agy = self._antigravity.snapshot()
+                except Exception:
+                    cached_agy = None
+                if cached_agy is not None and self._snapshot.antigravity is None:
+                    self._publish(replace(self._snapshot, antigravity=cached_agy))
+        # Capacity: the monitor itself is built by the first job, not here, so
+        # a widget with `capacity_enabled` off never constructs one. Making the
+        # job due is all this needs to do.
+        self._capacity_auto_wire = True
+        if self._capacity is None and bool(self._settings().get("capacity_enabled", True)):
+            self._next_capacity = 0.0
+        # Worktrees: the job (and its engine, on its own thread) starts at the next loop pass.
+        self._worktrees_auto_wire = True
+        self._updater_auto_wire = True
+        if bool(self._settings().get("update_check_enabled", True)) or self._mock_update_override_active():
+            if self._updater is None:
+                self._updater = self._build_update_monitor()
+            if self._updater is not None:
+                self._next_update_check = 0.0
+                try:
+                    cached_upd = self._updater.snapshot()
+                except Exception:
+                    cached_upd = None
+                if cached_upd is not None and self._snapshot.update_info is None:
+                    self._publish(replace(self._snapshot, update_info=cached_upd))
         if self._sources_wired or self._source_factory is None:
             return
         self._sources_wired = True
@@ -3546,9 +4254,16 @@ class BackgroundWorker:
         """Wire (or clear) the transition notifier. Idempotent."""
         self._notifier = notifier
 
-    def _publish(self, snapshot: UiSnapshot) -> None:
+    def _publish(self, snapshot: UiSnapshot, *, built: Any = None) -> None:
+        """Hand *snapshot*, carrying its control room, to the UI and the notifier.
+        *built* is a room the caller already built at this moment (the tick's,
+        as ``(now, room)``; ``room`` ``None`` for a build that raised), so it is
+        not built twice."""
+        snapshot = self._with_control(snapshot, built=built)
         previous = self._snapshot
         self._snapshot = snapshot
+        if snapshot.capacity is not self._capacity_drawn:
+            self._capacity_drawn, self._capacity_drawn_at = snapshot.capacity, time.monotonic()
         try:
             self._publish_cb(snapshot)
         except Exception as exc:  # never let the UI hand-off kill the loop
@@ -3566,6 +4281,176 @@ class BackgroundWorker:
 
     def _settings(self) -> dict[str, Any]:
         return self._snapshot.settings
+
+    # -- the control room (SPEC-CAPACITY 13) -------------------------------
+
+    def _quota_gate(self, snapshot: UiSnapshot, now: float | None = None) -> Any:
+        """The quota half's inputs, in the engine's words, from the helpers the
+        title and the Claude card already count with: :func:`_claude_room`,
+        :func:`_binding_window`, :func:`_display_name`, :func:`_soonest_full_reset`.
+        *now* is the wall time the room is built at; ``None`` reads the worker's
+        own clock (:attr:`_control_clock_fn`), never ``time.localtime()`` bare,
+        so a test that pins the clock pins ``next_reset`` too (review S4, S10)."""
+        from .control import QuotaGate
+
+        active = snapshot.active
+        threshold = snapshot.autoswitch_threshold
+        if threshold is None:
+            threshold = _TITLE_FLEET_THRESHOLD_DEFAULT
+        models = tuple(snapshot.autoswitch_models or ())
+        notes = snapshot.account_notes or {}
+        binding = _binding_window(active, models)
+        noted = active is not None and active.slot in notes
+        if noted:
+            # A noted slot's figures are a last-good read: not room, and not shown.
+            binding = None
+        if active is None:
+            has_room: bool | None = None
+        elif noted:
+            has_room = False
+        elif binding is None:
+            has_room = None
+        else:
+            has_room = binding[1] < threshold
+        rooms = _claude_room(snapshot)
+        next_reset = ""
+        if rooms is not None and rooms[0] == 0:
+            at = float(self._control_clock_fn()) if now is None else float(now)
+            local = time.localtime(at)
+            next_reset = _soonest_full_reset(snapshot, local.tm_hour * 60 + local.tm_min) or ""
+        return QuotaGate(
+            default_alias=_display_name(active) if active is not None else "",
+            default_has_room=has_room,
+            rooms=rooms,
+            autoswitch=bool(snapshot.autoswitch_enabled),
+            window=binding[0] if binding is not None else "",
+            pct=binding[1] if binding is not None else None,
+            next_reset=next_reset,
+        )
+
+    def _build_control(self, snapshot: UiSnapshot, now: float) -> Any:
+        from . import control
+
+        aliases = {row.slot: _display_name(row) for row in snapshot.accounts}
+        settings = snapshot.settings or {}
+        capacity = snapshot.capacity if bool(settings.get("capacity_enabled", True)) else None
+        return control.build(
+            tuple(snapshot.sessions or ()),
+            capacity,
+            self._spend_index,
+            self._quota_gate(snapshot, now),
+            account_of=lambda slot: aliases.get(slot, ""),
+            now=now,
+            settings=settings,
+            capacity_read_at=self._capacity_read_at,
+            # The room already published: each memory figure it drew is held until a
+            # fresh reading moves 50 MB, so the order and the numbers never flap.
+            previous=snapshot.control,
+        )
+
+    def _try_build_control(self, snapshot: UiSnapshot, now: float) -> Any:
+        """A room built from *snapshot* at *now*, or ``None`` when the build raised.
+        A failure is one log line per failing streak, by exception type only (a
+        message can carry a folder or an argv)."""
+        try:
+            room = self._build_control(snapshot, now)
+        except Exception as exc:
+            if not self._control_failing:
+                _log(f"control room build failed: {type(exc).__name__}")
+            self._control_failing = True
+            return None
+        self._control_failing = False
+        return room
+
+    def _with_control(self, snapshot: UiSnapshot, *, built: Any = None) -> UiSnapshot:
+        """*snapshot* carrying a room built from its own inputs, on this thread.
+
+        The room rides on a publish that is happening anyway, so the model adds no
+        rebuild of its own; and when nothing a person can see changed
+        (:func:`control.display_key`: each memory figure as drawn, which is held until
+        it moves 50 MB; spend to $0.10; durations to their steps) the room already
+        published is kept, object and all.
+
+        A build that raises publishes no room at all (``control=None``): every
+        surface then says the sessions could not be read, which is true for this
+        pass, where keeping the old room would show rows that stopped being true.
+        The clock key is cleared with it, so the tick stays quiet; the next publish
+        that happens anyway builds again (review S2). *built* is ``(now, room)``
+        when the caller already built at this moment."""
+        from . import control
+
+        if built is None:
+            now = float(self._control_clock_fn())
+            room = self._try_build_control(snapshot, now)
+        else:
+            now, room = built
+        if room is None:
+            self._control_clock = None
+            self._control_said = None
+            return snapshot if snapshot.control is None else replace(snapshot, control=None)
+        # One log line when the answer changes (its verdict or its reasons), in the model's
+        # own words and two counts: what the bar said, and when, can be read back later.
+        said = (room.start.verdict, room.start.reasons)
+        if said != self._control_said:
+            self._control_said = said
+            _log(control.log_line(room))
+        current = snapshot.control
+        keep = current is not None and control.display_key(current) == control.display_key(room)
+        # The tick compares against the room that is actually published, so its
+        # clock key is taken from that one (a kept room keeps its own stamps).
+        self._control_clock = self._control_clock_at(current if keep else room, snapshot, now)
+        return snapshot if keep else replace(snapshot, control=room)
+
+    def _control_clock_at(self, room: Any, snapshot: UiSnapshot, now: float) -> tuple[Any, bool]:
+        """What time alone can change in *room* at *now*: :func:`control.clock_key`
+        and whether the Capacity reading is still current."""
+        from . import control
+
+        return (
+            control.clock_key(room, now=now),
+            control.capacity_is_current(
+                snapshot.capacity,
+                now=now,
+                interval=self._capacity_interval(snapshot.settings),
+                read_at=self._capacity_read_at,
+            ),
+        )
+
+    def _control_tick(self) -> bool:
+        """Republish when time alone moved what the room shows: a duration step
+        (``waiting 5m+`` turning ``15m+``), a busy stamp turning background, or the
+        Capacity reading growing too old to show as current. Returns whether it
+        published.
+
+        A moved clock key is only a reason to look: the room is built at this
+        moment and published only when it differs from the published one by
+        :func:`control.display_key`. Otherwise the new clock key is stored and
+        nothing is published, so a step no surface draws costs no menu rebuild
+        (review S1, S6, S8). Figures that changed without a publish (Capacity's
+        figures-only passes) are no reason on their own: they ride with the next
+        publish, as Capacity's own do. With no room published (none yet, or a build
+        that raised) there is nothing to tick."""
+        from . import control
+
+        snapshot = self._snapshot
+        room = snapshot.control
+        if room is None or self._control_clock is None:
+            return False
+        at = float(self._control_clock_fn())
+        try:
+            ticked = self._control_clock_at(room, snapshot, at)
+        except Exception as exc:
+            _log(f"control tick failed: {type(exc).__name__}")
+            return False
+        if ticked == self._control_clock:
+            return False
+        fresh = self._try_build_control(snapshot, at)
+        if fresh is not None and control.display_key(fresh) == control.display_key(room):
+            self._control_clock = ticked
+            return False
+        # A build that raised publishes once with no room (S2); the tick is then quiet.
+        self._publish(snapshot, built=(at, fresh))
+        return True
 
     # -- rival actors (SPEC 5) ---------------------------------------------
 
@@ -3685,7 +4570,10 @@ class BackgroundWorker:
         floor_bound = (now + 2.0) if armed else self._engine_not_before
         next_engine = min(next_engine, max(reported, floor_bound if not armed else reported))
         tg_due = self._telegram_commands_due_at(now)
-        due = min(next_ui, next_cost, next_engine, tg_due)
+        agy_due = self._antigravity_due_at(now)
+        cap_due = self._capacity_due_at(now)
+        upd_due = self._update_check_due_at(now)
+        due = min(next_ui, next_cost, next_engine, tg_due, agy_due, cap_due, upd_due)
         timeout = due - now
         command: tuple[str, Any] | None = None
         if timeout > 0:
@@ -3741,8 +4629,24 @@ class BackgroundWorker:
                 0.0 if self._has_armed_handoff() else next_engine,
                 self._autoswitch_due_at(time.monotonic()),
             )
+        # Capacity runs AFTER the accounts job on purpose: it joins the fleet
+        # rows that job just put in the snapshot (SPEC-CAPACITY 4.2), so a
+        # session that started this tick is weighed this tick. Re-armed before
+        # the call, like Antigravity, so a raising monitor cannot hot-loop.
+        if not self._stop.is_set():
+            self._capacity_tick(time.monotonic())
         if not self._stop.is_set() and time.monotonic() >= next_cost:
             next_cost = self._run_cost_job()
+        if not self._stop.is_set() and time.monotonic() >= self._antigravity_due_at(time.monotonic()):
+            self._next_antigravity = time.monotonic() + self._antigravity_interval()
+            self._run_antigravity_job(force=False)
+        if not self._stop.is_set() and time.monotonic() >= self._update_check_due_at(time.monotonic()):
+            self._next_update_check = time.monotonic() + UPDATE_CHECK_FAILURE_TTL_SECONDS
+            self._run_update_check_job(force=False)
+        if not self._stop.is_set():
+            self._worktrees_tick()
+        if not self._stop.is_set():
+            self._control_tick()
         return False, next_ui, next_cost, next_engine
 
     def _has_armed_handoff(self) -> bool:
@@ -3868,6 +4772,7 @@ class BackgroundWorker:
                         switch_note=_switch_note_of(accounts),
                         autoswitch_threshold=_autoswitch_threshold_of(accounts),
                         autoswitch_models=_autoswitch_models_of(accounts),
+                        autoswitch_strategy=self._read_autoswitch_strategy(),
                     )
                 )
                 return
@@ -3990,12 +4895,816 @@ class BackgroundWorker:
             value = int(SETTINGS_DEFAULTS["cost_interval_seconds"])
         return float(min(max(value, low), high))
 
+    def _antigravity_interval(self) -> float:
+        low, high = SETTINGS_BOUNDS["antigravity_poll_interval_seconds"]
+        try:
+            value = int(self._settings().get("antigravity_poll_interval_seconds", 300))
+        except (TypeError, ValueError):
+            value = int(SETTINGS_DEFAULTS["antigravity_poll_interval_seconds"])
+        return float(min(max(value, low), high))
+
+    def _build_antigravity_monitor(self) -> Any | None:
+        try:
+            from .antigravity import AntigravityMonitor
+        except Exception as exc:
+            _log(f"antigravity monitor unavailable: {_describe(exc, 'antigravity')}")
+            return None
+        try:
+            return AntigravityMonitor(settings=self._settings, log=_log)
+        except Exception as exc:
+            _log(f"antigravity monitor init failed: {_describe(exc, 'antigravity')}")
+            return None
+
+    def _antigravity_due_at(self, now: float) -> float:
+        del now
+        if not bool(self._settings().get("antigravity_enabled", True)):
+            return float("inf")
+        if self._antigravity is None and not self._antigravity_auto_wire:
+            return float("inf")
+        return self._next_antigravity
+
+    def _run_antigravity_job(self, *, force: bool = False) -> None:
+        """Poll :class:`AntigravityMonitor` off the AppKit thread.
+
+        When ``antigravity_enabled`` is ``False``, skips ALL I/O and clears
+        ``snapshot.antigravity`` to ``None`` cleanly.
+        """
+        if not bool(self._settings().get("antigravity_enabled", True)):
+            if self._snapshot.antigravity is not None:
+                self._publish(replace(self._snapshot, antigravity=None))
+            return
+        if self._antigravity is None and self._antigravity_auto_wire:
+            self._antigravity = self._build_antigravity_monitor()
+        monitor = self._antigravity
+        if monitor is None:
+            return
+        try:
+            snap = monitor.refresh(force=force)
+        except Exception as exc:
+            _log(f"antigravity refresh failed: {_describe(exc, 'antigravity')}")
+            return
+        if snap is not self._snapshot.antigravity:
+            self._publish(replace(self._snapshot, antigravity=snap))
+
+    # -- Capacity (SPEC-CAPACITY 4.2, 4.9) ----------------------------------
+
+    def _capacity_interval(self, settings: Mapping[str, Any] | None = None) -> float:
+        """The pace, clamped by ``SETTINGS_BOUNDS``. *settings* overrides the
+        snapshot's: ``_set_setting`` re-arms BEFORE it publishes the new value."""
+        low, high = SETTINGS_BOUNDS["capacity_interval_seconds"]
+        source = self._settings() if settings is None else settings
+        try:
+            value = int(source.get("capacity_interval_seconds", 10))
+        except (TypeError, ValueError):
+            value = int(SETTINGS_DEFAULTS["capacity_interval_seconds"])
+        return float(min(max(value, low), high))
+
+    def _build_capacity_monitor(self) -> Any | None:
+        try:
+            from .capacity import CapacityMonitor
+        except Exception as exc:
+            _log(f"capacity monitor unavailable: {type(exc).__name__}")
+            return None
+        try:
+            return CapacityMonitor(settings=self._settings, log=_log)
+        except Exception as exc:
+            _log(f"capacity monitor init failed: {type(exc).__name__}")
+            return None
+
+    def _capacity_due_at(self, now: float) -> float:
+        """When the capacity job is next due, as a monotonic instant.
+
+        Switched off, it is never due - except once, when a figure is still in
+        the snapshot from before the switch: the job then runs only to clear
+        it, so the menu cannot keep drawing a machine reading that is no
+        longer being taken, whichever path changed the setting."""
+        del now
+        if not bool(self._settings().get("capacity_enabled", True)):
+            return 0.0 if self._snapshot.capacity is not None else float("inf")
+        if self._capacity is None and not self._capacity_auto_wire:
+            return float("inf")
+        follow_up = self._capacity_follow_up_at
+        return self._next_capacity if follow_up is None else min(self._next_capacity, follow_up)
+
+    def _capacity_tick(self, now: float) -> bool:
+        """Run the capacity job when it is due at *now*; whether it ran.
+
+        Re-armed by the interval BEFORE the call, so a raising monitor cannot
+        hot-loop. The pass that follows a stop (:meth:`_capacity_stop`) is a
+        forced one: it must draw a row going from "stopping" to gone or to
+        "still running" even when nothing the regular pass publishes for has
+        moved, and it is cleared before the call for the same reason."""
+        if now < self._capacity_due_at(now):
+            return False
+        follow_up = self._capacity_follow_up_at
+        forced = follow_up is not None and now >= follow_up
+        if forced:
+            self._capacity_follow_up_at = None
+        self._next_capacity = now + self._capacity_interval()
+        self._run_capacity_job(force=forced)
+        return True
+
+    def _capacity_stop(self, identities: Sequence[tuple[int, int]], *, force: bool) -> None:
+        """SPEC-CAPACITY 4.10 and 12.4 on the worker: the person has confirmed, and
+        each identity is judged again, now, by :mod:`capacity_stop`.
+
+        * Stop is ``SIGTERM`` to each root; one that was sent is told to the
+          engine (``note_stop``) so its row reads "stopping…". Force stop is
+          ``SIGKILL`` to one tree. "Stop all" is the same command with several
+          identities: one that is no longer stoppable is refused and the rest go on.
+        * One log line per action: the label, the evidence the person saw, the
+          outcome and the refusal code. Never an argv, a path or an exception's text.
+        * A refused or failed action is told once in the menu's problem lines,
+          the label and the refusal's sentence, as a failed account switch is
+          told in its error line; a sent one says nothing more than its row.
+        * Then it draws: one forced pass now, and one more forced pass
+          :data:`capacity.STOP_GRACE_SECONDS` plus
+          :data:`CAPACITY_STOP_FOLLOW_UP_MARGIN_SECONDS` later, through the
+          loop's own deadline. No thread, no sleep.
+
+        Off (``capacity_enabled`` False), nothing is judged and nothing is signalled."""
+        from . import capacity_stop
+        from .capacity import STOP_GRACE_SECONDS
+
+        verb = "force stop" if force else "stop"
+        if not bool(self._settings().get("capacity_enabled", True)):
+            _log(f"capacity {verb} ignored: Capacity is off")
+            return
+        if self._capacity is None and self._capacity_auto_wire:
+            self._capacity = self._build_capacity_monitor()
+        monitor = self._capacity
+        if monitor is None:
+            _log(f"capacity {verb} ignored: no process readings")
+            return
+        shown = {
+            (int(getattr(row, "pid", 0)), int(getattr(row, "start_us", 0))): row
+            for row in (getattr(self._snapshot.capacity, "leftovers", ()) or ())
+        }
+        told: list[str] = []
+        for pid, start_us in identities:
+            try:
+                if force:
+                    result = capacity_stop.force_stop(
+                        pid, start_us, judge=monitor.judge, identity=monitor.identity, killer=self._capacity_killer
+                    )
+                else:
+                    result = capacity_stop.stop(pid, start_us, judge=monitor.judge, killer=self._capacity_killer)
+            except Exception as exc:  # capacity_stop never raises; this keeps the loop if it ever does
+                _log(f"capacity {verb} failed: {_short_failure(exc)}")
+                result = capacity_stop.could_not_finish(pid, start_us)
+            row = shown.get((pid, start_us))
+            label = (result.label or str(getattr(row, "label", "") or "") or "a process")[:48]
+            evidence = str(getattr(row, "evidence", "") or "")[:64]
+            if result.outcome == capacity_stop.OUTCOME_SENT and not force:
+                try:
+                    monitor.note_stop(pid, start_us)
+                except Exception as exc:
+                    _log(f"capacity: note_stop failed: {_short_failure(exc)}")
+            detail = f" ({result.refusal})" if result.refusal else ""
+            if force and result.signalled:
+                detail += f", {len(result.signalled)} ended, {len(result.skipped)} skipped"
+            _log(f"capacity {verb}: {label}{f' [{evidence}]' if evidence else ''} {result.outcome}{detail}")
+            if result.outcome in (capacity_stop.OUTCOME_REFUSED, capacity_stop.OUTCOME_FAILED):
+                told.append(f"{CAPACITY_STOP_NOTE_MARKER} {label}: {result.message}")
+        now = self._capacity_monotonic()
+        self._tell_capacity_stop(tuple(told), now)
+        self._capacity_follow_up_at = now + STOP_GRACE_SECONDS + CAPACITY_STOP_FOLLOW_UP_MARGIN_SECONDS
+        self._next_capacity = now + self._capacity_interval()
+        self._run_capacity_job(force=True)
+
+    def _tell_capacity_stop(self, lines: tuple[str, ...], now: float) -> None:
+        """Replace the "Could not stop" lines with *lines*, and publish when that
+        changed what the menu says. The menu's problem lines draw
+        ``wiring_errors`` already; the rival rescan and the self check keep
+        lines that are not theirs."""
+        errors = self._snapshot.wiring_errors
+        kept = tuple(text for text in errors if not text.startswith(CAPACITY_STOP_NOTE_MARKER))
+        if lines:
+            self._capacity_stop_note_until = now + CAPACITY_STOP_NOTE_SECONDS
+        if kept + lines != errors:
+            self._publish(replace(self._snapshot, wiring_errors=kept + lines))
+
+    def _expire_capacity_stop_note(self, now: float) -> None:
+        """Take the "Could not stop" lines out once they have stood for
+        :data:`CAPACITY_STOP_NOTE_SECONDS`. Stored, not published: the next
+        publish of any job carries it, so the expiry costs no menu rebuild."""
+        errors = self._snapshot.wiring_errors
+        if now < self._capacity_stop_note_until or not any(text.startswith(CAPACITY_STOP_NOTE_MARKER) for text in errors):
+            return
+        kept = tuple(text for text in errors if not text.startswith(CAPACITY_STOP_NOTE_MARKER))
+        self._snapshot = replace(self._snapshot, wiring_errors=kept)
+
+    def _run_capacity_job(self, *, force: bool = False) -> None:
+        """One capacity pass off the AppKit thread, published only when it must be.
+
+        Off (``capacity_enabled`` False): reads nothing - no monitor is built,
+        no process table is opened - and clears ``snapshot.capacity``.
+
+        On: hands the monitor the fleet rows already in the snapshot (the
+        accounts job wrote them), so the engine never looks for sessions a
+        second time. The monitor returns the SAME object while nothing a person
+        can see has changed. A new one is published at once only when what is
+        urgent changed (``urgent_key``: a reading gained or lost, the state, an
+        alarm) or the pass was asked for; a change of figures alone is stored
+        for the next publish, whichever job makes it, and published by this
+        job only after :data:`CAPACITY_FIGURES_MAX_AGE_SECONDS` undrawn
+        (SPEC 4.2, trap 2.8: a publish is a full menu rebuild).
+
+        A raising monitor is logged once per failing streak, by exception type
+        and the frame it came from - never its message, which could carry a
+        path or an argv - and the previous figures stay where they are.
+        """
+        self._expire_capacity_stop_note(self._capacity_monotonic())
+        if not bool(self._settings().get("capacity_enabled", True)):
+            if self._snapshot.capacity is not None:
+                self._publish(replace(self._snapshot, capacity=None))
+            return
+        if self._capacity is None and self._capacity_auto_wire:
+            self._capacity = self._build_capacity_monitor()
+        monitor = self._capacity
+        if monitor is None:
+            return
+        try:
+            snap = monitor.refresh(tuple(self._snapshot.sessions or ()), force=force)
+        except Exception as exc:
+            if not self._capacity_failing:
+                _log(f"capacity refresh failed: {_short_failure(exc)}")
+            self._capacity_failing = True
+            return
+        if self._capacity_failing:
+            _log("capacity refresh recovered")
+        self._capacity_failing = False
+        self._capacity_read_at = time.time()
+        if snap is None:
+            return
+        current = self._snapshot.capacity
+        if snap is not current:
+            if force or current is None or _capacity_key(snap, "urgent_key") != _capacity_key(current, "urgent_key"):
+                self._publish(replace(self._snapshot, capacity=snap))
+            else:
+                # Figures only: no rebuild of their own. The worker's snapshot
+                # is what every job's next publish is built from.
+                self._snapshot = replace(self._snapshot, capacity=snap)
+        if (
+            _capacity_key(self._snapshot.capacity, "display_key") != _capacity_key(self._capacity_drawn, "display_key")
+            and time.monotonic() - self._capacity_drawn_at >= CAPACITY_FIGURES_MAX_AGE_SECONDS
+        ):
+            self._publish(self._snapshot)
+        # After the publish, never before: the notifier ran inside it, so
+        # `capacity:self` is already on its way when the restart is asked for.
+        # On every pass, not only a published one: a held trip (the loop guard)
+        # comes due by the clock, with nothing new to draw.
+        self._check_self_cap(snap)
+
+    # -- Worktrees (SPEC-CAPACITY 14.5, 14.6) --------------------------------
+
+    def _worktrees_on(self) -> bool:
+        return bool(self._settings().get("worktrees_enabled", True))
+
+    def _stop_worktree_job(self) -> None:
+        """Ask the job to end, without waiting on this thread: a slice may be in hand, and a
+        switch or a Stop must not queue behind it. Whatever it still sends carries an old
+        generation and is dropped by :meth:`_worktree_news`."""
+        job, self._worktree_job = self._worktree_job, None
+        if job is not None:
+            job.stop(0.0)
+
+    def _worktrees_tick(self) -> None:
+        """Every loop pass: let an old "Could not move" line go, keep the job in step with the
+        settings, and hand it the live sessions' folders. No I/O on this thread."""
+        self._expire_worktree_note(self._worktree_monotonic())
+        self._worktrees_sync()
+
+    def _worktrees_sync(self) -> None:
+        """Start, keep or stop the job. Off: no job and no snapshot (published once, when one
+        was showing). On: one job, built with the current ``worktree_root``; a new root is a
+        new job (the engine takes its root at birth)."""
+        if not self._worktrees_on():
+            self._stop_worktree_job()
+            if self._snapshot.worktrees is not None:
+                self._publish(replace(self._snapshot, worktrees=None))
+            return
+        if self._worktree_engine_factory is None and not self._worktrees_auto_wire:
+            return
+        root = str(self._settings().get("worktree_root", "") or "")
+        job = self._worktree_job
+        if job is not None and (root != self._worktree_root_running or not job.alive):
+            self._stop_worktree_job()
+            job = None
+        sessions = tuple(getattr(row, "cwd", None) for row in (self._snapshot.sessions or ()))
+        if job is None:
+            job = self._start_worktree_job(root, sessions)
+        else:
+            job.set_sessions(sessions)
+
+    def _start_worktree_job(self, root: str, sessions: Sequence[Any] = ()) -> Any:
+        """A new job, given the sessions' folders BEFORE its thread starts: its first step
+        discovers at once, and a discovery without them would wait ten minutes for the next."""
+        from .worktrees_job import WorktreeJob
+
+        factory = self._worktree_engine_factory
+        process_dirs = self._worktree_process_dirs
+        if factory is None or process_dirs is None:
+            real_factory, real_dirs = self._real_worktree_parts()
+            factory = factory or real_factory
+            process_dirs = process_dirs or real_dirs
+        self._worktree_generation += 1
+        make = factory
+        job = WorktreeJob(
+            carry=self._worktree_carry,
+            engine_factory=lambda: make(root),
+            hand_off=lambda news: self.submit(_CMD_WORKTREE_NEWS, news),
+            process_dirs=process_dirs,
+            log=lambda message: _log(message),
+            generation=self._worktree_generation,
+            reveal=lambda folder: self._ask_desktop(_DESKTOP_REVEAL, folder),
+            trasher=self._worktree_trasher,
+            mover=self._worktree_mover,
+            clock=self._worktree_monotonic,
+        )
+        job.set_sessions(sessions)
+        self._worktree_job = job
+        self._worktree_root_running = root
+        job.start()
+        return job
+
+    @staticmethod
+    def _real_worktree_parts() -> tuple[Callable[[str], Any], Callable[[], list[str] | None]]:
+        """The real engine and the live process table, both made on the job's thread when it
+        first calls them. One table serves discovery and the engine's rule 8."""
+        held: dict[str, Any] = {}
+
+        def table() -> Any:
+            if "table" not in held:
+                from . import procs
+
+                held["table"] = procs.default_table()
+            return held["table"]
+
+        def factory(root: str) -> Any:
+            from .worktrees import WorktreeEngine
+
+            return WorktreeEngine(table=table(), root=root)
+
+        def process_dirs() -> list[str] | None:
+            live = table()
+            if live is None:
+                return None
+            out: list[str] = []
+            for pid in live.pids():
+                try:
+                    folder = live.cwd(pid)
+                except Exception:  # noqa: BLE001 - one unreadable process is not a failed discovery
+                    continue
+                if folder:
+                    out.append(folder)
+            return out
+
+        return factory, process_dirs
+
+    def _worktree_command(self, name: str, payload: Any) -> None:
+        """Hand a confirmed trash, a put back or a reveal to the job; never wait for it.
+        Malformed: one short log line and nothing else. Off: nothing is read or moved."""
+        tokens = _worktree_tokens(name, payload)
+        if tokens is None:
+            _log(f"worktrees: ignored a malformed {name} command")
+            return
+        if not self._worktrees_on():
+            _log(f"worktrees: {name} ignored: worktrees are off")
+            return
+        job = self._worktree_job
+        if job is None or not job.alive:
+            self._worktrees_sync()
+            job = self._worktree_job
+        if job is None:
+            _log(f"worktrees: {name} ignored: nothing is being read")
+            return
+        if name == _CMD_WORKTREE_TRASH:
+            job.request("trash", tokens)
+        elif name == _CMD_WORKTREE_PUT_BACK:
+            job.request("put_back", tokens[0])
+        else:
+            job.request("reveal", tokens[0])
+
+    def _worktree_news(self, news: Any) -> None:
+        """Take what the job handed over and publish it from THIS thread, the only publisher.
+
+        A snapshot to publish goes out at once; a quiet one is stored for the next publish of
+        any job. ``told`` (after a trash or a put back) replaces the "Could not move" lines,
+        which then stand for ``worktrees_job.NOTE_SECONDS``. News from a job that has been
+        replaced, or that arrives after the switch went off, is dropped."""
+        from .worktrees_job import NOTE_MARKER, NOTE_SECONDS, WorktreeNews
+
+        if not isinstance(news, WorktreeNews):
+            _log("worktrees: ignored malformed news")
+            return
+        if news.carry is not None:
+            if news.generation == self._worktree_generation:
+                # Kept even when the switch went off meanwhile: the folders are in the Trash
+                # either way.
+                self._worktree_carry = tuple(news.carry)
+            else:
+                # From a job that was replaced while it was still moving a folder. That folder
+                # is in the Trash all the same: its record joins the kept ones and goes to the
+                # job that runs now, so Put back is still offered for it.
+                extra = tuple(rec for rec in news.carry if rec not in self._worktree_carry)
+                if extra:
+                    self._worktree_carry = self._worktree_carry + extra
+                    live = self._worktree_job
+                    if live is not None:
+                        live.request("adopt", extra)
+        job = self._worktree_job
+        if job is None or news.generation != job.generation or not self._worktrees_on():
+            return
+        now = self._worktree_monotonic()
+        self._expire_worktree_note(now)
+        snapshot = self._snapshot
+        publish = False
+        if news.snapshot is not None:
+            snapshot = replace(snapshot, worktrees=news.snapshot)
+            publish = bool(news.publish)
+        if news.told is not None:
+            lines = tuple(str(line) for line in news.told)
+            errors = snapshot.wiring_errors
+            kept = tuple(text for text in errors if not text.startswith(NOTE_MARKER))
+            if lines:
+                self._worktree_note_until = now + NOTE_SECONDS
+            if kept + lines != errors:
+                snapshot = replace(snapshot, wiring_errors=kept + lines)
+                publish = True
+        if publish:
+            self._publish(snapshot)
+        else:
+            self._snapshot = snapshot
+
+    def _expire_worktree_note(self, now: float) -> None:
+        """Take the "Could not move" lines out once they have stood their time. Stored, not
+        published: the next publish of any job carries it (as the Stop's note does)."""
+        from .worktrees_job import NOTE_MARKER
+
+        errors = self._snapshot.wiring_errors
+        if now < self._worktree_note_until or not any(text.startswith(NOTE_MARKER) for text in errors):
+            return
+        kept = tuple(text for text in errors if not text.startswith(NOTE_MARKER))
+        self._snapshot = replace(self._snapshot, wiring_errors=kept)
+
+    def attach_self_restart(
+        self,
+        callback: Callable[[], None] | None,
+        *,
+        refusal: str | None = None,
+        after_restart: bool = False,
+        uptime: Callable[[], float] | None = None,
+    ) -> None:
+        """Wire the self check's restart (SPEC 4.9). Idempotent.
+
+        *callback* asks the app to quit with :data:`SELF_RESTART_EXIT_STATUS`.
+        *refusal*, when set, is why this process must never do that (launchd is
+        not there to bring it back): a trip then raises one standing problem
+        line instead. *after_restart* says the previous process already left
+        that way, which holds a trip until
+        :data:`SELF_RESTART_MIN_UPTIME_SECONDS` of *uptime* (a seam; the
+        default counts from this worker's birth)."""
+        self._self_restart_cb = callback
+        self._self_restart_refusal = refusal
+        self._self_restart_after_restart = bool(after_restart)
+        if uptime is not None:
+            self._self_restart_uptime = uptime
+
+    def _check_self_cap(self, snap: Any) -> None:
+        """Act on ``self_over_cap``: at most one restart request per process.
+
+        The engine decides the trip (three passes over ``capacity_self_cap_mb``);
+        this only routes it, three ways:
+
+        * allowed - it asks the app to quit with status 75 after the normal
+          flush, and launchd starts the panel again;
+        * held - the previous process already restarted for this and this one
+          has been up for less than :data:`SELF_RESTART_MIN_UPTIME_SECONDS`:
+          one standing problem line (the ``wiring_errors`` pattern) says so, and
+          the restart happens when that uptime is reached;
+        * never - nothing would bring the panel back (not under launchd, no
+          route wired): the same one line, and it stays up.
+        """
+        if self._self_restart_requested or not bool(getattr(snap, "ok", False)):
+            return  # a restart is on its way, or this pass read nothing to judge by
+        if not bool(getattr(snap, "self_over_cap", False)):
+            # Under the cap again (it shrank, or the cap was raised): the line says nothing true now.
+            errors = self._snapshot.wiring_errors
+            kept = tuple(text for text in errors if CAPACITY_SELF_CAP_MARKER not in text)
+            if len(kept) != len(errors):
+                _log("capacity: this panel is back under its memory cap")
+                self._publish(replace(self._snapshot, wiring_errors=kept))
+            return
+        from .capacity import fmt_size  # the one size format the menu and the CLI print
+
+        size = fmt_size(int(getattr(snap, "self_footprint", 0) or 0))
+        try:
+            cap_mb = int(self._settings().get("capacity_self_cap_mb", 1024))
+        except (TypeError, ValueError):
+            cap_mb = int(SETTINGS_DEFAULTS["capacity_self_cap_mb"])
+        refusal = self._self_restart_refusal
+        callback = self._self_restart_cb
+        hours = int(SELF_RESTART_MIN_UPTIME_SECONDS // 3600)
+        held = False
+        if refusal is None and callback is not None and self._self_restart_after_restart:
+            try:
+                held = float(self._self_restart_uptime()) < SELF_RESTART_MIN_UPTIME_SECONDS
+            except Exception:
+                held = False
+        if refusal is None and callback is not None and not held:
+            self._self_restart_requested = True
+            _log(
+                f"capacity: this panel holds {size}, {CAPACITY_SELF_CAP_MARKER} of {cap_mb} MB; "
+                f"flushing and restarting (exit status {SELF_RESTART_EXIT_STATUS})"
+            )
+            try:
+                callback()
+            except Exception as exc:
+                _log(f"capacity: restart request failed: {_short_failure(exc)}")
+            return
+        if held:
+            line = (
+                f"Capacity: this panel is {CAPACITY_SELF_CAP_MARKER} ({size} held, cap {cap_mb} MB) "
+                f"again within {hours} hours of restarting itself for it: it will restart once it has "
+                f"been up {hours} hours, or quit and reopen it now"
+            )
+        else:
+            why = refusal or "no restart route is wired"
+            line = (
+                f"Capacity: this panel is {CAPACITY_SELF_CAP_MARKER} ({size} held, cap {cap_mb} MB) "
+                f"and will not restart itself ({why}): quit and reopen it"
+            )
+        errors = self._snapshot.wiring_errors
+        if any(CAPACITY_SELF_CAP_MARKER in text for text in errors):
+            return
+        _log(f"! {line}")
+        self._publish(replace(self._snapshot, wiring_errors=errors + (line,)))
+
+    def _mock_update_override_active(self) -> bool:
+        """True when ``BELKINS_MOCK_UPDATE_VERSION`` is explicitly set for mock preview."""
+        if str(os.environ.get("BELKINS_MOCK_UPDATE_VERSION", "") or "").strip():
+            return True
+        monitor = self._updater
+        if monitor is not None:
+            env_getter = getattr(monitor, "_env_map", None)
+            if callable(env_getter):
+                try:
+                    env_map = env_getter()
+                    if hasattr(env_map, "get") and str(env_map.get("BELKINS_MOCK_UPDATE_VERSION", "") or "").strip():
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _update_check_interval(self, info: Any = None) -> float:
+        """Return pacing interval: 6h on healthy check, 30m failure backoff on offline/error."""
+        monitor = self._updater
+        ok_ttl = UPDATE_CHECK_TTL_SECONDS
+        fail_ttl = UPDATE_CHECK_FAILURE_TTL_SECONDS
+        if monitor is not None:
+            raw_ok = getattr(monitor, "_ttl_seconds", None)
+            raw_fail = getattr(monitor, "_failure_ttl_seconds", None)
+            if isinstance(raw_ok, (int, float)) and not isinstance(raw_ok, bool) and float(raw_ok) > 0:
+                ok_ttl = float(raw_ok)
+            if isinstance(raw_fail, (int, float)) and not isinstance(raw_fail, bool) and float(raw_fail) > 0:
+                fail_ttl = float(raw_fail)
+        if info is None:
+            return fail_ttl
+        src = str(getattr(info, "source", "") or "").lower()
+        ok = src in {"github", "engine", "mock"} or (
+            src == "cache" and getattr(info, "latest_version", None) is not None
+        )
+        return ok_ttl if ok else fail_ttl
+
+    def _build_update_monitor(self) -> Any | None:
+        try:
+            from .updater import UpdateMonitor
+        except Exception as exc:
+            _log(f"update monitor unavailable: {_describe(exc, 'updater')}")
+            return None
+        try:
+            return UpdateMonitor(settings=self._settings, log=_log)
+        except Exception as exc:
+            _log(f"update monitor init failed: {_describe(exc, 'updater')}")
+            return None
+
+    def _update_check_due_at(self, now: float) -> float:
+        del now
+        if not bool(self._settings().get("update_check_enabled", True)) and not self._mock_update_override_active():
+            return float("inf")
+        if self._updater is None and not self._updater_auto_wire:
+            return float("inf")
+        return self._next_update_check
+
+    def _run_update_check_job(self, *, force: bool = False) -> None:
+        """Poll :class:`UpdateMonitor` off the AppKit thread.
+
+        Skips ALL I/O when ``update_check_enabled`` is ``False`` unless
+        ``BELKINS_MOCK_UPDATE_VERSION`` is explicitly set for mock preview.
+        """
+        mock_override = self._mock_update_override_active()
+        if not bool(self._settings().get("update_check_enabled", True)) and not mock_override:
+            self._next_update_check = float("inf")
+            if self._snapshot.update_info is not None:
+                self._publish(replace(self._snapshot, update_info=None))
+            return
+        if self._updater is None and self._updater_auto_wire:
+            self._updater = self._build_update_monitor()
+        monitor = self._updater
+        if monitor is None:
+            return
+        try:
+            info = monitor.refresh(force=force)
+        except Exception as exc:
+            self._next_update_check = time.monotonic() + self._update_check_interval(None)
+            _log(f"update check failed: {_describe(exc, 'updater')}")
+            return
+        self._next_update_check = time.monotonic() + self._update_check_interval(info)
+        published = None if str(getattr(info, "source", "") or "").lower() == "disabled" else info
+        if published != self._snapshot.update_info:
+            self._publish(replace(self._snapshot, update_info=published))
+
+    def _resolve_settings_store(self) -> Any | None:
+        """Return the active :class:`~cc_usage_widget.state.SettingsStore` when wired."""
+        explicit = getattr(self, "_settings_store", None)
+        if explicit is not None:
+            return explicit
+        persist = getattr(self, "_persist_settings", None)
+        if persist is None:
+            return None
+        owner = getattr(persist, "__self__", None)
+        if owner is not None and callable(getattr(owner, "reload_if_changed", None)):
+            return owner
+        attached = getattr(persist, "settings_store", None)
+        if attached is not None and callable(getattr(attached, "reload_if_changed", None)):
+            return attached
+        if (
+            getattr(persist, "__module__", "") == "cc_usage_widget.state"
+            and getattr(persist, "__name__", "") == "save_settings"
+        ):
+            try:
+                from . import state as _state_mod
+
+                return _state_mod.settings_store()
+            except Exception:
+                return None
+        return None
+
+    def _reload_disk_settings(self) -> dict[str, Any] | None:
+        """Re-read ``settings.json`` via ``SettingsStore.reload_if_changed()`` when available."""
+        store = self._resolve_settings_store()
+        if store is None:
+            return None
+        reload_fn = getattr(store, "reload_if_changed", None)
+        if not callable(reload_fn):
+            return None
+        try:
+            fresh = reload_fn()
+            if isinstance(fresh, Mapping):
+                return normalize_settings(fresh)
+        except Exception as exc:
+            _log(f"could not reload settings from disk: {_describe(exc)}")
+        return None
+
+    def _read_autoswitch_strategy(self) -> str:
+        valid = ("best", "weekly-first", "consume-first", "priority-consume-first")
+        source = self._accounts
+        if source is None:
+            return self._cached_strategy if self._cached_strategy in valid else "best"
+        cached_getter = getattr(source, "cached_autoswitch_strategy", None)
+        if callable(cached_getter):
+            try:
+                val = str(cached_getter() or "").strip().lower()
+                if val in valid:
+                    self._cached_strategy = val
+                    return val
+            except Exception:
+                pass
+        getter = getattr(source, "autoswitch_strategy", None)
+        if callable(getter):
+            try:
+                val = str(getter() or "").strip().lower()
+                if val in valid:
+                    self._cached_strategy = val
+                    return val
+            except Exception:
+                pass
+        return self._cached_strategy if self._cached_strategy in valid else "best"
+
+    def _handle_external_wake(self, raw_scopes: Any) -> None:
+        """Respond immediately to an external CLI/TUI wake signal (``SIGUSR1``)."""
+        if isinstance(raw_scopes, str):
+            items: Iterable[Any] = (raw_scopes,)
+        elif isinstance(raw_scopes, Iterable):
+            items = raw_scopes
+        else:
+            items = ("all",)
+        scopes = {str(s).strip().lower() for s in items if isinstance(s, str) and str(s).strip()}
+        if not scopes:
+            scopes = {"all"}
+        want_all = "all" in scopes
+        need_publish = False
+
+        if want_all or "settings" in scopes:
+            fresh = self._reload_disk_settings()
+            if fresh is None:
+                store = self._resolve_settings_store()
+                if store is not None and getattr(store, "loaded", False) and callable(getattr(store, "as_dict", None)):
+                    try:
+                        cand = normalize_settings(store.as_dict())
+                        if cand != self._snapshot.settings:
+                            fresh = cand
+                    except Exception:
+                        fresh = None
+            if fresh is not None:
+                snap = replace(self._snapshot, settings=fresh)
+                if not fresh.get("cost_tracking_enabled", True):
+                    snap = replace(snap, cost=None, cost_error=None)
+                if not fresh.get("codex_tracking_enabled", True):
+                    snap = replace(snap, quota_rows=())
+                if not fresh.get("antigravity_enabled", True):
+                    snap = replace(snap, antigravity=None)
+                    self._next_antigravity = float("inf")
+                elif self._next_antigravity == float("inf"):
+                    self._next_antigravity = 0.0
+                if not fresh.get("capacity_enabled", True):
+                    snap = replace(snap, capacity=None)
+                    self._next_capacity = float("inf")
+                elif self._next_capacity == float("inf"):
+                    self._next_capacity = 0.0
+                if not fresh.get("update_check_enabled", True) and not self._mock_update_override_active():
+                    snap = replace(snap, update_info=None)
+                    self._next_update_check = float("inf")
+                elif self._next_update_check == float("inf"):
+                    self._next_update_check = 0.0
+                self._snapshot = snap
+                self._apply_source_pause()
+                need_publish = True
+
+        ran_accounts = False
+        if want_all or "codex" in scopes:
+            self._force_sources_due()
+
+        if want_all or "accounts" in scopes or "refresh" in scopes:
+            force_accounts = want_all or ("refresh" in scopes)
+            if not force_accounts and self._accounts is not None:
+                invalidate = getattr(self._accounts, "invalidate_min_interval", None)
+                if callable(invalidate):
+                    invalidate()
+            self._run_accounts_job(force=force_accounts)
+            ran_accounts = True
+            need_publish = False  # _run_accounts_job already published
+
+        if (want_all or "codex" in scopes) and not ran_accounts:
+            quota = self._maybe_autoswitch_codex(self._collect_quota_rows())
+            self._maybe_record_quota_samples(self._snapshot.accounts, quota)
+            self._snapshot = replace(self._snapshot, quota_rows=quota)
+            need_publish = True
+
+        if want_all or "antigravity" in scopes:
+            if self._settings().get("antigravity_enabled", True) and (
+                self._antigravity is not None or self._antigravity_auto_wire
+            ):
+                self._next_antigravity = time.monotonic() + self._antigravity_interval()
+                self._run_antigravity_job(force=True)
+
+        # After the accounts job above, for the same reason as in `_loop_once`:
+        # a `bswap` action that just changed the fleet is weighed with it.
+        if want_all or "capacity" in scopes:
+            if self._settings().get("capacity_enabled", True) and (
+                self._capacity is not None or self._capacity_auto_wire
+            ):
+                self._next_capacity = time.monotonic() + self._capacity_interval()
+                self._run_capacity_job(force=True)
+            elif self._snapshot.capacity is not None and not self._settings().get("capacity_enabled", True):
+                self._run_capacity_job(force=True)  # off: clears the field, reads nothing
+
+        if want_all or "game" in scopes:
+            try:
+                from . import belkins_game as _game_mod
+
+                _game_mod.load_game_save()
+            except Exception as exc:
+                _log(f"game state wake reload failed: {_describe(exc)}")
+            need_publish = True
+
+        if "update" in scopes or want_all:
+            if self._updater is not None or self._updater_auto_wire:
+                self._run_update_check_job(force=("update" in scopes))
+
+        if need_publish:
+            self._publish(replace(self._snapshot))
+
     # -- commands ----------------------------------------------------------
 
     def _handle_command(self, command: tuple[str, Any]) -> tuple[bool, bool]:
         """Run one command. Returns ``(force_ui, force_cost)``."""
         name, payload = command
         try:
+            if name == _CMD_EXTERNAL_WAKE:
+                self._handle_external_wake(payload)
+                return False, False
             if name == _CMD_REFRESH:
                 # "Refresh now" answers for every seam at once, so a source
                 # that polls on its own clock is told to stop waiting rather
@@ -4003,7 +5712,36 @@ class BackgroundWorker:
                 # decides when and whether to make the request.
                 self._force_sources_due()
                 self._run_accounts_job(force=True)
+                self._next_antigravity = time.monotonic() + self._antigravity_interval()
+                self._run_antigravity_job(force=True)
+                self._next_capacity = time.monotonic() + self._capacity_interval()
+                self._run_capacity_job(force=True)
+                self._run_update_check_job(force=False)
                 return False, True
+            if name == _CMD_REFRESH_ANTIGRAVITY:
+                self._next_antigravity = time.monotonic() + self._antigravity_interval()
+                self._run_antigravity_job(force=True)
+                return False, False
+            if name == _CMD_REFRESH_CAPACITY:
+                self._next_capacity = time.monotonic() + self._capacity_interval()
+                self._run_capacity_job(force=True)
+                return False, False
+            if name in (_CMD_CAPACITY_STOP, _CMD_CAPACITY_FORCE_STOP):
+                identities = _capacity_stop_identities(name, payload)
+                if identities is None:
+                    _log(f"capacity: ignored a malformed {name} command")
+                else:
+                    self._capacity_stop(identities, force=name == _CMD_CAPACITY_FORCE_STOP)
+                return False, False
+            if name == _CMD_WORKTREE_NEWS:
+                self._worktree_news(payload)
+                return False, False
+            if name in (_CMD_WORKTREE_TRASH, _CMD_WORKTREE_PUT_BACK, _CMD_WORKTREE_REVEAL):
+                self._worktree_command(name, payload)
+                return False, False
+            if name == _CMD_CHECK_UPDATE:
+                self._run_update_check_job(force=True)
+                return False, False
             if name == _CMD_SET_AUTOSWITCH:
                 self._set_autoswitch(bool(payload))
                 return True, False
@@ -4062,11 +5800,54 @@ class BackgroundWorker:
             if name == _CMD_SET_AUTOSWITCH_THRESHOLD:
                 self._set_autoswitch_threshold(float(payload))
                 return True, False
+            if name == _CMD_SET_AUTOSWITCH_STRATEGY:
+                self._set_autoswitch_strategy(str(payload))
+                return True, False
         except Exception as exc:
             self._publish(replace(self._snapshot, accounts_error=_describe(exc)))
         else:
             _log(f"ignoring unknown command {name!r}")
         return False, False
+
+    def _set_autoswitch_strategy(self, strategy: str) -> None:
+        valid = ("best", "weekly-first", "consume-first", "priority-consume-first")
+        norm = str(strategy or "").strip().lower()
+        if norm not in valid:
+            return
+        error: str | None = None
+        setter = getattr(self._accounts, "set_autoswitch_strategy", None) if self._accounts is not None else None
+        if not callable(setter):
+            try:
+                from . import accounts as _accounts_mod
+
+                mod_setter = getattr(_accounts_mod, "set_autoswitch_strategy", None)
+                if callable(mod_setter):
+                    setter = mod_setter
+            except Exception:
+                setter = None
+        if callable(setter):
+            try:
+                res = setter(norm)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    ok, err_msg = bool(res[0]), str(res[1] or "")
+                else:
+                    ok, err_msg = bool(res), ""
+                if ok:
+                    self._cached_strategy = norm
+                else:
+                    error = err_msg or getattr(self._accounts, "last_error", None) or None
+            except Exception as exc:
+                error = _describe(exc)
+        else:
+            self._cached_strategy = norm
+        effective = self._read_autoswitch_strategy()
+        self._publish(
+            replace(
+                self._snapshot,
+                autoswitch_strategy=effective if error else norm,
+                accounts_error=error,
+            )
+        )
 
     def _set_autoswitch_threshold(self, pct: float) -> None:
         error: str | None = None
@@ -4132,16 +5913,65 @@ class BackgroundWorker:
             # bar on screen: they are only ever as fresh as the last scan of
             # the corpus we just stopped scanning.
             snapshot = replace(snapshot, quota_rows=())
+        if not settings.get("antigravity_enabled", True):
+            snapshot = replace(snapshot, antigravity=None)
+            self._next_antigravity = float("inf")
+        elif key in ("antigravity_enabled", "antigravity_plan"):
+            self._next_antigravity = 0.0
+        elif key == "antigravity_poll_interval_seconds":
+            self._next_antigravity = min(
+                self._next_antigravity,
+                time.monotonic() + self._antigravity_interval(),
+            )
+        if not settings.get("capacity_enabled", True):
+            # Off reads nothing from here on and draws nothing now.
+            snapshot = replace(snapshot, capacity=None)
+            self._next_capacity = float("inf")
+        elif key == "capacity_enabled":
+            self._next_capacity = 0.0
+        elif key == "capacity_interval_seconds":
+            # A shorter pace takes effect now; a longer one at the next pass,
+            # which re-arms with it.
+            self._next_capacity = min(
+                self._next_capacity,
+                time.monotonic() + self._capacity_interval(settings),
+            )
+        if not settings.get("update_check_enabled", True) and not self._mock_update_override_active():
+            snapshot = replace(snapshot, update_info=None)
+            self._next_update_check = float("inf")
+        elif key == "update_check_enabled":
+            self._next_update_check = 0.0
+        if not settings.get("worktrees_enabled", True):
+            # Off reads no repository from here on and draws nothing now.
+            self._stop_worktree_job()
+            snapshot = replace(snapshot, worktrees=None)
         self._publish(snapshot)
+        if key in ("worktrees_enabled", "worktree_root"):
+            self._worktrees_sync()
+        if key in ("antigravity_enabled", "antigravity_plan") and settings.get("antigravity_enabled", True):
+            if self._antigravity is not None or self._antigravity_auto_wire:
+                self._next_antigravity = time.monotonic() + self._antigravity_interval()
+                self._run_antigravity_job(force=True)
+        if key == "capacity_enabled" and settings.get("capacity_enabled", True):
+            if self._capacity is not None or self._capacity_auto_wire:
+                self._next_capacity = time.monotonic() + self._capacity_interval()
+                self._run_capacity_job(force=True)
+        if key == "update_check_enabled" and (
+            settings.get("update_check_enabled", True) or self._mock_update_override_active()
+        ):
+            if self._updater is not None or self._updater_auto_wire:
+                self._run_update_check_job(force=False)
 
     def _merge_settings(self, key: str, value: Any) -> dict[str, Any]:
         """Normalise, persist, and return the new settings dict.
 
-        :func:`~cc_usage_widget.contracts.normalize_settings` clamps and
-        type-checks, so an out-of-range interval from a stale menu can never
-        reach the loop.
+        Reloads external disk edits via :meth:`SettingsStore.reload_if_changed`
+        before merging ``{**fresh_disk, key: value}`` so UI clicks never clobber
+        concurrent ``bswap`` CLI writes.
         """
-        settings = normalize_settings({**self._snapshot.settings, key: value})
+        fresh_disk = self._reload_disk_settings()
+        base = fresh_disk if fresh_disk is not None else self._snapshot.settings
+        settings = normalize_settings({**base, key: value})
         if self._persist_settings is not None:
             try:
                 self._persist_settings(settings)
@@ -4287,6 +6117,7 @@ class BackgroundWorker:
                     _log(f"attribution clear failed: {_describe(exc)}")
             self._cost_project_rows = ()
             self._cost_session_rows = ()
+            self._spend_index = None
             # Deliberately emptied, so no vendor may later be diagnosed as
             # having "lost" its offsets and have its rows dropped a second time.
             self._reconciled.update(vendor for vendor, _scanner in scanners)
@@ -4572,10 +6403,16 @@ class BackgroundWorker:
             if not error_override:
                 _forget_failures("accounts")
             fleet_snapshot = self._collect_fleet(rows, active)  # W3
+            active_slot = getattr(active, "slot", None) if active is not None else None
             limited_keys = {
-                _session_limit_key(sess)
+                _session_limit_key(sess, active_slot)
                 for sess in fleet_snapshot.sessions
                 if bool(getattr(sess, "hit_rate_limit", False))
+                and (
+                    active_slot is None
+                    or getattr(sess, "owner_slot", None) is None
+                    or getattr(sess, "owner_slot", None) == active_slot
+                )
             }
             fleet_ok = not any(
                 "fleet unreadable" in str(note) for note in (fleet_snapshot.notes or ())
@@ -4601,6 +6438,18 @@ class BackgroundWorker:
                         if not error_override:
                             error_override = self._accounts_diagnosis(rows)
                         fleet_snapshot = self._collect_fleet(rows, active)
+                        new_active_slot = getattr(active, "slot", None) if active is not None else None
+                        if new_active_slot != active_slot:
+                            self._seen_rate_limit_sessions.update(
+                                _session_limit_key(sess, new_active_slot)
+                                for sess in fleet_snapshot.sessions
+                                if bool(getattr(sess, "hit_rate_limit", False))
+                                and (
+                                    new_active_slot is None
+                                    or getattr(sess, "owner_slot", None) is None
+                                    or getattr(sess, "owner_slot", None) == new_active_slot
+                                )
+                            )
             quota = self._maybe_autoswitch_codex(self._collect_quota_rows())
             self._maybe_record_quota_samples(rows, quota)
             self._publish(
@@ -4626,6 +6475,7 @@ class BackgroundWorker:
                     fleet_scanned=fleet_snapshot.pinned_scanned,  # W3
                     fable_burn_eta_minutes=_fable_burn_eta_minutes_of(self._accounts),
                     fable_burn_rate_pct_per_min=_fable_burn_rate_pct_per_min_of(self._accounts),
+                    autoswitch_strategy=self._read_autoswitch_strategy(),
                 )
             )
         except Exception as exc:
@@ -5197,6 +7047,7 @@ class BackgroundWorker:
                 _log(f"attribution: save after repair failed: {_describe(exc)}")
             self._cost_project_rows = ()
             self._cost_session_rows = ()
+            self._spend_index = None
         self._set_audit_note_tail(
             f"rebuilt (project split for {', '.join(days)} reset)", expected=expected
         )
@@ -5602,6 +7453,161 @@ def _info(text: str) -> rumps.MenuItem:
     return rumps.MenuItem(text, callback=None)
 
 
+WORKTREE_ROW_TITLE_W = 400.0
+"""The widest title of a worktree row in a group's own submenu (the third level of a native menu,
+or the submenu of a Mac tab card row). :data:`card_base.MENU_TITLE_W` (270 pt) holds the MAIN
+menu at the cards' width; a group's submenu is a window of its own whose width moves nothing
+else, and at 270 pt a row kept about 38 characters, which cut ``orbit-2 · agent-0002`` to
+``orbi…``: the names are how a person finds the folder. 400 pt plus AppKit's 78 pt of columns
+is a 478 pt submenu."""
+
+
+def _attach_block_submenus(blocks: Sequence[Any], items: Sequence[Any]) -> None:
+    """A card block that lists rows (a worktrees group, SPEC-CAPACITY 14.8) opens them as a
+    native submenu: its ``submenu_rows`` are ``(names, figure, tooltip, action)``, the action a
+    zero-argument callable or ``None`` for a line with nothing to click. Each title is fitted to
+    the menu's width with the names cut first, so a long folder name cannot widen the submenu and
+    the figure stays."""
+    for block, item in zip(blocks, items):
+        rows = getattr(block, "submenu_rows", None)
+        if not rows or item is None:
+            continue
+        children: list[Any] = []
+        for left, right, tip, act in rows:
+            callback = (lambda _sender, a=act: a()) if callable(act) else None
+            child = rumps.MenuItem(_capacity_pair_title("", str(left), str(right), WORKTREE_ROW_TITLE_W),
+                                   callback=callback)
+            if tip:
+                try:
+                    child._menuitem.setToolTip_(_ns(str(tip)))
+                except Exception:
+                    pass
+            children.append(child)
+        for child in _dedupe_titles(children):
+            item.add(child)
+
+
+_CAPACITY_TEXT_ROLE: dict[str, str] = {"ok": "label", "warn": "warn_text", "crit": "crit_text"}
+"""Capacity severity -> a TEXT role. Text is never drawn in a bar fill
+(``ok`` is systemBlue, ``warn``/``crit`` the raw hues): the ``*_text`` roles
+are the legible variants every card theme already uses."""
+
+
+def _capacity_title(text: str, maxw: float | None = None) -> str:
+    """A Capacity row title, capped to the menu's width.
+
+    :func:`card_base.fit_menu_title` when the cards are importable (the same
+    cap the common tail uses), its own 32-character fallback otherwise: a
+    native title wider than ``MENU_TITLE_W`` widens the WHOLE menu past the
+    fixed-width cards (review appkit-1)."""
+    if _card_base is not None:
+        return _card_base.fit_menu_title(text) if maxw is None else _card_base.fit_menu_title(text, maxw)
+    cap = 32 if maxw is None else int(32 * maxw / 270.0)
+    return text if len(text) <= cap else text[: cap - 1].rstrip() + "…"
+
+
+def _capacity_tint(item: Any, role: str) -> None:
+    """Recolour a native Capacity row with a text role; plain when AppKit is absent."""
+    if _card_base is not None and role != "label":
+        _card_base.apply_native_title(item, [(str(item.title), role)])
+
+
+def _capacity_pair_title(pad: str, left: str, right: str, maxw: float | None = None) -> str:
+    """``{pad}{left}  {right}`` inside the menu's width, cutting the NAME first.
+
+    A tail cut of the whole line would drop the figure, the one thing a
+    Capacity row is for; so while the line is too wide the left part is
+    shortened (binary search, a few width measurements, and only for the rare
+    row that does not fit) and the right part kept whole. A figure that is
+    itself too wide falls back to the plain tail cut."""
+    full = f"{pad}{left}  {right}".rstrip()
+    fitted = _capacity_title(full, maxw)
+    if fitted == full or not right:
+        return fitted
+    lo, hi, best = 1, len(left) - 1, ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = f"{pad}{left[:mid].rstrip()}…  {right}"
+        if _capacity_title(candidate, maxw) == candidate:
+            best, lo = candidate, mid + 1
+        else:
+            hi = mid - 1
+    return best or fitted
+
+
+def _capacity_wrapped_items(text: str, pad: str, role: str = "label") -> list[Any]:
+    """*text* as one or two non-clickable lines inside the menu's width, broken at a
+    space (the words are the model's, only the break is ours), the whole text in each
+    line's tooltip. A native title holds about 270 pt, which cut a sentence mid-word.
+
+    The break starts from the longest prefix that fits, which :func:`_capacity_title`
+    already found for the whole line (its tail cut, ``prefix…``), backed off to its
+    last space. That cut kept room for the ``…`` a line broken at a space does not
+    draw, so the word it fell inside is tried whole, once (it fits now and then);
+    the first word end that does not fit stops it. Probing every cut point from the
+    longest down measured each head anew (review C17); the break is the same."""
+    first, rest = text, ""
+    whole = f"{pad}{text}"
+    fitted = _capacity_title(whole)
+    if fitted != whole and fitted.endswith("…"):
+        prefix = fitted[: -len("…")]
+        cut = len(prefix)
+        # The tail cut strips a trailing space: a cut on a word's end keeps that word.
+        end = max(cut if whole[cut:cut + 1] == " " else prefix.rfind(" "), len(pad))
+        while True:
+            nxt = whole.find(" ", end + 1)
+            if nxt < 0 or _capacity_title(whole[:nxt]) != whole[:nxt]:
+                break
+            end = nxt
+        if end > len(pad):
+            first, rest = whole[len(pad):end].rstrip(" "), whole[end:].lstrip(" ")
+    items: list[Any] = []
+    for line in [f"{pad}{first}"] + ([f"{pad}  {rest}"] if rest else []):
+        item = _info(_capacity_title(line))
+        _capacity_tint(item, role)
+        try:
+            item._menuitem.setToolTip_(_ns(text))
+        except Exception:
+            pass
+        items.append(item)
+    return items
+
+
+_CONTROL_TONE_ROLE: dict[str, str] = {"good": "good_text", "warn": "warn_text", "crit": "crit_text"}
+"""A control-room tone (:func:`control.sentence_tone`) -> a native menu TEXT role; no
+tone is ``label``, the menu's plain text."""
+
+_CONTROL_UNREAD = "Session details could not be read"
+"""What a sessions list says when the worker published no control room (SPEC-CAPACITY 13.7)."""
+
+
+def _control_row_dress(item: Any, line: Any, room: Any, pad: str) -> None:
+    """Give *item* a joined session row's title and tooltip, both from
+    :mod:`control` (every word of a row is the model's), taken at the room's own
+    ``built_at``: this runs on the AppKit thread and reads no clock."""
+    from . import control
+
+    name, *figures = control.row_cells(line, at=room.built_at)
+    # One space between the figures: at 270 pt a wider separator left the name two letters.
+    item.title = _capacity_pair_title(pad, name, " ".join(figures))
+    try:
+        item._menuitem.setToolTip_(_ns(control.row_tip(line, at=room.built_at)))
+    except Exception:
+        pass
+
+
+def _capacity_row_item(row: Any, pad: str) -> rumps.MenuItem:
+    """One :class:`themes.CapacityRow` as a non-clickable line, its tip as the tooltip."""
+    item = _info(_capacity_pair_title(pad, row.left, row.right))
+    if row.tip:
+        try:
+            item._menuitem.setToolTip_(_ns(row.tip))
+        except Exception:
+            pass
+    _capacity_tint(item, _CAPACITY_TEXT_ROLE.get(row.tone, "label"))
+    return item
+
+
 def _check(item: rumps.MenuItem, on: bool) -> rumps.MenuItem:
     """Set the native checkmark. Used *in addition* to an ON/OFF label."""
     item.state = 1 if on else 0
@@ -5650,8 +7656,11 @@ class CCUsageWidgetApp(rumps.App):
         persist_settings: Callable[[dict[str, Any]], None] | None = None,
         wiring_errors: Sequence[str] = (),
         sources: Sequence[TranscriptSource] | None = None,
-        confirm: Callable[[str, str], bool] | None = None,
+        confirm: Callable[..., bool] | None = None,
         name: str = APP_NAME,
+        antigravity: Any | None = None,
+        updater: Any | None = None,
+        settings_store: Any | None = None,
     ) -> None:
         super().__init__(name, title=TITLE_ICON, quit_button=None)
         self._confirm_cb = confirm or _confirm
@@ -5668,6 +7677,7 @@ class CCUsageWidgetApp(rumps.App):
             wiring_errors=tuple(wiring_errors),
         )
         self._dirty = False
+        self._fast_repaint_pending = False
         self._worker = BackgroundWorker(
             publish=self._publish,
             snapshot=self._snapshot,
@@ -5678,6 +7688,9 @@ class CCUsageWidgetApp(rumps.App):
             persist_settings=persist_settings,
             sources=sources,
             source_factory=_build_extra_sources,
+            antigravity=antigravity,
+            updater=updater,
+            settings_store=settings_store,
         )
         self._sync_timer = rumps.Timer(self._on_sync_tick, SYNC_INTERVAL_SECONDS)
         self._quit_timer: Any = None
@@ -5693,6 +7706,22 @@ class CCUsageWidgetApp(rumps.App):
         self._title_hidden_streak = 0
         self._title_fit_checked_at = 0.0
         self._hotkey_monitor: Any = None
+        self._quitting = False
+        """Set by the first :meth:`shutdown`, whoever asked for it."""
+        self._exit_status: int | None = None
+        """``None`` for every quit but one: a Capacity self-restart sets
+        :data:`SELF_RESTART_EXIT_STATUS` here before it starts the normal
+        shutdown, and ``__main__`` exits with it once the flush is done."""
+        self._self_restart_refusal: str | None = "not started by launchd"
+        """Why a cap trip may not restart this process; ``__main__`` replaces it
+        through :meth:`configure_self_restart`. The default refuses, so a panel
+        run by hand (or built by a test) never exits on its own with nobody to
+        bring it back."""
+        self._self_restart_after_restart: bool = False
+        """The previous process exited with :data:`SELF_RESTART_EXIT_STATUS`
+        (``__main__`` reads it from launchd once, at start)."""
+        self._main_dispatch: Callable[[Callable[[], None]], None] = _dispatch_to_main
+        """Runs a callable on the AppKit main thread. A seam for tests."""
         self.rebuild_menu()
 
     # -- lifecycle ---------------------------------------------------------
@@ -5762,6 +7791,7 @@ class CCUsageWidgetApp(rumps.App):
         self._worker.attach_notifier(
             notify_mod.build_notifier(settings=lambda: self.snapshot().settings, log=_log)
         )
+        self._attach_self_restart()
         self._worker.submit(_CMD_WIRE_SOURCES, None)
         self._worker.start()
         self._sync_timer.start()
@@ -5777,12 +7807,20 @@ class CCUsageWidgetApp(rumps.App):
     QUIT_GRACE_SECONDS = 5.0
     """How long the worker gets to reach its final flush after a Quit."""
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, exit_status: int | None = None) -> None:
         """Ask the worker to finish, then leave the AppKit loop once it has.
 
         The single quit path: the Quit menu item and ``__main__``'s SIGINT /
         SIGTERM handlers all call this, so a signal exits exactly as cleanly as
         a click. Idempotent.
+
+        *exit_status* is given only by a Capacity self-restart (75). A person's
+        quit and a self-restart must not take each other's exit status: a Quit
+        clicked while a self-restart is flushing has to leave the panel down
+        (status 0, launchd does not bring it back), and a cap trip that arrives
+        while a person's quit is in flight must not turn that quit into a
+        restart. So a quit with no status always clears the mark, and a quit
+        with one sets it only if no quit is already under way.
 
         It **signals** rather than joins. Joining here blocked the AppKit main
         thread for as long as the worker was inside a Keychain read or an HTTPS
@@ -5790,7 +7828,12 @@ class CCUsageWidgetApp(rumps.App):
         a clean exit - so the final flush was skipped silently. Liveness is
         polled instead, and a deadline that expires is logged loudly.
         """
-        if self._quit_timer is not None:
+        if exit_status is None:
+            self._exit_status = None
+        elif not self._quitting:
+            self._exit_status = int(exit_status)
+        already, self._quitting = self._quitting, True
+        if already or self._quit_timer is not None:
             return  # a quit is already in flight
         try:
             self._sync_timer.stop()
@@ -5828,6 +7871,52 @@ class CCUsageWidgetApp(rumps.App):
         finally:
             rumps.quit_application()
 
+    # -- Capacity self-restart (SPEC-CAPACITY 4.9) -------------------------
+
+    def _attach_self_restart(self) -> None:
+        """Hand the worker the restart route and the two facts ``__main__`` decided.
+        What :meth:`run` does; apart so a test can prove the loop guard arrives."""
+        self._worker.attach_self_restart(
+            self.request_self_restart,
+            refusal=self._self_restart_refusal,
+            after_restart=self._self_restart_after_restart,
+        )
+
+    def configure_self_restart(self, *, refusal: str | None, after_restart: bool = False) -> None:
+        """Say whether a cap trip may restart this process. Call before :meth:`run`.
+
+        *refusal* ``None`` allows it; a string is the reason it never may,
+        shown in the problem line such a trip raises instead. *after_restart*
+        says the previous process already restarted itself for its cap, which
+        holds this one's trip until it has been up for
+        :data:`SELF_RESTART_MIN_UPTIME_SECONDS`. ``__main__`` decides both once
+        at start (launchd's last exit code)."""
+        self._self_restart_refusal = refusal
+        self._self_restart_after_restart = bool(after_restart)
+
+    def request_self_restart(self) -> None:
+        """Quit through the normal path, then exit with status 75. Any thread.
+
+        Called by the worker when a published capacity snapshot says the panel
+        is over its own memory cap. It runs :meth:`shutdown` on the main thread
+        with the status to leave with, so the worker stops and flushes exactly
+        as it does for a Quit; ``__main__`` turns the mark into the exit status
+        once AppKit is terminating (see ``_exit_status_on_quit``). The mark is
+        set on the main thread, inside that shutdown: if the hand-off fails, no
+        later Quit inherits a 75."""
+
+        def restart() -> None:
+            self.shutdown(exit_status=SELF_RESTART_EXIT_STATUS)
+
+        try:
+            self._main_dispatch(restart)
+        except Exception as exc:  # no main loop to hand it to
+            _log(f"capacity: could not schedule the restart: {_short_failure(exc)}")
+
+    def exit_status(self) -> int | None:
+        """The status this process must exit with, or ``None`` for an ordinary quit."""
+        return self._exit_status
+
     def kickoff(self) -> None:
         """Queue the first account read and cost scan on the worker thread.
 
@@ -5840,13 +7929,73 @@ class CCUsageWidgetApp(rumps.App):
         """
         self._worker.submit(_CMD_REFRESH, None)
 
+    def trigger_external_wake(self, scopes: Iterable[str] | str = ("all",)) -> None:
+        """Enqueue a live external wake from ``__main__``'s :class:`WakeSignalListener`.
+
+        Thread-safe and non-blocking: submits :data:`_CMD_EXTERNAL_WAKE` to the
+        worker queue so ``bswap`` CLI/TUI changes reflect in the menu bar in
+        ``<250 ms`` without polling.
+        """
+        if isinstance(scopes, str):
+            raw_items: Iterable[Any] = (scopes,)
+        else:
+            raw_items = scopes
+        cleaned = tuple(
+            sorted(
+                {
+                    str(item).strip().lower()
+                    for item in raw_items
+                    if isinstance(item, str) and str(item).strip()
+                }
+            )
+        )
+        self._worker.submit(_CMD_EXTERNAL_WAKE, cleaned or ("all",))
+
     # -- thread hand-off ---------------------------------------------------
 
+    def _schedule_main_repaint(self, *, default_mode_only: bool = False) -> None:
+        """Dispatch a coalesced main-thread repaint without waiting for the 1 s timer."""
+        def _run_on_main() -> None:
+            with self._lock:
+                self._fast_repaint_pending = False
+            if not getattr(self, "_running", False):
+                return
+            if self._is_menu_tracking():
+                # Menu tracking is active; re-queue on default run-loop mode so
+                # the rebuild runs the moment cancelTracking() returns.
+                if not default_mode_only:
+                    with self._lock:
+                        self._fast_repaint_pending = True
+                    self._schedule_main_repaint(default_mode_only=True)
+                return
+            self._on_sync_tick(None)
+
+        try:
+            if default_mode_only:
+                from Foundation import NSDefaultRunLoopMode, NSRunLoop
+
+                run_loop = NSRunLoop.mainRunLoop()
+                if hasattr(run_loop, "performInModes_block_"):
+                    run_loop.performInModes_block_([NSDefaultRunLoopMode], _run_on_main)
+                    return
+            from Foundation import NSOperationQueue
+
+            NSOperationQueue.mainQueue().addOperationWithBlock_(_run_on_main)
+        except Exception:
+            with self._lock:
+                self._fast_repaint_pending = False
+
     def _publish(self, snapshot: UiSnapshot) -> None:
-        """Called on the worker thread. Stores and flags; paints nothing."""
+        """Called on the worker thread. Stores, flags, and coalesces a fast main-thread repaint."""
+        schedule_fast = False
         with self._lock:
             self._snapshot = snapshot
             self._dirty = True
+            if getattr(self, "_running", False) and not getattr(self, "_fast_repaint_pending", False):
+                self._fast_repaint_pending = True
+                schedule_fast = True
+        if schedule_fast:
+            self._schedule_main_repaint()
 
     def snapshot(self) -> UiSnapshot:
         """Current snapshot (main thread reads, worker writes, under a lock)."""
@@ -6355,9 +8504,22 @@ class CCUsageWidgetApp(rumps.App):
             unlock_tok = self._title_next_unlock_token(snapshot)
             if unlock_tok:
                 parts.append(unlock_tok)
+        if settings.get("title_show_antigravity", False):
+            agy_tok = self._title_antigravity_token(snapshot)
+            if agy_tok:
+                parts.append(agy_tok)
+        cap_tok: list[tuple[str, str | None]] = []
+        if settings.get("title_show_capacity", False):
+            cap_tok = self._title_capacity_token(snapshot)
+            if cap_tok:
+                parts.append(cap_tok)
         if getattr(self, "_running", False) and len(render.join_title_tokens(parts)) > 16:
             slim: list[list[tuple[str, str | None]]] = []
             for idx, group in enumerate(parts):
+                if group is cap_tok:
+                    # SPEC-CAPACITY 13.6: the slimming never rewrites or drops it.
+                    slim.append(group)
+                    continue
                 if len(group) == 1:
                     txt, knd = group[0]
                     if knd is None and txt.endswith("/d") and txt.startswith("$"):
@@ -6403,6 +8565,14 @@ class CCUsageWidgetApp(rumps.App):
         Width: :data:`render.COMPACT_TITLE_MAX` for the figures, plus the
         standing-problem glyph, which is deliberately outside the budget for
         the same reason it is exempt from the toggles.
+
+        One toggle does reach it: ``title_show_capacity`` (SPEC-CAPACITY 13.6).
+        A person who keeps the compact title and switches the figure on must
+        see it, so the same token as the full title's (``+N`` in the machine
+        half's tone, ``mem!`` when memory is critical, nothing while the machine
+        half is unknown or not current) is the last group, after one space. The
+        budget grows by exactly that token and its space; with the switch off
+        the title is byte for byte what it was.
         """
         title = render.join_title_tokens(self._compact_tokens(snapshot))
         if title:
@@ -6478,6 +8648,12 @@ class CCUsageWidgetApp(rumps.App):
             # wider than everything else in this title put together.
             glyph = _title_alert(alert_kind).split(" ", 1)[0]
             tokens.append([(glyph, "crit" if alert_kind == ALERT_ALL_EXHAUSTED else "warn")])
+        if snapshot.settings.get("title_show_capacity", False):
+            # The one title_show_* switch the compact title honours (SPEC-CAPACITY 13.6):
+            # the very token the full title appends, last, so nothing before it moves.
+            cap_tok = self._title_capacity_token(snapshot)
+            if cap_tok:
+                tokens.append(cap_tok)
         return tokens
 
     @staticmethod
@@ -6508,12 +8684,23 @@ class CCUsageWidgetApp(rumps.App):
         if not callable(builder):
             return []
         try:
+            radar_kwargs: dict[str, Any] = {
+                "account_notes": snapshot.account_notes,
+                "now": self._now(),
+                "fable_guard": bool(snapshot.settings.get("belkins_fable_guard", True)),
+            }
+            try:
+                sig = inspect.signature(builder)
+                if "antigravity" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    radar_kwargs["antigravity"] = snapshot.antigravity
+            except (TypeError, ValueError):
+                pass
             radar = builder(
                 snapshot.accounts,
                 self._visible_quota_rows(snapshot),
-                account_notes=snapshot.account_notes,
-                now=self._now(),
-                fable_guard=bool(snapshot.settings.get("belkins_fable_guard", True)),
+                **radar_kwargs,
             )
         except Exception:
             return []
@@ -6557,6 +8744,77 @@ class CCUsageWidgetApp(rumps.App):
             short = f"{hrs}h"
         kind = "good" if secs <= 3_600.0 else "dim"
         return [(f"🔓{short}", kind)]
+
+    @staticmethod
+    def _title_capacity_token(snapshot: UiSnapshot) -> list[tuple[str, str | None]]:
+        """``+4`` / ``mem!``: the control room's machine figure (SPEC-CAPACITY 13.6).
+
+        Read from the published room alone (no clock on this thread): nothing at
+        all unless :func:`control.machine_current` says the machine half was read
+        and is young, because a figure that cannot be vouched for must not stand
+        in the bar. ``mem!`` in the critical state, where no number means anything.
+        The tone is :func:`control.figure_tone`, the machine half's (review C14):
+        ``warn`` for tight, ``crit`` for no, and no tone draws as the quiet ``dim``
+        the figure has always had. A full account never paints ``+4`` red: quota
+        keeps its own ``0/M`` suffix."""
+        from . import control
+
+        room = getattr(snapshot, "control", None)
+        if not control.machine_current(room):
+            return []
+        start = room.start
+        if "memory_critical" in start.reasons:
+            return [("mem!", "crit")]
+        if start.number is None:
+            return []
+        return [(f"+{int(start.number)}", control.figure_tone(start) or "dim")]
+
+    @staticmethod
+    def _title_antigravity_token(
+        snapshot: UiSnapshot,
+    ) -> list[tuple[str, str | None]]:
+        """Compact ``✦G4`` / ``✦G4!`` chip (opt-in via ``title_show_antigravity``).
+
+        Never emitted when ``antigravity_enabled`` is ``False``, when no
+        Antigravity snapshot is present, or when ``probe_mode == "disabled"``.
+        """
+        if not bool(snapshot.settings.get("antigravity_enabled", True)):
+            return []
+        agy = getattr(snapshot, "antigravity", None)
+        if agy is None:
+            return []
+        if str(getattr(agy, "probe_mode", "") or "").lower() == "disabled":
+            return []
+        health = getattr(agy, "service_health", None)
+        h_status = str(getattr(health, "status", "") or "").lower()
+        is_outage = h_status == "outage"
+        is_degraded_health = h_status == "degraded"
+        api_status = getattr(agy, "api_http_status", None)
+        api_bad = api_status in (401, 403, 429) or (
+            isinstance(api_status, int) and api_status >= 500
+        )
+        models = tuple(getattr(agy, "models", ()) or ())
+        g4_models = [m for m in models if getattr(m, "family", "") == "gemini-4"]
+        check_models = g4_models or list(models)
+        any_capped = any(getattr(m, "status", "") == "capped" for m in check_models)
+        any_degraded_model = any(getattr(m, "status", "") == "degraded" for m in check_models)
+        buckets = tuple(getattr(agy, "quota_buckets", ()) or ())
+        any_bucket_capped = any(
+            bool(getattr(b, "disabled", False))
+            or (getattr(b, "used_pct", None) is not None and float(b.used_pct) >= 100.0)
+            for b in buckets
+        )
+        if (
+            is_outage
+            or is_degraded_health
+            or api_bad
+            or any_capped
+            or any_degraded_model
+            or any_bucket_capped
+        ):
+            kind = "crit" if (is_outage or any_capped or any_bucket_capped) else "warn"
+            return [("✦G4!", kind)]
+        return [("✦G4", "accent")]
 
     @staticmethod
     def _title_threshold(snapshot: UiSnapshot) -> float:
@@ -6679,7 +8937,6 @@ class CCUsageWidgetApp(rumps.App):
         counts = _claude_room(snapshot)
         if not rows or counts is None:
             return ""
-        notes = snapshot.account_notes
         count = f"{counts[0]}/{counts[1]}"
         # The binding window, labelled, when it is not the 5-hour one.
         lead = ""
@@ -6691,27 +8948,10 @@ class CCUsageWidgetApp(rumps.App):
         if now_minutes is None:
             local = time.localtime()
             now_minutes = local.tm_hour * 60 + local.tm_min
-        soonest: tuple[int, str] | None = None
-        for row in rows:
-            if row.slot in notes:
-                # A noted slot's reset comes off the same last-good read its
-                # percentage does; "next 00:00" from it would be a guess.
-                continue
-            window = _binding_window(row, models)
-            if window is None or window[1] < threshold:
-                continue
-            # The binding window's own reset — for a 7d/scoped binding that is
-            # usually a dated string, which `_clock_minutes` rejects.
-            clock = _window_reset(row, window[0])
-            minutes = self._clock_minutes(clock)
-            if minutes is None:
-                continue
-            # Wrap through midnight: a 5-hour window that resets at 00:20 is
-            # ahead of one that resets at 23:50, not 23.5 hours behind it.
-            delta = (minutes - now_minutes) % (24 * 60)
-            if soonest is None or delta < soonest[0]:
-                soonest = (delta, str(clock))
-        tail = f" · next {soonest[1]}" if soonest is not None else ""
+        # One loop with the control room's sentence (review S4): noted slots, dated
+        # resets and rows under the threshold are no candidates there either.
+        soonest = _soonest_full_reset(snapshot, now_minutes)
+        tail = f" · next {soonest}" if soonest is not None else ""
 
         # Whatever the rest of the title overshoots the budget by is taken out
         # of this suffix, longest part first: the count is the decision, the
@@ -7017,6 +9257,7 @@ class CCUsageWidgetApp(rumps.App):
         try:
             blocks = _themes.build_blocks(theme, snapshot, self._now(), self._theme_actions(snapshot))
             items: list[Any] = list(_card_base.menu_items_for(blocks))
+            _attach_block_submenus(blocks, items)
         except Exception as exc:
             seen = self.__dict__.setdefault("_theme_failures", set())
             key = f"{theme}:{type(exc).__name__}"
@@ -7079,11 +9320,9 @@ class CCUsageWidgetApp(rumps.App):
                 bswap_bin = Path.home() / ".local" / "bin" / "bswap"
                 cli = str(bswap_bin) if bswap_bin.is_file() else (shutil.which("bswap") or shutil.which("cswap") or "bswap")
                 try:
-                    subprocess.run(
+                    spawn_run(
                         [cli, subcmd, str(slot)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
+                        timeout=10.0,
                         check=False,
                     )
                 except Exception:
@@ -7092,30 +9331,15 @@ class CCUsageWidgetApp(rumps.App):
 
             threading.Thread(target=_run_toggle, daemon=True).start()
 
-        def claude_relogin() -> None:
+        def claude_relogin(slot: int | str | None = None) -> None:
             if self.snapshot().unmanaged_login:
                 self._worker.submit(_CMD_ADD_LOGIN, None)
                 return
             if os.environ.get(_NO_REVEAL_ENV):
                 return
             try:
-                cmd_dir = Path.home() / ".claude" / "cc-usage-widget"
-                cmd_dir.mkdir(parents=True, exist_ok=True)
-                cmd_file = cmd_dir / "belkins_claude_relogin.command"
-                script = (
-                    "#!/bin/zsh\n"
-                    "clear\n"
-                    "echo '=== Belkins Party · Claude Account Login & Pool Sync ==='\n"
-                    "echo '1. Signing in with Claude Code (claude login)...'\n"
-                    "claude login || true\n"
-                    "echo ''\n"
-                    "echo '2. Adding / refreshing slot in Belkins Party (bswap add)...'\n"
-                    "~/.local/bin/bswap add || bswap add || cswap add || true\n"
-                    "echo ''\n"
-                    "echo '✓ Done! You can close this window.'\n"
-                )
-                cmd_file.write_text(script, encoding="utf-8")
-                cmd_file.chmod(0o755)
+                script = _build_claude_relogin_script(slot=slot)
+                cmd_file = _write_claude_relogin_command(script)
                 _open_in_browser(cmd_file)
             except Exception as exc:
                 _log(f"claude_relogin launcher failed: {exc!r}")
@@ -7124,17 +9348,10 @@ class CCUsageWidgetApp(rumps.App):
             self._worker.submit(_CMD_CODEX_LOGIN, None)
 
         def update_app() -> None:
-            bswap_bin = Path.home() / ".local" / "bin" / "bswap"
-            if bswap_bin.is_file():
-                try:
-                    subprocess.Popen(
-                        [str(bswap_bin), "update"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except OSError:
-                    pass
+            _launch_update_app()
+
+        def check_updates_from_theme() -> None:
+            self._worker.submit(_CMD_CHECK_UPDATE, None)
 
         def toggle_autoswitch_from_theme() -> None:
             target = not bool(self.snapshot().autoswitch_enabled)
@@ -7153,6 +9370,27 @@ class CCUsageWidgetApp(rumps.App):
             self.title = self.render_title(self._snapshot)
             self._apply_title_attributes(self._snapshot)
             self._worker.submit(_CMD_SET_AUTOSWITCH_THRESHOLD, val)
+
+        def set_autoswitch_strategy_from_theme(strategy: str) -> None:
+            val = str(strategy or "").strip().lower()
+            if val not in ("best", "weekly-first", "consume-first", "priority-consume-first"):
+                return
+            with self._lock:
+                self._snapshot = replace(self._snapshot, autoswitch_strategy=val)
+            self._worker.submit(_CMD_SET_AUTOSWITCH_STRATEGY, val)
+
+        def open_antigravity_app_from_theme() -> None:
+            if os.environ.get(_NO_REVEAL_ENV):
+                _open_antigravity_app()
+                return
+            threading.Thread(
+                target=_open_antigravity_app,
+                name="cc-usage-open-agy",
+                daemon=True,
+            ).start()
+
+        def refresh_antigravity_from_theme() -> None:
+            self._worker.submit(_CMD_REFRESH_ANTIGRAVITY, None)
 
         def pin_session_dir_from_theme(cwd: str, slot: int) -> None:
             if cwd and os.path.isabs(cwd):
@@ -7177,10 +9415,20 @@ class CCUsageWidgetApp(rumps.App):
             set_setting=lambda k, v: self._set_setting_from_theme(k, v),
             toggle_autoswitch=toggle_autoswitch_from_theme,
             set_autoswitch_threshold=set_autoswitch_threshold_from_theme,
+            set_autoswitch_strategy=set_autoswitch_strategy_from_theme,
+            open_antigravity_app=open_antigravity_app_from_theme,
+            refresh_antigravity=refresh_antigravity_from_theme,
+            open_activity_monitor=_open_activity_monitor_async,
+            capacity_stop=lambda lefts: self._after_menu(lambda: self._on_capacity_stop(tuple(lefts))),
+            capacity_force_stop=lambda left: self._after_menu(lambda: self._on_capacity_force_stop(left)),
+            worktree_trash=lambda rows: self._after_menu(lambda: self._on_worktree_trash(tuple(rows))),
+            worktree_put_back=lambda item: self._after_menu(lambda: self._on_worktree_put_back(item)),
+            worktree_reveal=lambda row: self._on_worktree_reveal(row),
             pin_session_dir=pin_session_dir_from_theme,
             unpin_session_dir=unpin_session_dir_from_theme,
             export_csv=lambda: self._on_export_csv(None),
             update_app=update_app,
+            check_updates=check_updates_from_theme,
             quit_app=lambda: self._on_quit(None),
             render_live_title=lambda: self.render_title(self.snapshot()),
             attention_extras=extras,
@@ -7210,6 +9458,17 @@ class CCUsageWidgetApp(rumps.App):
             if full and full != title:
                 item._menuitem.setToolTip_(_ns(full))
             return item
+        if kind == "update_ready":
+            item = rumps.MenuItem(title, callback=lambda _sender: _launch_update_app())
+            full = row.get("tooltip") or ""
+            if full:
+                try:
+                    item._menuitem.setToolTip_(_ns(full))
+                except Exception:
+                    pass
+            if detail and _card_base is not None:
+                _card_base.apply_native_title(item, [(title, "label"), (f"  {detail}", "secondary")])
+            return item
         if kind == "cost":
             return _submenu(title, self._cost_items(snapshot)[1:])
         if kind == "best":
@@ -7217,6 +9476,10 @@ class CCUsageWidgetApp(rumps.App):
             return self._switch_items(snapshot)[2]
         if kind == "sessions":
             item = _submenu(title, self._session_items(snapshot))
+        elif kind == "capacity":
+            item = _submenu(title, self._capacity_items(snapshot, detail=True))
+            if row.get("tooltip"):
+                item._menuitem.setToolTip_(_ns(row["tooltip"]))
         elif kind == "recent":
             recent = self._recent_switch_items(snapshot)
             item = recent[1] if len(recent) > 1 else _submenu(title, [])
@@ -7297,6 +9560,7 @@ class CCUsageWidgetApp(rumps.App):
             self._recent_switch_items(snapshot),
             self._cost_items(snapshot),
             self._session_items(snapshot),  # W3
+            self._capacity_items(snapshot),  # SPEC-CAPACITY 4.13
         ):
             if section:
                 items.append(None)
@@ -7329,9 +9593,9 @@ class CCUsageWidgetApp(rumps.App):
     def _glance_sections(self, snapshot: UiSnapshot) -> list[tuple[str, list[Any]]]:
         """``(name, items)`` per non-empty group, in menu order (spec §5.2).
 
-        ``cards, needs, claude, codex, activity, problems, tools``; a group
-        with nothing to say is ABSENT, never an empty heading. Named so tests
-        can assert the order without AppKit.
+        ``cards, needs, claude, codex, activity, capacity, problems, tools``;
+        a group with nothing to say is ABSENT, never an empty heading. Named so
+        tests can assert the order without AppKit.
         """
         sections: list[tuple[str, list[Any]]] = []
         for name, builder in (
@@ -7340,6 +9604,7 @@ class CCUsageWidgetApp(rumps.App):
             ("claude", self._claude_section),
             ("codex", self._codex_section),
             ("activity", self._activity_items),
+            ("capacity", self._capacity_items),
             ("problems", self._problem_items),
             ("tools", self._tools_items),
         ):
@@ -8603,12 +10868,389 @@ class CCUsageWidgetApp(rumps.App):
         items: list[rumps.MenuItem] = [
             _info(_fleet_heading(rows, names, scanned=snapshot.fleet_scanned))
         ]
-        for row in rows:
-            items.append(self._pin_submenu(row, snapshot, names))
+        room = getattr(snapshot, "control", None)
+        if room is None:
+            # SPEC-CAPACITY 13.7: the rows below are the registry's alone.
+            items.append(_info(f"  ! {_CONTROL_UNREAD}"))
+            for row in rows:
+                items.append(self._pin_submenu(row, snapshot, names))
+        else:
+            items.extend(self._control_sentence_items(room, "  "))
+            by_key = {(int(row.pid), str(getattr(row, "session_id", "") or "")): row for row in rows}
+            joined = {(line.pid, line.session_id) for line in (*room.sessions, *room.helpers)}
+            # The model's order (stopped, waiting, then by memory), the pin choices kept
+            # under each row; helpers are folded into the helpers line (SPEC 13.3).
+            for line in room.sessions:
+                row = by_key.get((line.pid, line.session_id))
+                item = self._pin_submenu(row, snapshot, names) if row is not None else _info("")
+                _control_row_dress(item, line, room, "  ")
+                items.append(item)
+            for key, row in by_key.items():
+                if key not in joined:  # a registry row the room does not hold yet
+                    items.append(self._pin_submenu(row, snapshot, names))
+            items.extend(self._control_tail_items(room, "  "))
         for note in snapshot.fleet_notes:
             items.append(_info(f"  ! {note[:MAX_ERROR_CHARS]}"))
         items.append(_info(f"  {fleet.PIN_HINT}"))
+        return _dedupe_titles(items)
+
+    def _capacity_items(self, snapshot: UiSnapshot, *, detail: bool = False) -> list[Any]:
+        """The Mac section (SPEC-CAPACITY 3.1, 4.13): how full this Mac is and who holds it.
+
+        Absent snapshot, absent section - the rule :meth:`_session_items`
+        follows. Pure over ``snapshot.capacity`` (built on the worker): it runs
+        on the AppKit thread and reads no process, no file, no clock.
+
+        Inline: the headline, the machine lines, runaways, the panel's own
+        footprint and any note. Sessions, AI tools and other heavy apps are
+        submenus whose parent says the count and the total, so the glance menu
+        stays a glance. ``detail=True`` is the common tail's ``Mac ▸``
+        submenu: every group inline, plus the busiest processes.
+
+        A failed pass draws its notes and no figure (SPEC 3.3). Every title
+        goes through :func:`_capacity_title`, so a long session name can
+        neither widen the menu nor collide with another row's rumps key.
+        """
+        from .capacity import fmt_size
+        from .themes import CAPACITY_GROUP_TITLES, CAPACITY_SECTION_GROUPS, capacity_view
+
+        cap = getattr(snapshot, "capacity", None)
+        view = capacity_view(cap)
+        if view is None:
+            # Worktrees keep their submenu with Capacity off (SPEC-CAPACITY 14.8).
+            return self._worktree_items(snapshot, "" if detail else "  ")
+        indent = "" if detail else "  "
+        head = _info(_capacity_title(view.headline if detail else f"Mac  {view.headline}"))
+        _capacity_tint(head, "label" if not view.ok else _CAPACITY_TEXT_ROLE.get(view.severity, "label"))
+        head._menuitem.setToolTip_(_ns(view.tooltip))
+        items: list[Any] = [head]
+        room = getattr(snapshot, "control", None)
+        if room is not None:
+            items.extend(self._control_sentence_items(room, indent))
+        if not view.ok:
+            items.extend(_info(_capacity_title(f"{indent}! {row.left}")) for row in view.rows)
+            if room is not None:
+                items.extend(self._control_room_items(room, indent, detail=detail))
+        else:
+            groups = CAPACITY_SECTION_GROUPS + (("busy",) if detail else ())
+            folded = {"sessions": cap.sessions, "tools": cap.tools, "apps": cap.other_apps}
+            for name in groups:
+                if name == "sessions" and room is not None:
+                    # SPEC-CAPACITY 13.7: the joined rows of the control room, the
+                    # same rows every surface lists, in place of Capacity's own.
+                    items.extend(self._control_room_items(room, indent, detail=detail))
+                    continue
+                rows = view.group(name)
+                if not rows:
+                    continue
+                if name == "leftovers":
+                    items.append(_info(_capacity_title(f"{indent}{CAPACITY_GROUP_TITLES[name]}")))
+                    items.extend(self._capacity_leftover_items(rows, indent + "  "))
+                    continue
+                if name in folded and not detail:
+                    pool = tuple(folded[name] or ())
+                    summary = f"{len(pool)} · {fmt_size(sum(int(p.footprint) for p in pool))}" if pool else "none"
+                    children = [_capacity_row_item(row, "") for row in rows]
+                    items.append(_submenu(_capacity_title(f"{indent}{CAPACITY_GROUP_TITLES[name]}  {summary}"),
+                                          children))
+                    continue
+                pad = indent
+                if name in CAPACITY_GROUP_TITLES and name != "machine":
+                    items.append(_info(_capacity_title(f"{indent}{CAPACITY_GROUP_TITLES[name]}")))
+                    pad = indent + "  "
+                items.extend(_capacity_row_item(row, pad) for row in rows)
+        items.extend(self._worktree_items(snapshot, indent))
+        items.append(rumps.MenuItem(_capacity_title(f"{indent}Open Activity Monitor"),
+                                    callback=self._on_open_activity_monitor))
+        return _dedupe_titles(items)
+
+    def _worktree_items(self, snapshot: UiSnapshot, indent: str) -> list[Any]:
+        """One ``Worktrees`` submenu (SPEC-CAPACITY 14.8) for Glance, Classic and the tail's Mac
+        submenu, from :func:`themes.worktrees_view`, the model the Mac tab draws: the groups that
+        could lose work (each a submenu of its rows, a click revealing the folder), Can go with
+        a Move per row and one for all, In the Trash with Put back, and the rest. Absent while
+        the worker publishes no snapshot. Pure over the snapshot: no folder is read here."""
+        from .themes import wt_can_reveal, wt_clock, wt_name, wt_row_line, wt_row_parts, wt_size, worktrees_view
+
+        view = worktrees_view(getattr(snapshot, "worktrees", None))
+        if view is None:
+            return []
+
+        def row_item(row: Any) -> Any:
+            line = wt_row_line(row)
+            title = _capacity_pair_title("", *wt_row_parts(row), WORKTREE_ROW_TITLE_W)
+            if wt_can_reveal(row):
+                item = rumps.MenuItem(title, callback=lambda _sender, r=row: self._on_worktree_reveal(r))
+            else:
+                item = _info(title)
+            try:
+                item._menuitem.setToolTip_(_ns(line))
+            except Exception:
+                pass
+            return item
+
+        children: list[Any] = []
+        children += _capacity_wrapped_items(view.header, "", "label" if view.ok else "warn_text")
+        children += _capacity_wrapped_items(view.scope, "")
+        children += [_info(_capacity_title(f"! {note}")) for note in view.notes]
+        if view.ok:
+            children.append(None)
+            for group in view.lost:
+                sub = _submenu(_capacity_title(group.line), [row_item(r) for r in group.rows])
+                _capacity_tint(sub, "warn_text")
+                sub._menuitem.setToolTip_(_ns(f"{group.title}: {group.count} with {group.what}, {group.oldest}"))
+                children.append(sub)
+            if view.lost_none:
+                children.append(_info(_capacity_title(view.lost_none[0].upper() + view.lost_none[1:])))
+            if view.offered:
+                children += [None, _info(_capacity_title(view.offered_title))]
+                for row in view.offered:
+                    # Two lines, as a leftover's are: the verb and the names, then the size.
+                    item = rumps.MenuItem(_capacity_title(f"  Move {wt_name(row)}"),
+                                          callback=lambda _sender, r=row: self._on_worktree_trash((r,)))
+                    item._menuitem.setToolTip_(_ns(f"{wt_row_line(row)}\nYou are asked first."))
+                    children += [item, _info(_capacity_title(f"    {wt_size(row)}"))]
+                if len(view.offered) > 1:
+                    every = tuple(view.offered)
+                    children.append(rumps.MenuItem(
+                        _capacity_title(f"  Move all {len(every)} to the Trash"),
+                        callback=lambda _sender: self._on_worktree_trash(every)))
+                children += _capacity_wrapped_items(view.size_line, "  ")
+            elif view.offered_none:
+                children += [None, *_capacity_wrapped_items(view.offered_none, "")]
+            if view.trashed:
+                children += [None, _info(_capacity_title(view.trashed_title))]
+                for trashed in view.trashed:
+                    children += [rumps.MenuItem(_capacity_title(f"  Put back {wt_name(trashed)}"),
+                                                callback=lambda _sender, t=trashed: self._on_worktree_put_back(t)),
+                                 _info(_capacity_title(f"    moved {wt_clock(trashed.moved_at)}"))]
+            if view.rest is not None:
+                children.append(None)
+                rest = _submenu(_capacity_title(f"Also  {view.rest.count}"),
+                                [*_capacity_wrapped_items(view.rest.what, ""), *[row_item(r) for r in view.rest.rows]])
+                rest._menuitem.setToolTip_(_ns(view.rest.what))
+                children.append(rest)
+        detail = "not read" if view.count is None else str(view.count) + (" · still reading" if view.partial else "")
+        parent = _submenu(_capacity_title(f"{indent}Worktrees  {detail}"), children)
+        parent._menuitem.setToolTip_(_ns(view.tooltip))
+        return [parent]
+
+    def _control_sentence_items(self, room: Any, pad: str) -> list[Any]:
+        """The start-another sentence (SPEC-CAPACITY 13.4), the model's own words,
+        in the model's own tone (:func:`control.sentence_tone`, the one every surface
+        reads: review C14); no tone is the menu's plain text. A native title is at
+        most 270 pt, which cut most sentences mid-word, so it is wrapped at a space
+        onto a second line (the words are not changed, only where the line breaks)
+        and kept whole in the tooltip."""
+        from . import control
+
+        start = room.start
+        role = _CONTROL_TONE_ROLE.get(control.sentence_tone(start), "label")
+        return _capacity_wrapped_items(str(start.sentence), pad, role)
+
+    def _control_row_items(self, room: Any, pad: str) -> list[Any]:
+        """One line per joined session row: :func:`control.row_cells` through the
+        Capacity title fitting (the name is cut first, the figures kept), with
+        :func:`control.row_tip` as the tooltip. No row offers a stop (SPEC 13.5)."""
+        items: list[Any] = []
+        for line in room.sessions:
+            item = _info("")
+            _control_row_dress(item, line, room, pad)
+            items.append(item)
         return items
+
+    def _control_tail_items(self, room: Any, pad: str) -> list[Any]:
+        """The helpers folded into one line, then the room's notes (why a cell is a dash)."""
+        from . import control
+
+        items: list[Any] = []
+        helpers = control.helpers_line(room)
+        if helpers:
+            items.extend(_capacity_wrapped_items(helpers, pad))
+        for note in room.notes:
+            items.extend(_capacity_wrapped_items(note, pad))
+        return items
+
+    def _control_room_items(self, room: Any, indent: str, *, detail: bool) -> list[Any]:
+        """The joined rows for the Mac section: a submenu headed ``Sessions · N`` in a
+        glance menu, the rows inline under that heading in the tail's ``Mac`` submenu."""
+        from . import control
+
+        heading = control.sessions_heading(room)
+        if detail:
+            return [_info(_capacity_title(f"{indent}{heading}")),
+                    *self._control_row_items(room, indent + "  "),
+                    *self._control_tail_items(room, indent + "  ")]
+        children = [*self._control_row_items(room, ""), *self._control_tail_items(room, "")]
+        if not children:
+            children = [_info("No live Claude Code session")]
+        return [_submenu(_capacity_title(f"{indent}{heading}"), children)]
+
+    def _capacity_leftover_items(self, rows: Sequence[Any], pad: str) -> list[Any]:
+        """The ``Leftovers`` group (SPEC-CAPACITY 12.5): one row per leftover that asks and
+        then stops it (``Stop node vitest  1.2 GB``), or force stops it once it is still
+        running after a Stop, or reads ``stopping…`` with nothing to click; under each, quieter,
+        its evidence (``its session ended 14:02``); and ``Stop all left behind (N)`` when more
+        than one proven one waits for a Stop. The class word is in the row's tooltip: the
+        first line, with the verb, the label and the size, already fills the 270 pt a native
+        title may take, and the evidence fills the second. Built from the rows' Leftovers alone: no
+        process is read here, and the worker judges each identity again before any signal."""
+        from .capacity import LEFTOVER_PROVEN, fmt_size
+
+        items: list[Any] = []
+        proven: list[Any] = []
+        for row in rows:
+            left = row.leftover
+            act = _themes.leftover_action(left)
+            if act == "stop":
+                verb = "Stop "
+                callback: Any = lambda _sender, left=left: self._on_capacity_stop((left,))  # noqa: E731
+            elif act == "force":
+                verb = "Force stop "
+                callback = lambda _sender, left=left: self._on_capacity_force_stop(left)  # noqa: E731
+            else:
+                verb, callback = "", None
+            size = "stopping…" if not act else fmt_size(int(left.footprint or 0))
+            item = rumps.MenuItem(_capacity_pair_title(pad, f"{verb}{row.left}", size), callback=callback)
+            if row.tip:
+                try:
+                    item._menuitem.setToolTip_(_ns(row.tip))
+                except Exception:
+                    pass
+            _capacity_tint(item, _CAPACITY_TEXT_ROLE.get(row.tone, "label"))
+            items.append(item)
+            # The evidence alone. With the class word after it the line passed the menu's width
+            # and ended in "· l…"; the word is in the row's tooltip, and the evidence says it
+            # anyway ("left by …", "folder deleted", "detached, 79 h").
+            parts = [row.note] if row.note else []
+            if act == "force":
+                parts.insert(0, "still running")  # first: a cut at the menu's width takes the evidence's end
+            why = " · ".join(parts)
+            if why:
+                items.append(_info(_capacity_title(f"{pad}  {why}")))
+            if str(left.klass) == LEFTOVER_PROVEN and act == "stop":
+                proven.append(left)
+        if len(proven) > 1:
+            everyone = tuple(proven)
+            items.append(rumps.MenuItem(
+                _capacity_title(f"{pad}Stop all left behind ({len(everyone)})"),
+                callback=lambda _sender: self._on_capacity_stop(everyone),
+            ))
+        return items
+
+    def _on_capacity_stop(self, leftovers: Sequence[Any]) -> bool:
+        """Ask, then hand the identities to the worker (SPEC-CAPACITY 12.4).
+
+        The sheet is built from the Leftovers of the snapshot that drew the row: the AppKit
+        thread reads no process. The worker takes a fresh verdict for each identity before it
+        signals, so a row drawn a minute ago can name a process that has since gone or changed
+        and nothing wrong is stopped. One that a Stop is already under way for is not sent
+        again, and several at once are only ever the proven ones ("Stop all", SPEC 4.10): a
+        likely, big or detached one is stopped row by row, each with its own sheet. A "no"
+        sends nothing. Returns whether the command was sent."""
+        from .capacity import LEFTOVER_PROVEN
+
+        lefts = tuple(left for left in leftovers if _themes.leftover_action(left) == "stop")
+        if len(lefts) > 1:
+            lefts = tuple(left for left in lefts if str(left.klass) == LEFTOVER_PROVEN)
+        if not lefts:
+            return False
+        if len(lefts) == 1:
+            title, message, ok = _themes.capacity_stop_sheet(lefts[0])
+        else:
+            title, message, ok = _themes.capacity_stop_all_sheet(lefts)
+        if not self._confirm_cb(title, message, ok):
+            _log(f"capacity stop declined: {_themes.capacity_name(lefts[0].label)}"
+                 + (f" and {len(lefts) - 1} more" if len(lefts) > 1 else ""))
+            return False
+        self._worker.submit(_CMD_CAPACITY_STOP, tuple((int(left.pid), int(left.start_us)) for left in lefts))
+        return True
+
+    def _on_capacity_force_stop(self, leftover: Any) -> bool:
+        """Ask, then hand one identity to the worker for a force stop. Offered only for a
+        leftover still running after a Stop: Force stop is the second, separately confirmed
+        step (SPEC-CAPACITY 4.10), never the first. Returns whether the command was sent."""
+        if leftover is None or _themes.leftover_action(leftover) != "force":
+            return False
+        title, message, ok = _themes.capacity_force_stop_sheet(leftover)
+        if not self._confirm_cb(title, message, ok):
+            _log(f"capacity force stop declined: {_themes.capacity_name(leftover.label)}")
+            return False
+        self._worker.submit(_CMD_CAPACITY_FORCE_STOP, (int(leftover.pid), int(leftover.start_us)))
+        return True
+
+    def _on_worktree_trash(self, rows: Sequence[Any]) -> bool:
+        """Ask, then hand the tokens to the worker (SPEC-CAPACITY 14.5).
+
+        The sheet is built from the rows of the snapshot that drew them: the AppKit thread reads
+        no folder. Only offered rows are sent, each once, and exactly those the sheet named; the
+        worker judges each folder again before it moves, so a row drawn a minute ago that has
+        since changed is kept. A "no" sends nothing and writes one short line. Returns whether
+        the command was sent."""
+        seen: set[str] = set()
+        offered: list[Any] = []
+        for row in rows:
+            token = str(getattr(row, "token", "") or "")
+            if bool(getattr(row, "offered", False)) and token.startswith("wt:") and token not in seen:
+                seen.add(token)
+                offered.append(row)
+        if not offered:
+            return False
+        if len(offered) == 1:
+            title, message, ok = _themes.worktree_trash_sheet(offered[0])
+        else:
+            title, message, ok = _themes.worktree_trash_all_sheet(offered)
+        if not self._confirm_cb(title, message, ok):
+            _log(f"worktrees: move declined: {_themes.wt_name(offered[0])}"
+                 + (f" and {len(offered) - 1} more" if len(offered) > 1 else ""))
+            return False
+        self._worker.submit(_CMD_WORKTREE_TRASH, tuple(str(row.token) for row in offered))
+        return True
+
+    def _on_worktree_put_back(self, item: Any) -> bool:
+        """Ask, then hand one trashed worktree's token to the worker, which checks that the Trash
+        still holds it, that git still lists it and that its old place is free before it moves
+        it back. Returns whether the command was sent."""
+        token = str(getattr(item, "token", "") or "")
+        if not token.startswith("wt:"):
+            return False
+        title, message, ok = _themes.worktree_put_back_sheet(item)
+        if not self._confirm_cb(title, message, ok):
+            _log(f"worktrees: put back declined: {_themes.wt_name(item)}")
+            return False
+        self._worker.submit(_CMD_WORKTREE_PUT_BACK, token)
+        return True
+
+    def _on_worktree_reveal(self, row: Any) -> bool:
+        """Show one row's folder in Finder through the worker, by its token. It changes nothing,
+        so nothing is asked; a row whose folder is gone has nothing to show."""
+        if not _themes.wt_can_reveal(row):
+            return False
+        self._worker.submit(_CMD_WORKTREE_REVEAL, str(row.token))
+        return True
+
+    def _after_menu(self, fn: Callable[[], Any]) -> None:
+        """Run *fn* once the open menu has closed.
+
+        A theme block's action runs inside the menu's tracking loop; a modal sheet there would
+        sit on top of a menu that is still open. A rumps timer is scheduled in the default run
+        loop mode only, which does not run while a menu tracks, so it fires right after the
+        menu closes. A test replaces this with an immediate call."""
+        pending: list[Any] = getattr(self, "_after_menu_pending", None) or []
+        self._after_menu_pending = pending  # a reference, so the timer lives until it fires
+
+        def fire(timer: Any) -> None:
+            timer.stop()
+            if timer in pending:
+                pending.remove(timer)
+            fn()
+
+        timer = rumps.Timer(fire, 0.05)
+        pending.append(timer)
+        timer.start()
+
+    def _on_open_activity_monitor(self, _sender: Any) -> None:
+        _open_activity_monitor_async()
 
     def _pin_submenu(
         self,
@@ -9010,6 +11652,18 @@ class CCUsageWidgetApp(rumps.App):
                     callback=self._make_setting_toggle("dashboard_enabled"),
                 ),
                 dash_on,
+            )
+        )
+        upd_chk_on = bool(
+            settings.get("update_check_enabled", SETTINGS_DEFAULTS["update_check_enabled"])
+        )
+        children.append(
+            _check(
+                rumps.MenuItem(
+                    self._switch_label("Auto-check updates", upd_chk_on),
+                    callback=self._make_setting_toggle("update_check_enabled"),
+                ),
+                upd_chk_on,
             )
         )
         unpriced_min = int(
@@ -9616,16 +12270,38 @@ class CCUsageWidgetApp(rumps.App):
     # -- callbacks (main thread; they only enqueue work) -------------------
 
     def _optimistic(self, **changes: Any) -> None:
-        """Repaint immediately with an assumed result.
+        """Repaint immediately with an assumed result (deferred if ``NSMenu`` is tracking).
 
         The worker publishes the truth a moment later - including on failure,
         where it republishes the real value - so an optimistic label can never
-        stick around as a lie.
+        stick around as a lie. Calling ``menu.clear()`` synchronously during
+        live ``NSMenu`` tracking breaks AppKit mouseUp/tracking state, so when
+        tracking is active we update the snapshot/title immediately and defer
+        ``rebuild_menu()`` until tracking finishes.
         """
+        tracking = self._is_menu_tracking()
         with self._lock:
             self._snapshot = replace(self._snapshot, **changes)
             snapshot = self._snapshot
-            self._dirty = False
+            if tracking:
+                self._dirty = True
+                schedule_fast = not getattr(self, "_fast_repaint_pending", False)
+                if schedule_fast:
+                    self._fast_repaint_pending = True
+            else:
+                self._dirty = False
+                schedule_fast = False
+        if tracking:
+            self._sync_status_icon(snapshot)
+            self.title = self.render_title(snapshot)
+            self._apply_title_attributes(snapshot)
+            if schedule_fast:
+                if getattr(self, "_running", False):
+                    self._schedule_main_repaint(default_mode_only=True)
+                else:
+                    with self._lock:
+                        self._fast_repaint_pending = False
+            return
         self.rebuild_menu(snapshot)
 
     def _on_toggle_autoswitch(self, _sender: Any) -> None:
@@ -9650,7 +12326,9 @@ class CCUsageWidgetApp(rumps.App):
                 self._auto_compact = False
                 self._auto_icon_only = False
                 self._title_hidden_streak = 0
-            if key != "title_compact" and key in dict(_TITLE_TOGGLES):
+            # The compact title draws none of the other parts, so switching one turns it
+            # standard. It does draw the Capacity figure (SPEC-CAPACITY 13.6): that one stays.
+            if key not in ("title_compact", "title_show_capacity") and key in dict(_TITLE_TOGGLES):
                 if bool(snapshot.settings.get("title_compact", False)):
                     updates["title_compact"] = False
                 if str(snapshot.settings.get("title_view", "standard") or "standard") != "standard":
@@ -9698,7 +12376,8 @@ class CCUsageWidgetApp(rumps.App):
             self._auto_compact = False
             self._auto_icon_only = False
             self._title_hidden_streak = 0
-        if key != "title_compact" and key in dict(_TITLE_TOGGLES):
+        # As in _make_setting_toggle: the compact title draws the Capacity figure itself.
+        if key not in ("title_compact", "title_show_capacity") and key in dict(_TITLE_TOGGLES):
             if bool(snapshot.settings.get("title_compact", False)):
                 updates["title_compact"] = False
             if str(snapshot.settings.get("title_view", "standard") or "standard") != "standard":
@@ -9780,7 +12459,7 @@ class CCUsageWidgetApp(rumps.App):
         item = rumps.MenuItem(title, callback=self._on_add_login)
         item._menuitem.setToolTip_(
             f"{text} — Claude Code is signed in to it but no claude-swap slot holds it, so "
-            "auto-switch is paused and a switch would park it. Runs `cswap add`."
+            "auto-switch is paused and a switch would park it. Runs `bswap add`."
         )
         return item
 
