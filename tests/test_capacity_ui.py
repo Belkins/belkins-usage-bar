@@ -854,7 +854,8 @@ def test_classic_session_items_are_the_joined_rows_and_keep_their_pin_choices() 
         legacy = app._session_items(replace(snap, control=None))
         ltitles = [str(i.title) for i in legacy]
         assert "  ! Session details could not be read" in ltitles, ltitles
-        assert not any(t.strip() in (SENTENCE, ORBIT_ROW, HELPERS_LINES[0]) for t in ltitles), ltitles
+        assert not any(t.strip().startswith("Start another:") for t in ltitles), ltitles
+        assert not any(t.strip() in (ORBIT_ROW, HELPERS_LINES[0]) for t in ltitles), ltitles
 
 
 def test_the_sentence_takes_the_models_tone_in_the_native_menu() -> None:
