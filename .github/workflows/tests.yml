@@ -34,7 +34,9 @@ jobs:
     # macos-26 since 2026-12-04: GitHub retired the macos-14 image, and every run from 2026-11-10 on was
     # cancelled before it started ("The configuration 'macos-14-arm64-us-default' is not supported").
     runs-on: macos-26
-    timeout-minutes: 20
+    # 35 since 2026-12-06: the 123 modules of v1.6.0 took 18 min 41 s on this runner, 79 s inside the
+    # old limit of 20, and a slower machine would have been cut off with every test passing.
+    timeout-minutes: 35
     env:
       # The runner has a window server, and the claude-swap venv proved that
       # "the test host has no AppKit" is a false assumption: without this the
