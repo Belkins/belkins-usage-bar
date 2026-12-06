@@ -2051,6 +2051,51 @@ can carry a path into a tooltip and JSON is real and is built in wave 7 (19.6).
 
 **Checked.** Suite 110 modules / 2,150 tests and the CI mirror 110 / 2,143, 0 failed, on a frozen copy of 8d00c93. 227 planted bugs, each caught by its own test: 108 in the lanes, 13 at the join and the first fixes, 22 and 82 in the two fix rounds, 2 after. Live in the owner's bar since 21:52 UTC on 5 December; the needs line read `2 need you: 2 waiting` from live data.
 
+### 17.11 After v1.6.0: a session that holds the repository keeps its worktrees too (6 December 2026)
+
+The item behind 17.6 asked for the worktree of an agent whose session's folder is elsewhere. 17.6 read only sessions
+whose folder lies in the repository, so a session started in a folder that holds the repository (a folder of several
+products, the home folder) was not seen, though it makes worktrees there with `git -C` and its agents work in them
+with no process inside. Going through the owner's list item by item after the release found it (section 20).
+
+* A session counts for a worktree also when its own folder holds the repository's git folder or the worktree itself:
+  either lies at or under the session's folder, on a path boundary. Both sources are read this way (the registry's
+  sessions, and the process table's Claude Code processes, whose folders the one walk now keeps whether they lie in
+  a repository or not), with 17.6's start rule: a session that started after the worktree was made does not keep
+  it, and a start that was not read does.
+* A session in a folder beside the repository, or in another repository that does not hold this one, still says
+  nothing. A session at the root holds every repository: that is the rule's own reading, and a one-shot run there
+  holds only while it lives.
+* The walk's list of processes must hold the panel's own process, as rule 8's does: a list that came back short or
+  empty is a walk that failed, so a session of unknown repository and start.
+* Two spellings of one name are one folder. APFS takes the composed and the decomposed form of a name for the same
+  folder and a path keeps the spelling that was typed, so `_fold` folds both to one. It is the engine's one folding,
+  so every comparison that refuses reads them alike.
+* The code stays `live_session` and the quiet line `made in a live session`. The sentence at the move and in `bswap
+  worktrees why` reads `It was made in a live session of this repository, or of a folder above it, less than 24
+  hours ago, and that session may still need it.`
+
+**What it costs.** While a session whose folder holds a repository runs (a home session holds every repository under
+the home folder), no worktree made after it started is offered in its first 24 hours. On the build Mac that night,
+with 151 worktrees in 84 repositories read to the end by both builds, the release held 51 as made in a live session
+and this rule holds 59. The 8 more are in one repository, under a folder where live sessions run, and each had its
+own `Move…` until then (5 in the `local` group, 3 in `yours`). The one folder in the bulk Safe offer stayed offered.
+
+**Not covered, with the reason.** A session in an unrelated folder that makes a worktree in a repository elsewhere:
+nothing on disk ties the two, and the other rules (a process inside, a change in the last two hours, changes,
+commits not merged) are what keep its folder. A session whose folder reaches the repository only through a symbolic
+link below it: the kernel names the session's folder by its real path and the repository by its own. A registry
+folder that is itself a link the panel cannot resolve is compared as spelled; the process table, the second source,
+names the same session's folder resolved. A process that gives neither a path nor arguments is not counted as an
+unread session: on the build Mac the reader gave a path for 764 of 764 processes, and the walk counts a process as
+unread when reading it raises.
+
+**Checked.** 11 new tests in `tests/test_worktrees_lease.py` (29 in the module) and 16 planted bugs, one per route,
+each caught by its own test. One independent review (0 MUST, 2 SHOULD, 6 CONSIDER) and a second read by a model of
+another family (3 findings, 3 gaps in the tests): the worktree itself as a thing held, the short list, the two
+spellings and six of the tests came from them. Suite 123 modules / 2,476 tests and the CI mirror 123 / 2,468, 0
+failed, on a frozen copy of 0bccea7, which left no file behind in its tree.
+
 ## 18. Wave 6: the facts of a session, every worktree's move, a gate for Codex, the command line (5 December 2026)
 
 The second wave of the owner's list. A session row tells what it is and opens its folder; every worktree's move is
@@ -2515,3 +2560,54 @@ real data yet.
 left no file behind in its tree. 373 planted bugs, each caught by its own test's assertion: 142 in the six lanes,
 99 in the join's lanes, 120 in the fix round and 12 by the integrator (4 at the join, 5 for the command line inside
 an app's bundle, 3 for the kept aliases). The panel installs no entry for Codex in `~/.codex/hooks.json`.
+
+## 20. The owner's list, item by item (6 December 2026)
+
+After v1.6.0 two readers who had not built it went through the 52 items of the owner's list, and the live Codex rows
+added to it, each item against the tree at a0dcf7e: what the item said was missing, the code that now does it, a
+test that would fail without it, or the sentence of this record that closed it. The first close-out had said that
+all 52 were built; the count is this.
+
+* **Done: 42.** Two of them only after this check: 17.6's hold covered less than its item asked (17.11), and the
+  four real-screen checks that had stayed owed were run with the owner at the Mac (below).
+* **Done except one part that was decided against: 4.** A separate flag for a subagent's refusals (17.8: no surface
+  would read it). The compressed share per session and tool (19.6). The context size changing a switch threshold
+  (17.8: it lengthens the hold and nothing else). A test in CI that guards the panel's tick time or resident size:
+  both depend on the machine, and the guards are the doctor's budget line, the panel's own notice above its cap and
+  the test that 200 rebuilds leave at most 64 KB behind.
+* **Closed by a decision: 5.** The Mac tab's place, the orphaned shell and the queue snippet (17.9); the untick of
+  every Codex account, where the README was corrected (18.6); the launch record, built and taken out (18.7).
+* **Open: 1.** The 24-hour audit of the start-another answer: a job joins the panel's log of the answer's turns with
+  the Mac's load recorder over the 24 hours from the wave 7 build's first answer (01:10 UTC on 6 December) and
+  writes its record when that window ends. Its first 1.4 hours gave 171 samples: `yes` at the kernel's normal level
+  in 132, `tight` in 37, and `yes` under a warning level in 2 samples of one 28-second stretch, which is the panel's
+  own reading interval.
+
+**Seen on the real screen (6 December 2026, 12:05 to 12:18 UTC, the owner at the Mac and hands off).** On the live
+panel's own menu, driven by real clicks. A Stop click on a leftover (a throwaway process started for the check)
+closed the menu and brought up the sheet `Stop Python -c?`. The Quit and the Restart pills of the container row
+brought up `Quit Docker Desktop?` and `Restart Docker Desktop?`. End on a throwaway interactive session that had
+been idle for 16 minutes brought up `End throwaway-session-06?` with its resume sentence. Each sheet was cancelled
+by its own Cancel button and the panel logged it as declined (`capacity stop declined`, `app quit declined`, `app
+restart declined`, `session end declined`): nothing was stopped, quit or ended. On 14.10's open point, a `Show 56
+more` row (a view-based row with a native submenu) opened its rows when pointed at. A group row of the Worktrees
+page does not open on hover: it shows its tooltip (`Click to see them`) and a click opens the group's own page.
+
+**The Codex gate under live Codex turns (6 December 2026).** With the owner's yes the gate's entry was added to
+`~/.codex/hooks.json`, a backup beside it, and three real `codex exec` turns were run, each with one shell command.
+Codex 0.173 ran one PreToolUse hook per command, as it had before the entry existed, and nothing showed the gate
+being started. Codex runs a hook entry only with a trust record of its own (`[hooks.state]` in
+`~/.codex/config.toml`, a `trusted_hash` per entry; its help names `--dangerously-bypass-hook-trust` for running
+without one), and a new entry has none until the person reviews the hooks in Codex. The panel does not write that
+record. The file was put back byte for byte. So 18.3's entry point has still not been seen holding a call under a
+live turn, and README and the script's own text now say what Codex needs first.
+
+Two records are completed here. 19.5 says the rebuild's remaining allocations are found and removed where they are
+the panel's own: the search found no leak of the panel's own. About 18 KB stay over 200 traced rebuilds (the lane's
+measurement: 17,576 to 17,772 bytes), in clock strings, the menu library's own registry of items and closures of
+the menu that is still alive, which do not pile up (452 alive after 30 rebuilds and after 100 more), and the 64 KB
+test holds that bound. And the README's memory row had kept its figure from the control room's first 25 minutes. It
+now carries three hour-long runs of the December builds, one reading every five minutes: 115 to 126 MB of footprint
+for wave 5, 106 to 121 MB for wave 6 with one reading of 164 MB and 115 MB five minutes later, 100 to 121 MB for
+wave 7. A fourth run, on the release build, read 101 to 111 MB (13 readings, 02:21 to 03:21 UTC on 6 December). The
+panel's CPU with Capacity on was 3.8% of one core on average over 25 minutes while ten sessions ran.

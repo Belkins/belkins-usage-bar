@@ -7,7 +7,8 @@ Trash, and the agent's next command would fail in a folder that is gone. The rul
 
 * kept, with the reason "made in a live session of this repository", when it was made after a
   live Claude Code session of the same repository (main checkout or any worktree) started, and
-  less than 24 hours ago;
+  less than 24 hours ago; a session whose own folder holds the repository counts the same way
+  (SPEC 17.11);
 * a time that cannot be read keeps the folder;
 * past 24 hours, a session of another repository, or a session that started after the folder
   was made: the other rules decide alone;
@@ -473,6 +474,221 @@ def test_a_session_folder_that_is_the_worktree_is_still_in_use() -> None:
         eng.discover([session], [str(repo.main)])
         verdict = eng.judge(token)
         assert not verdict.offered and dict(verdict.checks).get("no_process") is False, (session, verdict)
+
+
+# -- a session above the repository (SPEC 17.11) ------------------------------------------------
+#
+# A session started in a folder that holds the repository is in no repository itself, or in
+# another one, so "of the same repository" did not see it. Yet it makes worktrees here with
+# ``git -C`` and its agents work in them with no process inside. Its folder holding the
+# repository is what ties it to the repository: the acceptance check of 6 December 2026 found
+# that the case the rule was asked for (an agent whose session's folder is elsewhere) was the
+# one it did not cover.
+
+
+def test_a_session_in_a_folder_above_the_repository_keeps_the_folder() -> None:
+    """The process table's side: a Claude Code process whose folder holds the repository and
+    that started before the worktree was made. Kept, with the session rule's reason, from the
+    folder right above the main checkout, from two levels up and from the root. A folder that
+    is itself another repository and holds this one counts the same way."""
+    repo, lane, token, made = _fixture()
+    control = repo.engine(_table(), after=3 * HOUR).judge(token)
+    assert control.offered and control.tier == "safe", control  # every other rule would let it go
+    for above in (repo.main.parent, repo.top, Path("/")):
+        verdict = repo.engine(_table((above, made - 60)), after=3 * HOUR).judge(token)
+        assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), (str(above)[-12:], verdict)
+    verdict = repo.engine(_table((repo.main.parent, None)), after=3 * HOUR).judge(token)
+    assert verdict.refusal == "live_session", f"a start that was not read is unknown, never after: {verdict}"
+    _git(repo.top, "init", "-q", "-b", "main")  # the folder above is now a repository of its own
+    verdict = repo.engine(_table((repo.top, made - 60)), after=3 * HOUR).judge(token)
+    assert verdict.refusal == "live_session", f"a session of an outer repository that holds this one: {verdict}"
+
+
+def test_a_registry_session_above_the_repository_keeps_the_folder() -> None:
+    """The registry's side, while the process table shows a session elsewhere and none here: a
+    registry session whose folder holds the repository keeps the folder inside the 24 hours,
+    with a start that was read or not; one that started later does not keep it, and after 24
+    hours the other rules decide alone."""
+    repo, lane, token, made = _fixture()
+    elsewhere = _Repo("comet")
+    table = _table((elsewhere.main, made - 60))  # the scan is not empty: only the registry speaks
+    above = str(repo.main.parent)
+    verdict = _with_sessions(repo, table, [(above, made - 60)], after=3 * HOUR).judge(token)
+    assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), verdict
+    verdict = _with_sessions(repo, table, [above], after=3 * HOUR).judge(token)
+    assert verdict.refusal == "live_session", f"a start that was not read is unknown, never after: {verdict}"
+    verdict = _with_sessions(repo, table, [(above, made + 60)], after=3 * HOUR).judge(token)
+    assert verdict.offered and verdict.tier == "safe", f"a session that began later did not make it: {verdict}"
+    verdict = _with_sessions(repo, table, [(above, made - 60)], after=25 * HOUR).judge(token)
+    assert verdict.offered and verdict.tier == "safe", f"the lease ends after 24 hours: {verdict}"
+
+
+def test_a_session_above_that_started_after_the_folder_was_made_does_not_keep_it() -> None:
+    """The start counts for a session above as for one inside: a process that began after the
+    worktree existed did not make it."""
+    repo, lane, token, made = _fixture()
+    verdict = repo.engine(_table((repo.main.parent, made + 60)), after=3 * HOUR).judge(token)
+    assert verdict.offered and verdict.tier == "safe", verdict
+
+
+def test_a_folder_beside_the_repository_is_not_above_it() -> None:
+    """Above is upward only and on a path boundary. A session in a folder beside the one that
+    holds the repository, in a folder whose name that one begins with, in a folder beside the
+    main checkout whose name the checkout's begins with, in another repository or in the folder
+    above that other repository holds nothing of this one. Each is tried in both sources."""
+    repo, lane, token, made = _fixture()
+    beside = repo.top / "work-notes"   # beside "work", which holds the repository
+    prefix = repo.top / "wor"          # "work" begins with it: not on a path boundary
+    cousin = repo.main.parent / "orb"  # beside the main checkout "orbit", which begins with it
+    for folder in (beside, prefix, cousin):
+        folder.mkdir(parents=True, exist_ok=True)
+    elsewhere = _Repo("comet")
+    table = _table((elsewhere.main, made - 60))
+    for folder in (beside, prefix, cousin, elsewhere.main, elsewhere.main.parent):
+        verdict = repo.engine(_table((folder, made - 60)), after=3 * HOUR).judge(token)
+        assert verdict.offered and verdict.tier == "safe", (folder.name, "process", verdict)
+        verdict = _with_sessions(repo, table, [(str(folder), made - 60)], after=3 * HOUR).judge(token)
+        assert verdict.offered and verdict.tier == "safe", (folder.name, "registry", verdict)
+
+
+def _outside_lane(repo: _Repo) -> tuple[Path, str, float]:
+    """A worktree of *repo* in a folder of its own, outside the folder that holds the repository."""
+    outside = Path(tempfile.mkdtemp(prefix="wtl-out-")).resolve()
+    _TEMPS.append(outside)
+    lane = outside / "lane-out"
+    _git(repo.main, "worktree", "add", "-q", "-b", "lane-out", str(lane), "main")
+    return lane, token_for(_admin(lane)), _created(lane)
+
+
+def test_a_session_that_holds_the_worktree_or_the_repository_keeps_a_worktree_placed_outside() -> None:
+    """The two things a session's folder can hold are read apart. The worktree lies in a folder
+    of its own, outside the one that holds the repository: a session in that folder holds the
+    worktree and not the repository, a session above the main checkout holds the repository and
+    not the worktree, and each keeps it, in both sources. A session in a third folder holds
+    neither and says nothing."""
+    repo = _Repo()
+    lane, token, made = _outside_lane(repo)
+    elsewhere = _Repo("comet")
+    quiet = _table((elsewhere.main, made - 60))  # the scan is not empty: only the registry speaks
+    control = repo.engine(_table(), after=3 * HOUR).judge(token)
+    assert control.tier and control.refusal != "live_session", f"it could go but for the session rule: {control}"
+    for holder in (lane.parent, repo.main.parent):
+        verdict = repo.engine(_table((holder, made - 60)), after=3 * HOUR).judge(token)
+        assert (verdict.tier, verdict.refusal) == ("", "live_session"), (holder.name, "process", verdict)
+        verdict = _with_sessions(repo, quiet, [(str(holder), made - 60)], after=3 * HOUR).judge(token)
+        assert (verdict.tier, verdict.refusal) == ("", "live_session"), (holder.name, "registry", verdict)
+    third = elsewhere.main.parent
+    verdict = repo.engine(_table((third, made - 60)), after=3 * HOUR).judge(token)
+    assert verdict.tier == control.tier and verdict.refusal == control.refusal, verdict
+    verdict = _with_sessions(repo, quiet, [(str(third), made - 60)], after=3 * HOUR).judge(token)
+    assert verdict.tier == control.tier and verdict.refusal == control.refusal, verdict
+
+
+def test_a_registry_folder_given_through_a_link_is_read_where_it_leads() -> None:
+    """The registry records a session's folder as it was typed: a link to the folder that holds
+    the repository is that folder."""
+    repo, lane, token, made = _fixture()
+    elsewhere = _Repo("comet")
+    link = repo.top / "link-to-work"
+    os.symlink(str(repo.main.parent), str(link))
+    verdict = _with_sessions(repo, _table((elsewhere.main, made - 60)), [(str(link), made - 60)], after=3 * HOUR).judge(token)
+    assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), verdict
+
+
+def test_a_registry_session_of_an_outer_repository_keeps_the_folder() -> None:
+    """The registry's side of the outer repository: the folder above is a repository of its own,
+    so the session is "of another repository", and its folder still holds this one."""
+    repo, lane, token, made = _fixture()
+    elsewhere = _Repo("comet")
+    _git(repo.top, "init", "-q", "-b", "main")
+    verdict = _with_sessions(repo, _table((elsewhere.main, made - 60)), [(str(repo.top), made - 60)], after=3 * HOUR).judge(token)
+    assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), verdict
+
+
+def test_every_session_of_the_walk_is_read_not_only_the_last() -> None:
+    """Two Claude Code processes, one above the repository and one elsewhere, in both orders of
+    the process list: the one above decides, by its own start."""
+    repo, lane, token, made = _fixture()
+    elsewhere = _Repo("comet")
+    early, late = (repo.main.parent, made - 60), (elsewhere.main, made + 60)
+    for order in ((early, late), (late, early)):
+        verdict = repo.engine(_table(*order), after=3 * HOUR).judge(token)
+        assert verdict.refusal == "live_session", ([f.name for f, _ in order], verdict)
+    early, late = (elsewhere.main, made - 60), (repo.main.parent, made + 60)
+    for order in ((early, late), (late, early)):
+        verdict = repo.engine(_table(*order), after=3 * HOUR).judge(token)
+        assert verdict.offered and verdict.tier == "safe", ([f.name for f, _ in order], verdict)
+
+
+class _ShortSecondList:
+    """A table whose first listing answers and whose later ones come back empty, as a reader
+    that failed without raising. Everything else is the table it wraps."""
+
+    def __init__(self, inner: StaticTable) -> None:
+        self._inner = inner
+        self.listed = 0
+
+    def pids(self) -> Any:
+        self.listed += 1
+        return self._inner.pids() if self.listed == 1 else ()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def test_a_process_list_that_comes_back_empty_at_the_session_walk_keeps_the_folder() -> None:
+    """Rule 8's listing answered and the session walk's own came back empty: a list without the
+    panel's own process is a walk that failed, so a session of unknown repository and start,
+    never "no session at all"."""
+    repo, lane, token, made = _fixture()
+    table = _ShortSecondList(_table((repo.main.parent, made - 60)))
+    eng = repo.engine(table, after=3 * HOUR)  # type: ignore[arg-type]
+    table.listed = 0  # count from the judge: its first listing is rule 8's, its second the walk's
+    verdict = eng.judge(token)
+    assert table.listed == 2, table.listed
+    assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), verdict
+
+
+def test_two_spellings_of_one_name_are_one_folder() -> None:
+    """APFS takes the composed and the decomposed spelling of a name for one folder, and a path
+    keeps whichever spelling was typed: both fold to one. An engine on such a folder keeps a
+    worktree for a registry session that names the repository in the other spelling."""
+    import unicodedata
+
+    from cc_usage_widget import worktrees
+
+    decomposed = "Cafe" + chr(0x301)  # e and a combining acute accent
+    composed = unicodedata.normalize("NFC", decomposed)
+    assert composed != decomposed and len(composed) == len(decomposed) - 1
+    assert worktrees._fold(f"/p/{composed}/r") == worktrees._fold(f"/p/{decomposed}/r")  # noqa: SLF001
+    assert worktrees._fold("/p/Cafe/r") != worktrees._fold(f"/p/{composed}/r")  # noqa: SLF001
+    repo = _Repo(composed)
+    lane = repo.add()
+    token, made = token_for(_admin(lane)), _created(lane)
+    other_spelling = str(repo.main.parent / decomposed)
+    if not os.path.isdir(other_spelling):  # a volume that tells the two spellings apart: nothing to read
+        return
+    elsewhere = _Repo("comet")
+    verdict = _with_sessions(repo, _table((elsewhere.main, made - 60)), [(other_spelling, made - 60)],
+                             after=3 * HOUR).judge(token)
+    assert verdict.refusal == "live_session", verdict
+
+
+def test_the_sentence_at_the_move_names_a_session_above_too() -> None:
+    """The person asks why a folder stays that no session of its repository made: the sentence
+    says the session may be one of a folder above, and no path is printed."""
+    from cc_usage_widget import bswap_cli
+
+    repo, lane, token, made = _fixture()
+    eng = repo.engine(_table((repo.main.parent, made - 60)), after=3 * HOUR)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = bswap_cli._cmd_worktrees_why([token], engine_factory=lambda: eng)  # noqa: SLF001
+    said = " ".join(out.getvalue().split())
+    assert rc == 0, out.getvalue()
+    assert ("It was made in a live session of this repository, or of a folder above it, less than 24 hours ago, "
+            "and that session may still need it.") in said, said
+    assert str(repo.top) not in out.getvalue(), "a path reached the why output"
 
 
 # ---------------------------------------------------------------------------------------------

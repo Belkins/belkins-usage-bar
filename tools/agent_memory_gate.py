@@ -58,9 +58,12 @@ Install (by hand or by the integrator, after a backup of the file): add to
                 "timeout": 120,
                 "statusMessage": "Waiting for memory (usage bar)..."}]}
 
-Codex keeps a trust record per hook (``~/.codex/.hook-trust``, a hash per entry), so a new or
-changed entry may have to be trusted in Codex before it runs (read from the binary, not seen). Off: the same ``OFF`` file or
-``AMG_OFF=1`` (both entry points stop at once); remove the entry to uninstall it.
+Codex runs a hook entry only with a trust record of its own: on Codex 0.173 that is
+``[hooks.state]`` in ``~/.codex/config.toml``, one ``trusted_hash`` per entry. A new entry has
+none, and ``codex exec`` passes it over without a word (seen on 6 December 2026: three real turns
+with the entry added did not start this script), so the hooks have to be reviewed in Codex after
+the entry is added. Off: the same ``OFF`` file or ``AMG_OFF=1`` (both entry points stop at once);
+remove the entry to uninstall it.
 """
 
 from __future__ import annotations

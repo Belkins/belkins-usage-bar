@@ -43,6 +43,7 @@ import struct
 import subprocess
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -63,7 +64,8 @@ TRASH_REFUSALS = ("gone", "changed", "not_a_worktree", "maker", "locked", "lease
 """Why a folder is not offered, or not moved. ``status_unreadable`` covers every read that could
 not be made in full (status, ancestry, the ignored list, whether HEAD is on a branch, a walk of
 the folder past its budget): a failed read means not offered (SPEC 14.4). ``live_session``: made
-in a live session of its repository less than :data:`LEASE_SECONDS` ago (SPEC 17.6).
+in a live session of its repository, or of a folder that holds the repository, less than
+:data:`LEASE_SECONDS` ago (SPEC 17.6, 17.11).
 ``tier_changed`` is the move's own (SPEC 15.4): the folder is now in another tier than the
 person agreed to."""
 
@@ -71,11 +73,13 @@ LEASE_SECONDS = 86400.0
 """SPEC 17.6: a worktree made after a live Claude Code session of its repository started is kept
 for this long after it was made, while that session lives. After it the other rules decide alone."""
 
-_SessionScan = tuple[dict[str, tuple[float | None, ...]], int, int]
+_SessionScan = tuple[dict[str, tuple[float | None, ...]], int, int, tuple[tuple[str, "float | None"], ...]]
 """SPEC 17.6's sessions as one walk of the process table reads them: the starts by repository
 (folded common git folder), how many processes could not be read (a Claude Code process whose
-folder is unreadable among them), and how many Claude Code processes were seen at all (a scan
-that saw none while the session registry lists one is wrong about what lives)."""
+folder is unreadable among them), how many Claude Code processes were seen at all (a scan
+that saw none while the session registry lists one is wrong about what lives), and every
+session's own folder (folded) with its start, in a repository or not: SPEC 17.11 asks of each
+whether it holds the repository."""
 
 _Session = tuple[str, "float | None"]
 """A live session as the session registry names it: its folder, and its start in epoch seconds
@@ -451,8 +455,15 @@ def _fold(path: str) -> str:
     default. Folding makes more paths look alike, so it is used only where a match refuses
     (the main checkout, a leased folder, a process or another worktree inside). Where a match
     grants, as the maker test does for rule 2, paths are compared without folding: on a
-    case-sensitive volume ``.Claude/Worktrees`` is another folder than Claude Code's."""
-    return _real(path).rstrip("/").casefold() or "/"
+    case-sensitive volume ``.Claude/Worktrees`` is another folder than Claude Code's.
+
+    APFS also takes the composed and the decomposed spelling of a name for one folder (``é`` as
+    one character or as ``e`` and an accent), and ``realpath`` keeps whichever was typed: both
+    are folded to one spelling here, for the same reason (SPEC 17.11)."""
+    real = _real(path).rstrip("/")
+    if real.isascii():
+        return real.casefold() or "/"
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", real).casefold()) or "/"
 
 
 def _same_place(a: str, b: str) -> bool:
@@ -2064,20 +2075,32 @@ class WorktreeEngine:
         lives, or a session whose start is unread. A session whose repository cannot be known
         keeps every folder: a process that cannot be read (a Claude Code process whose folder is
         unreadable among them), and a process walk that fails, or sees no Claude Code process at
-        all while the registry lists a live session (then the walk is what is wrong)."""
+        all while the registry lists a live session (then the walk is what is wrong).
+
+        SPEC 17.11: a session whose own folder holds the repository's git folder (a folder above
+        the main checkout, the home folder among them) or the worktree itself counts as a
+        session of that repository in both sources. Such a session is in no repository, or in
+        another one, yet it makes worktrees here with ``git -C`` and its agents work in them
+        with no process inside."""
         scan = self._live_sessions()
         mine = _fold(entry.common)
+        held = (mine, _fold(entry.path))
+
+        def holds(folded: str) -> bool:
+            return any(_inside(place, folded) for place in held)
+
         memo: dict[str, str | None] = {}
         starts: list[float | None] = []
         for folder, start in self._sessions:
             common = self._walk_up(folder, memo)
-            if common is not None and _fold(common) == mine:
+            if (common is not None and _fold(common) == mine) or holds(_fold(folder)):
                 starts.append(start)
         if scan is None:
             starts.append(None)  # a walk that failed: a session of unknown repository and start
         else:
-            by_repo, unreadable, seen = scan
+            by_repo, unreadable, seen, folders = scan
             starts.extend(by_repo.get(mine, ()))
+            starts.extend(start for folded, start in folders if holds(folded))
             # One unreadable process is a session of unknown start for every folder: it could be
             # any repository's. So is a walk that saw no session while the registry lists one.
             starts.extend([None] * unreadable)
@@ -2112,7 +2135,9 @@ class WorktreeEngine:
         the starts of the live Claude Code sessions whose folder lies in it (``None`` for a
         start that cannot be read), how many processes could not be read (a Claude Code process
         whose folder cannot be read is one: its repository is unknown), and how many Claude Code
-        processes were seen. ``None`` when there is no table or it cannot be listed."""
+        processes were seen, and every such session's own folder (folded) with its start, whether
+        that folder lies in a repository or not (SPEC 17.11). ``None`` when there is no table,
+        it cannot be listed, or the list lacks the panel's own process."""
         table = self._table
         if table is None:
             return None
@@ -2120,9 +2145,12 @@ class WorktreeEngine:
             pids = tuple(table.pids())
         except Exception:  # noqa: BLE001 - a table that fails is a panel that cannot see (rule 8)
             return None
+        if self._own_pid not in pids:
+            return None  # a list that came back short or empty is a walk that failed (as rule 8 reads it)
         from .capacity import is_claude_code
 
         by_repo: dict[str, list[float | None]] = {}
+        folders: list[tuple[str, float | None]] = []
         unreadable = 0
         seen = 0
         memo: dict[str, str | None] = {}
@@ -2137,19 +2165,21 @@ class WorktreeEngine:
                     unreadable += 1  # a session whose folder is unread: any repository's
                     continue
                 common = self._walk_up(folder, memo)
-                if common is None:
-                    continue
-                repo = _fold(common)  # a match keeps: folded
+                repo = None if common is None else _fold(common)  # a match keeps: folded
+                folded = _fold(folder)
             except Exception:  # noqa: BLE001 - one unreadable process: its start is unknown
                 unreadable += 1
                 continue
             try:
                 info = table.info(pid)
-            except Exception:  # noqa: BLE001 - a session of this repository whose start is unread
+            except Exception:  # noqa: BLE001 - a session whose start is unread
                 info = None
             start_us = getattr(info, "start_us", None)
-            by_repo.setdefault(repo, []).append(start_us / 1e6 if type(start_us) is int and start_us > 0 else None)
-        return {repo: tuple(starts) for repo, starts in by_repo.items()}, unreadable, seen
+            start = start_us / 1e6 if type(start_us) is int and start_us > 0 else None
+            folders.append((folded, start))
+            if repo is not None:
+                by_repo.setdefault(repo, []).append(start)
+        return {repo: tuple(starts) for repo, starts in by_repo.items()}, unreadable, seen, tuple(folders)
 
     def _created_at(self, entry: _Entry) -> float | None:
         """When ``git worktree add`` made *entry*: its admin folder's birth time, or ``None``."""

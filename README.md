@@ -103,7 +103,7 @@ bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refres
 Check your installed **Belkins Usage Panel** and runtime versions anytime:
 
 ```bash
-bswap version          # e.g. Belkins Usage Panel v1.6.0 (runtime v1.5.0)
+bswap version          # e.g. Belkins Usage Panel v1.6.1 (runtime v1.5.0)
 bswap --version        # or: bswap -V
 bswap version --json   # structured JSON (never prints update notices on stderr)
 ```
@@ -157,7 +157,7 @@ The bar draws five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`. `Evo` and `V
   - **`🎨 Skins & Bots`**: `Solar Forge Pad`, `Emerald Grove Pad`, `Void Nebula Pad`, `Cyber Halo Aura`, `Mini-Drone Sidekick`, and `Cyber Arcade UI Skin` (reskins all menu cards into a Gold Arcade Console!).
 - **`Settings` Tab (Compact 2-Sub-Tab Control Center: `Display` | `Engine & Updates`)**:
   - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`) + `Slim Hero` toggle (`belkins_slim_hero`), **`THEME`** 5-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller default, `Bolt`, `Crown`, `Flame`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
-  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.6.0` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
+  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.6.1` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
 
 ### `bswap` / `belkins` Interactive TUI & CLI Reference
 
@@ -1322,12 +1322,20 @@ file (this is the entry the script's own docstring proposes):
 }
 ```
 
-Codex keeps a trust record per hook, so it may ask you to trust a new or changed
-entry before it runs (read from Codex's binary, not seen). This entry point was tested with payloads of the shape
-Codex 0.173's hooks send; it has not run under a live Codex turn. Whether Codex
-sends a PreToolUse for `spawn_agent` under that name has not been seen in a real
-turn; if it does not, nothing is held for it. The `OFF` file or `AMG_OFF=1` stops
-both entry points at once; remove the entry to uninstall it.
+Codex runs a hook entry only once it holds a trust record for that entry. On
+Codex 0.173 the records are `[hooks.state]` in `~/.codex/config.toml`, one
+`trusted_hash` per entry, and Codex's own help names the rule
+(`--dangerously-bypass-hook-trust` runs hooks "without requiring persisted hook
+trust"). A new entry has no record, and `codex exec` passes it over without a
+word: on 6 December 2026, with the entry added and not yet reviewed, three real
+turns each ran their shell command with one PreToolUse hook, as before the entry
+existed, and nothing showed the gate being started. So after adding the entry,
+review the hooks in Codex itself; the panel never writes that record. This entry
+point was tested with payloads of the shape Codex 0.173's hooks send; it has not
+yet held a call under a live Codex turn. Whether Codex sends a PreToolUse for
+`spawn_agent` under that name has not been seen in a real turn; if it does not,
+nothing is held for it. The `OFF` file or `AMG_OFF=1` stops both entry points at
+once; remove the entry to uninstall it.
 
 **Switching it off.** Turn `Capacity` off in the Belkins Settings tab's Mac row,
 or set `"capacity_enabled": false` in `settings.json`. The
@@ -1438,13 +1446,22 @@ One more rule keeps a folder that an agent of a running session may still need.
 An agent makes a worktree with no lock and often works in it with no process of
 its own inside, so after 120 quiet minutes rule 9 alone would let it go. A
 worktree made less than 24 hours ago is kept, with the words `made in a live
-session of this repository` (`made in a live session` on the quiet line), when a
-live Claude Code session of the same repository (its main checkout or any of its
-worktrees) started before the worktree was made, or its start is not known. The
-panel looks in two places: the session registry, and Claude Code processes whose
-folder lies in the repository. A process, a folder or a scan that cannot be read
-counts as such a session, so the rule fails closed. It decides only where no
-other rule keeps the folder, and after 24 hours the other rules decide alone.
+session` on the quiet line (`bswap worktrees why` says `made in a live session
+of this repository, or of a folder above it`), when a live Claude Code session
+of the same repository (its main checkout or any of its worktrees) started
+before the worktree was made, or its start is not known. A session whose own
+folder holds the repository's git folder, or the worktree itself, counts the
+same way: one started in a folder above the main checkout, such as a folder of
+several products or your home folder, is in no repository itself and makes
+worktrees with `git -C`. While such a session runs, no worktree made after it
+started is offered in its first 24 hours. The panel looks in two places: the
+session registry, and Claude Code processes, by their folders. A process, a
+folder or a scan that cannot be read counts as such a session, so the rule fails
+closed. It decides only where no other rule keeps the folder, and after 24 hours
+the other rules decide alone. Two cases this rule does not see: a session in an
+unrelated folder that makes a worktree elsewhere, and a session whose folder
+reaches the repository only through a symbolic link. The other rules are what
+keep those folders.
 
 `bswap worktrees why <token>` prints each rule with its outcome for one folder:
 held, did not hold, or could not be read. It then measures the folder's size now
@@ -1552,8 +1569,8 @@ Measured against a 1.4 GB Claude corpus and a 15 GB Codex corpus:
 
 | | |
 |---|---|
-| Idle CPU | **~0%** — unchanged files are never opened |
-| Memory | ~55–85 MB before Capacity (August 2026); 86.6 to 94.6 MB of footprint with Capacity and the control room on, over the control room's first 25 minutes live (`SPEC-CAPACITY.md` 13.12) |
+| Idle CPU | **~0%** before Capacity (August 2026) — unchanged files are never opened; with Capacity on, 3.8% of one core on average over 25 minutes while ten sessions ran (6 December 2026) |
+| Memory | ~55–85 MB before Capacity (August 2026); with Capacity and the control room on, 100 to 126 MB of footprint over three hour-long runs on 5 and 6 December 2026 (one reading every five minutes, 39 readings; one of them was 164 MB, and the next 115 MB) (`SPEC-CAPACITY.md` 20) |
 | Steady tick | ~19 ms |
 | First index | seconds to under a minute, in the background — the menu never blocks |
 

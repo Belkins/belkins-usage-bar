@@ -91,8 +91,8 @@ _REFUSAL_SENTENCES = {
     "ignored_files": "It holds ignored files that are not caches: they could be secrets or work.",
     "nested": "Something else lives inside it (another worktree, a repository or a mounted disk).",
     "in_use": "A process works inside it.",
-    "live_session": ("It was made in a live session of this repository less than 24 hours ago, "
-                     "and that session may still need it."),
+    "live_session": ("It was made in a live session of this repository, or of a folder above it, "
+                     "less than 24 hours ago, and that session may still need it."),
     "recent": "Something in it changed in the last 2 hours.",
     "other_volume": "It is on another disk than the Trash.",
     "panel_blind": "The panel cannot see which folders processes work in, so nothing is offered.",
