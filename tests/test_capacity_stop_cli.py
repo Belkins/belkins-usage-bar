@@ -727,6 +727,73 @@ def test_the_subcommands_are_registered_everywhere_the_others_are() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_the_stop_command_asks_launchd_and_refuses_an_origin_that_was_not_read() -> None:
+    """The command builds an engine of its own. Beside the real process table it must ask launchd
+    as the panel does: without that, a launchd job whose environment cannot be read, which the
+    panel refuses, could be stopped from a terminal by its token (the wave-5 review). Here the
+    table says it reads live processes and launchd's list cannot be read: refused, nothing sent."""
+    rows = _leftover_procs()
+    rows[BIG] = dict(rows[BIG], env=None)
+    table = StaticTable(rows, base._host())
+    saved = capacity.reads_live_processes, capacity.launchd_job_pids
+    asked: list[int] = []
+
+    def unread() -> None:
+        asked.append(1)
+        return None
+
+    capacity.reads_live_processes = lambda table: True  # type: ignore[assignment]
+    capacity.launchd_job_pids = unread  # type: ignore[assignment]
+    try:
+        killer = _Killer()
+        with _world(table):
+            got = _stop([TOKEN_BIG, "--yes"], table=table, killer=killer)
+        assert got.rc != 0 and killer.sent == [], (got.rc, killer.sent)
+        assert capacity_stop.refusal_sentence("origin_unread") in got.out + got.err, (got.out, got.err)
+        assert asked, "launchd was never asked"
+        # A list that was read and does not hold the pid leaves the process stoppable, as before.
+        capacity.launchd_job_pids = lambda: frozenset()  # type: ignore[assignment]
+        killer = _Killer()
+        with _world(table):
+            got = _stop([TOKEN_BIG, "--yes"], table=table, killer=killer)
+        assert got.rc == 0 and [pid for pid, _sig in killer.sent] == [BIG], (got.rc, got.err, killer.sent)
+    finally:
+        capacity.reads_live_processes, capacity.launchd_job_pids = saved  # type: ignore[assignment]
+
+
+def test_the_listing_asks_launchd_through_its_recording_wrapper() -> None:
+    """`bswap capacity orphans` hands the engine a wrapper around the process table, and the
+    rule "is this the real table" says no to any wrapper: so the listing passes launchd's reader
+    itself, by asking the table inside. Without it the listing would offer for Stop a process
+    that `bswap capacity stop` then refuses (found while checking the wave-5 review)."""
+    rows = _leftover_procs()
+    rows[BIG] = dict(rows[BIG], env=None)
+    fixture = StaticTable(rows, base._host())
+    saved = (capacity.reads_live_processes, capacity.launchd_job_pids, capacity.default_table, capacity.run_ps,
+             bswap_cli._capacity_live_reads_allowed)
+    asked: list[int] = []
+
+    def unread() -> None:
+        asked.append(1)
+        return None
+
+    capacity.reads_live_processes = lambda table: table is fixture  # type: ignore[assignment]
+    capacity.launchd_job_pids = unread  # type: ignore[assignment]
+    capacity.default_table = lambda: fixture  # type: ignore[assignment]
+    capacity.run_ps = lambda argv, timeout: ""  # type: ignore[assignment]
+    bswap_cli._capacity_live_reads_allowed = lambda: True  # type: ignore[assignment]
+    try:
+        with _world(fixture):
+            snap, _host = bswap_cli._capacity_sample(base.FLEET_ROWS, {}, quick=True, panel_pid=base.PANEL_PID)
+        assert snap.ok, snap.notes
+        listed = {left.pid for left in snap.leftovers}
+        assert BIG not in listed and SMALL in listed, listed
+        assert asked, "launchd was never asked"
+    finally:
+        (capacity.reads_live_processes, capacity.launchd_job_pids, capacity.default_table, capacity.run_ps,
+         bswap_cli._capacity_live_reads_allowed) = saved  # type: ignore[assignment]
+
+
 def _tests() -> list[tuple[str, Any]]:
     items = [(name, obj) for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
     return sorted(items, key=lambda pair: pair[1].__code__.co_firstlineno)

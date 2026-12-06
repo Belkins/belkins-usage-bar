@@ -990,11 +990,21 @@ def test_the_export_reveal_is_parked_for_the_appkit_thread_never_called_by_the_w
             rollups.add("2026-09-10", FABLE, _usage(input=1_000, output=2_000))
             worker = _worker(root, rollups=rollups)
             worker._mirror_history(rollups, 30, "2026-09-10")
-            worker._handle_command((app_mod._CMD_EXPORT_HISTORY, "csv"))
+            logged: list[str] = []
+            saved_log = app_mod._log
+            app_mod._log = lambda message: logged.append(str(message))  # type: ignore[assignment]
+            try:
+                worker._handle_command((app_mod._CMD_EXPORT_HISTORY, "csv"))
+            finally:
+                app_mod._log = saved_log  # type: ignore[assignment]
 
             parked = worker.take_desktop_requests()
             assert len(parked) == 1, parked
             action, path = parked[0]
+            # SPEC-CAPACITY 18.1: a reveal's caller logs the file's own name, never its folder.
+            exported = [line for line in logged if line.startswith("history: exported")]
+            assert exported == [f"history: exported {Path(path).name}"], logged
+            assert str(Path(path).parent) not in "\n".join(logged), logged
             assert action == app_mod._DESKTOP_REVEAL, action
             assert Path(path).exists(), path
             # Drained exactly once: a second repaint must not open a second

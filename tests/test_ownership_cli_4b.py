@@ -298,19 +298,25 @@ def test_handoff_finds_a_note_outside_git_by_session_id_without_note_flag() -> N
         assert w.launched and w.launched[-1][-1] == f"Read {own}. Continue from Next step.", w.launched
 
 
-def test_handoff_prefers_the_git_folder_when_both_hold_a_note() -> None:
-    """Inside a repository the skill writes to the git folder; a note for the same id in the
-    handoffs folder (an older run outside git) does not win, even when newer."""
+def test_handoff_prefers_a_note_named_for_the_session_over_one_named_by_time() -> None:
+    """A git-folder note named by time alone could be any session's in that checkout; a note
+    carrying this session's id in the handoffs folder is certainly its own, so it wins, even
+    when older (SPEC 18.4 as fixed, review C1). The session's id-named note in the git folder
+    wins over both."""
     with _launch_world(_HEALTHY) as w:
         in_git = w.repo / ".git" / "belkins-handoff-20261205-0900.md"
         in_git.write_text("## Next Step\nFrom git.\n", encoding="utf-8")
-        os.utime(in_git, (1_000, 1_000))
-        (w.handoffs / "belkins-handoff-sid-orbit-7c-20261205-1000.md").write_text("## Next Step\nOutside.\n",
-                                                                                   encoding="utf-8")
-        assert bswap_cli._discover_handoff_note(w.repo, "sid-orbit-7c", notes_dir=w.handoffs) == in_git
+        outside = w.handoffs / "belkins-handoff-sid-orbit-7c-20261205-0800.md"
+        outside.write_text("## Next Step\nOutside.\n", encoding="utf-8")
+        os.utime(outside, (1_000, 1_000))
+        assert bswap_cli._discover_handoff_note(w.repo, "sid-orbit-7c", notes_dir=w.handoffs) == outside
         rc, out = _run(bswap_cli._cmd_handoff, ["sid-orbit-7c"], confirm=lambda _q: True)
         assert rc == 0, out
-        assert w.launched[-1][-1] == f"Read {in_git}. Continue from Next step.", w.launched
+        assert w.launched[-1][-1] == f"Read {outside}. Continue from Next step.", w.launched
+        own_in_git = w.repo / ".git" / "belkins-handoff-sid-orbit-7c-20261205-0700.md"
+        own_in_git.write_text("## Next Step\nOurs, in git.\n", encoding="utf-8")
+        os.utime(own_in_git, (500, 500))
+        assert bswap_cli._discover_handoff_note(w.repo, "sid-orbit-7c", notes_dir=w.handoffs) == own_in_git
 
 
 def test_handoff_outside_git_with_no_note_for_this_id_launches_nothing() -> None:
@@ -378,10 +384,42 @@ Prepare this workspace so a fresh pinned Claude Code session can continue seamle
 """
 
 
+# This tool's SKILL.md as 1c943ee (wave 4b) wrote it: outside git the note carries the session
+# id, but in the git folder it is named by time alone, so two sessions in one checkout could
+# not be told apart there.
+_EARLIER_SKILL_1C943EE = """---
+name: handoff
+description: Save a concise handoff note before moving a Claude Code session to a fresh pinned slot via `bswap handoff`.
+---
+
+# Belkins Session Handoff (`/handoff`)
+
+Prepare this workspace so a fresh pinned Claude Code session can continue seamlessly with zero rework:
+
+1. **Commit or stash work in progress** (or note any intentional uncommitted changes clearly).
+2. **Write a concise handoff note inside the repository's git folder**, where git never commits it:
+   run `git rev-parse --git-path belkins-handoff-<YYYYMMDD-HHMM>.md` and write the note to the path it
+   prints. Never write it into the working tree, where `git add -A` would commit it. Outside a git
+   repository, write it to `~/.claude/handoffs/belkins-handoff-${CLAUDE_SESSION_ID}-<YYYYMMDD-HHMM>.md`
+   instead (create the folder if it is missing; the session id in the name is how `bswap handoff`
+   finds this note among other sessions' notes). Use these sections:
+   - **Goal**: What we are building or fixing in 1-2 sentences.
+   - **Done**: Concrete completed changes, files touched, and verified tests.
+   - **Decisions & Why**: Key architectural or trade-off decisions so the next session does not revisit them.
+   - **State of Tree**: Current branch, git status, and any stashes or failing tests.
+   - **Next Step**: Exact first action the successor session should take.
+   - **Do Not Redo**: Dead ends, already-tested hypotheses, or constraints not to repeat.
+   - **Open Questions**: Any unresolved questions for the user.
+3. **Print the launch command** for the user: `bswap handoff ${CLAUDE_SESSION_ID}` (it finds the newest
+   note in the git folder, or outside git this session's newest note under `~/.claude/handoffs/`, shows
+   it and asks before launching), or `bswap handoff ${CLAUDE_SESSION_ID} --note <path>`.
+"""
+
+
 def test_install_skill_replaces_this_tools_earlier_text() -> None:
     """Both earlier texts, byte for byte, are upgraded to the current one; left in place the
     first would keep putting notes where `git add -A` commits them."""
-    for earlier in (_EARLIER_SKILL_4265569, _EARLIER_SKILL_18A9C6E):
+    for earlier in (_EARLIER_SKILL_4265569, _EARLIER_SKILL_18A9C6E, _EARLIER_SKILL_1C943EE):
         assert earlier != bswap_cli._HANDOFF_SKILL_MD
         with tempfile.TemporaryDirectory() as td:
             skills = Path(td) / "skills"
@@ -430,6 +468,44 @@ def test_install_skill_refuses_a_foreign_or_edited_file_and_keeps_it() -> None:
         assert rc == 1, out
         assert target.is_symlink(), "The person's symlink was replaced"
         assert managed.read_text(encoding="utf-8") == _EARLIER_SKILL_4265569
+
+
+def _skill_git_folder_name(session_id: str) -> str:
+    """The note name the skill gives `git rev-parse --git-path`, for *session_id*, as Claude Code
+    fills ${CLAUDE_SESSION_ID} in."""
+    m = re.search(r"git rev-parse --git-path (belkins-handoff-\S+?\.md)`", bswap_cli._HANDOFF_SKILL_MD)
+    assert m, "The skill no longer names a git-folder note"
+    return m.group(1).replace("${CLAUDE_SESSION_ID}", session_id).replace("<YYYYMMDD-HHMM>", "20261205-0900")
+
+
+def test_the_skill_names_its_git_folder_note_by_session_id_and_bswap_handoff_takes_it() -> None:
+    """Two sessions in one checkout share one git folder. A note named by time alone there could
+    be either's, so the successor of one could follow the other's plan. The skill now puts the
+    session id in the git-folder note's name too; `bswap handoff <id>` takes that note over a
+    newer note of another session and a newer time-only note lying beside it. The text before
+    this one is in the replaced set, so --install-skill upgrades copies of it."""
+    text = bswap_cli._HANDOFF_SKILL_MD
+    assert "git rev-parse --git-path belkins-handoff-${CLAUDE_SESSION_ID}-<YYYYMMDD-HHMM>.md" in text, text
+    assert "git rev-parse --git-path belkins-handoff-<YYYYMMDD-HHMM>.md" not in text, text
+    assert hashlib.sha256(_EARLIER_SKILL_1C943EE.encode("utf-8")).hexdigest() in (
+        bswap_cli._HANDOFF_SKILL_MD_EARLIER_SHA256
+    )
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() not in bswap_cli._HANDOFF_SKILL_MD_EARLIER_SHA256
+    with _launch_world(_HEALTHY) as w:
+        git = w.repo / ".git"
+        own = git / _skill_git_folder_name("sid-orbit-7c")
+        assert own.name == "belkins-handoff-sid-orbit-7c-20261205-0900.md", own.name
+        own.write_text("## Next Step\nShip the orbit fix.\n", encoding="utf-8")
+        other = git / _skill_git_folder_name("sid-vega-2")
+        other.write_text("## Next Step\nSomeone else's work.\n", encoding="utf-8")
+        timed = git / "belkins-handoff-20261205-1000.md"
+        timed.write_text("## Next Step\nA note nobody can tie to a session.\n", encoding="utf-8")
+        os.utime(own, (1_000, 1_000))  # ours is the oldest of the three
+        assert bswap_cli._discover_handoff_note(w.repo, "sid-orbit-7c", notes_dir=w.handoffs) == own
+        rc, out = _run(bswap_cli._cmd_handoff, ["sid-orbit-7c"], confirm=lambda _q: True)
+        assert rc == 0, out
+        assert "Ship the orbit fix." in out and "Someone else's work." not in out, out
+        assert w.launched and w.launched[-1][-1] == f"Read {own}. Continue from Next step.", w.launched
 
 
 def test_install_skill_leaves_the_current_text_alone() -> None:

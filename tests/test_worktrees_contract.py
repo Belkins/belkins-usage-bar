@@ -34,7 +34,10 @@ def test_the_shared_tuples_and_numbers_are_the_spec_literals() -> None:
     assert worktrees.WORKTREE_MAKERS == ("claude_code", "codex", "app", "unknown")
     assert worktrees.TRASH_REFUSALS == (
         "gone", "changed", "not_a_worktree", "maker", "locked", "leased", "status_unreadable", "changes",
-        "not_merged", "ignored_files", "nested", "in_use", "recent", "other_volume", "panel_blind", "tier_changed")
+        "not_merged", "ignored_files", "nested", "in_use", "live_session", "recent", "other_volume", "panel_blind",
+        "tier_changed")
+    assert worktrees.LEASE_SECONDS == 86400.0  # 17.6: 24 hours after the folder was made
+    assert worktrees.EVIDENCE_LIVE_SESSION == "made in a live session of this repository"
     assert worktrees.WORKTREE_TIERS == ("safe", "yours", "local", "work")
     assert worktrees.JUDGED_STATES == ("merged", "unmerged", "changes", "only_here")
     assert worktrees.REGENERABLE_NAMES == (
@@ -69,14 +72,18 @@ def test_the_published_types_keep_their_fields_and_defaults() -> None:
         ("token", none), ("repo", none), ("name", none), ("maker", none), ("state", none), ("evidence", none),
         ("changes", None), ("ahead", None), ("age_seconds", None), ("size_min", None), ("size_partial", False),
         ("offered", False), ("refusal", ""), ("tier", ""), ("on_branch", None), ("local_count", 0),
-        ("local_names", ())]
+        ("local_names", ()), ("created", None)]
     assert shape(worktrees.TrashedWorktree) == [("token", none), ("repo", none), ("name", none), ("moved_at", none)]
     snapshot = [(f.name, f.default if f.default is not none else f.default_factory)
                 for f in dataclasses.fields(worktrees.WorktreeSnapshot)]
     assert snapshot == [("read_at", none), ("ok", True), ("repos", 0), ("sources", ()), ("items", ()),
                         ("trashed", ()), ("partial", False), ("notes", ()), ("repos_holding", 0),
                         ("sizes_left", 0), ("moving", None), ("moving_tier", ""),
-                        ("last_batch", ()), ("last_batch_tier", "")], snapshot
+                        ("last_batch", ()), ("last_batch_tier", ""), ("aside", None), ("counts_why", ())], snapshot
+    # SPEC 18.2: the .ccd-trash line; every field required, so no surface can build one that
+    # says nothing about whether its figure is still moving.
+    assert shape(worktrees.Aside) == [("count", none), ("size_min", none), ("partial", none)]
+    assert worktrees.ASIDE_PREFIX == ".ccd-trash"
     assert shape(worktrees.WorktreeVerdict) == [
         ("token", none), ("repo", ""), ("name", ""), ("offered", False), ("refusal", ""), ("checks", ()),
         ("tier", ""), ("on_branch", None), ("local_count", 0), ("local_names", ())]
@@ -97,8 +104,11 @@ def test_the_engine_and_the_move_keep_their_signatures() -> None:
     assert [p.split(":")[0] for p in params(engine.judge)] == ["self", "token"]
     assert [p.split(":")[0] for p in params(engine.path_of)] == ["self", "token"]
     kinds = {name: p.kind for name, p in inspect.signature(worktrees_trash.trash).parameters.items()}
-    assert list(kinds) == ["token", "engine", "allow", "trasher", "log"], kinds
-    assert all(kinds[n] is inspect.Parameter.KEYWORD_ONLY for n in ("engine", "allow", "trasher", "log")), kinds
+    assert list(kinds) == ["token", "engine", "allow", "trasher", "log", "expect_created"], kinds
+    assert all(kinds[n] is inspect.Parameter.KEYWORD_ONLY
+               for n in ("engine", "allow", "trasher", "log", "expect_created")), kinds
+    # No stamp is a group's move, unchanged; a single folder's Move passes its row's (SPEC 18.2).
+    assert inspect.signature(worktrees_trash.trash).parameters["expect_created"].default is worktrees_trash.NO_STAMP
     # No allow is the rule of 14.5 (all ten rules), unchanged for the real-Trash harnesses.
     assert inspect.signature(worktrees_trash.trash).parameters["allow"].default is None
     kinds = {name: p.kind for name, p in inspect.signature(worktrees_trash.put_back).parameters.items()}
@@ -170,8 +180,9 @@ def test_the_real_effectors_are_not_public_names() -> None:
     :func:`put_back`, which hold the test switch."""
     public = sorted(n for n, v in vars(worktrees_trash).items()
                     if not n.startswith("_") and inspect.isfunction(v) and v.__module__ == worktrees_trash.__name__)
-    # ``allowed_tiers`` only reads a tier list (shared with ``worktrees_job.trash_ask``): it moves nothing.
-    assert public == ["allowed_tiers", "log_line", "put_back", "refusal_sentence", "trash"], public
+    # ``allowed_tiers`` and ``stamp_ok`` only read a tier list or a stamp (shared with
+    # ``worktrees_job.trash_ask``): they move nothing.
+    assert public == ["allowed_tiers", "log_line", "put_back", "refusal_sentence", "stamp_ok", "trash"], public
     source = Path(worktrees_trash.__file__).read_text(encoding="utf-8")
     assert source.count("trashItemAtURL_resultingItemURL_error_(") == 1
     assert "prune" not in re.sub(r'""".*?"""|#.*', "", source, flags=re.S), "no prune in the code"

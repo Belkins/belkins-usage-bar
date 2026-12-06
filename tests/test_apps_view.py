@@ -543,6 +543,50 @@ def test_no_identity_or_path_reaches_a_drawn_string_or_tooltip() -> None:
         assert not re.search(r"/(Users|Applications|private)/", said), page
 
 
+def test_a_figure_that_leaves_a_vm_out_says_so_in_the_rows_tooltip() -> None:
+    """SPEC-CAPACITY 17.7: when the container app's figure leaves out a VM the panel could not
+    tie to it, the row's tooltip says so, so the number beside Quit is never read as the whole;
+    a row whose figure is whole adds nothing."""
+    note = "Its VM is not counted: the panel could not tell which app runs it."
+    told = replace(VM, figure_note=note)
+    mem = _memory(_snap((DIA, CODEX, AGY, told)))
+    assert note in _row(mem, "Container VM").tooltip.split("\n"), _row(mem, "Container VM").tooltip
+    assert note not in _row(mem, "Dia").tooltip
+    assert note not in _row(_memory(_snap()), "Container VM").tooltip
+
+
+def test_nothing_promises_more_than_the_quit_reaches() -> None:
+    """The container row is the whole Capacity group (Docker's VM and another runtime: 9.6 GB),
+    but Quit reaches only what Docker's offer measured (4.6 GB), the figure its confirmation
+    sheet shows. The row keeps the group's figure, and every promise beside it names the
+    offer's: the row's tooltip and its accessibility words say ``Quit frees about 4.6 GB of
+    it``, the Quit pill's own words say about 4.6 GB, and nothing says it frees 9.6 GB. A row
+    whose offer measured the whole figure (Dia) keeps its promise of the whole (the control),
+    and so does the Overview's holding-most line, which names the same promise."""
+    docker = replace(VM, title="Docker Desktop", footprint=int(4.6 * GIB))
+    group = ToolGroup(key="container_vm", label="Container VM", kind=capacity.KIND_VM, procs=19,
+                      footprint=int(9.6 * GIB))
+    cap = _cap(other_apps=(), tools=(group,))
+    mem = _memory(_snap((docker,), cap=cap))
+    row = _row(mem, "Container VM")
+    assert "9.6 GB" in mw._texts([row]), mw._texts([row])
+    assert "about 9.6 GB" not in row.tooltip and "about 9.6 GB" not in row.ax, (row.tooltip, row.ax)
+    assert "Container VM: 9.6 GB. Quit frees about 4.6 GB of it." in row.tooltip.split("\n"), row.tooltip
+    assert "Quit frees about 4.6 GB of it" in row.ax, row.ax
+    assert ("Quit… asks first, then asks the app to quit, which frees about 4.6 GB; it may ask to save."
+            in row.tooltip), row.tooltip
+    whole = _row(_memory(_snap()), "Dia")
+    assert "Dia: 35.4 GB. Quit it to free this: about 35.4 GB." in whole.tooltip.split("\n"), whole.tooltip
+    assert "Quit frees" not in whole.ax and "which frees" not in whole.tooltip, (whole.ax, whole.tooltip)
+    # The Overview names the same holder with the same promise, under the gain or alone.
+    overview = mw._page(_snap((docker,), cap=cap), "overview")
+    line = mw._key(overview, "mac-gain-holder")
+    assert line.tooltip == "Container VM: 9.6 GB. Quit frees about 4.6 GB of it.", line.tooltip
+    calm = mw._page(_snap((docker,), cap=cap, room=ctab._room(())), "overview")
+    alone = mw._key(calm, "mac-gain-none")
+    assert alone.tooltip == "Container VM: 9.6 GB. Quit frees about 4.6 GB of it.", alone.tooltip
+
+
 def _tests() -> list[tuple[str, Any]]:
     items = [(name, obj) for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
     return sorted(items, key=lambda pair: pair[1].__code__.co_firstlineno)

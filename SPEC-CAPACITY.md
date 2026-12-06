@@ -1804,3 +1804,714 @@ session (the binary, or a runtime running its script, outside an app bundle) is 
 at the root it refuses as `session_root`, below it the tree refuses as `in_use_below`. The codex or gemini binary
 inside an app bundle counts only while it runs a process of its own; an idle app engine does not take a tree out.
 No such tree existed on this Mac when it was checked.
+
+## 17. Wave 5: what needs you, the other AI tools in the room, and four safety rules (5 December 2026)
+
+The owner asked for everything left on the list of 5 December (92 items read by two tools and one judge; 53 open).
+This wave takes the open safety items and the top of that list: one answer to "which session needs me", one line each
+for Codex and Antigravity beside the Claude rows, every actionable row reachable at any fleet size, and a second look
+before Stop, Move and a login switch act. Four lanes build it on disjoint files; 17.9 says who owns what. The words a
+surface prints are made once, in the model, and travel with the data: no surface composes its own.
+
+### 17.1 The needs-you answer: `cc_usage_widget/needs.py`
+
+A new engine module (standard library only, pure, no clock of its own). The worker builds one `NeedsYou` after each
+control room and publishes it as `UiSnapshot.needs`, a new LAST field after `apps`.
+
+* `NEEDS_SCHEMA = "bswap.needs/1"`. `KINDS = ("asking", "waiting", "open", "credits", "blocked")`, the order every
+  surface lists them in. `NOW_KINDS = ("asking", "waiting", "open", "credits")`: what the count and the badge count.
+* `NeedItem(kind, pid, start_us, name, place, account, since, until, why, words, tip)`. `name` and `place` are the
+  room line's. `account` is the alias of the account the item is about, `""` when not known. `since` is when it began
+  (the state's stamp for `waiting`, the stop record's own stamp for a limit or credits), `None` when not read.
+  `until` is filled for `blocked` only: the reset clock of that account's full window, verbatim as the panel prints
+  it elsewhere, `""` when not known. `why` is `""`, `owner_unknown`, `usage_unread` or `noted`. `words` is the short
+  form a row's right cell draws (it must fit 54 pt at the caption size); `tip` is one whole sentence.
+* `NeedsYou(built_at, items, count, blocked, sentence, schema)`. `count` is the items of `NOW_KINDS`; `blocked` the
+  rest. `sentence` is `""` when there is no item.
+* `needs.build(room, rows, accounts, *, models=(), notes=None, now) -> NeedsYou`: `room` is the control room, `rows`
+  the fleet rows it was built from, `accounts` the Claude account rows of the snapshot. `needs.to_json(needs)`.
+
+The rules, in this order for each session that is a row of the room (a helper never is one):
+
+1. `asking`: the fleet row says `awaiting_account_choice`. It wins over every other kind: the session cannot go on
+   until the person picks an account.
+2. `waiting`: the room's state is `waiting`.
+3. `credits`: the room's state is `credits`.
+4. The room's state is `limit`: the account it is about is the row's `owner_account_slot`, else its `slot`. It is
+   `open` when that account can serve it again and `blocked` when it cannot, by the SAME rule and the same reset clock
+   that `bswap sessions` and `bswap handoff` already print for a session stopped at a limit (owner resume after the
+   reset): that rule moves into one function both callers use. There is never a second spelling of it.
+5. Unknown is never open. An account that is not known (`owner_unknown`), whose usage was not read (`usage_unread`)
+   or that carries a note (`noted`) gives `blocked` with `until=""` and that `why`.
+6. Order: by `KINDS`, then the longest wait first; an unread `since` last; then by name.
+7. The sentence: `"3 need you: 1 asks for an account, 2 waiting"`, each kind of `NOW_KINDS` that has items, in
+   order (`asks for an account`, `waiting`, `can continue`, `out of credits`); then, when there are blocked ones,
+   ` · 1 blocked until 23:00` (the soonest known clock; ` · 2 blocked` when none is known). With nothing in
+   `NOW_KINDS`: `"Nothing needs you now · 1 blocked until 23:00"`. With no item at all: `""`.
+8. Privacy as a row's: a name and a place as the rows draw them, an alias, clocks. No path, no id in the words.
+
+Surfaces. The Belkins widget draws it (17.4). The native menus (Glance, Classic and the tail's Mac submenu) print the
+sentence as one line above the session rows, wrapped like the start-another sentence, and nothing when it is empty.
+`bswap capacity` prints the sentence under the start-another sentence; `bswap capacity sessions` lists the items;
+`bswap capacity --json` gains two keys after `control`: `needs` (`{"schema", "count", "blocked", "sentence",
+"items": [{"kind", "name", "place", "account", "since", "until", "why"}]}`) and `vendors` (17.2). `room.json` is
+unchanged. A change in `needs` or `vendors` redraws an open panel like a change in the room does.
+
+### 17.2 The other tools in the room: `cc_usage_widget/vendors.py`
+
+One line each for Codex and Antigravity, so the room shows every AI tool without claiming to know their sessions
+(verified per-session rows stay with 13.9). A new engine module, pure. Published as `UiSnapshot.vendors`, a tuple, the
+new LAST field after `needs`.
+
+* `VENDORS_SCHEMA = "bswap.vendors/1"`.
+* `VendorLine(key, title, count, noun, footprint, usd, usd_note, text, tip)`: `key` is `codex` or `antigravity`;
+  `count` with its `noun` is what was counted and is named as that: `processes` for Codex (the processes of its
+  Capacity group), `conversations` for Antigravity (its own count). `footprint` is the group's memory. `usd` is
+  today's notional spend where the panel already has one for that tool, else `None`. `text` is the whole line as
+  drawn (`Codex · 4 processes · 2.3 GB · $3.10 today`), `tip` one sentence that says what the count is.
+* `vendors.build(capacity, snapshot, *, now) -> tuple[VendorLine, ...]`, `vendors.to_json(lines)`.
+* A tool appears only while it is in use: its group has a process now, or it has a figure for today. A part that was
+  not read is a dash in `text` and `None` in the data, never zero. A count of processes is never called sessions.
+
+### 17.3 The quota half goes stale, and Capacity reaches the attention badge
+
+* `QuotaGate.usage_age` (a new LAST field, seconds since the default login's usage was read, `None` when not known).
+  When it is older than three of the accounts' refresh intervals (the worker's own constant, never a typed number of
+  seconds) the quota half is `unknown` with the new reason `quota_stale`, worded like `machine_stale`. A stale yes is
+  not a yes.
+* The title's attention badge counts Capacity too, only while Capacity is on and its reading is current: one for a
+  critical state, one when a runaway is listed, one when the panel's own self check is over its cap. With the default
+  settings and a calm Mac every golden title stays byte for byte.
+
+### 17.4 Drawn (the Belkins widget)
+
+The view reads `getattr(snapshot, "needs", None)` and `getattr(snapshot, "vendors", ())` and prints their own words.
+
+* Overview: one line under the answer card with `needs.sentence` (warn tone while `count` is above zero, quiet when
+  only blocked ones exist, absent when empty). A click opens the Sessions page.
+* The tab bar: the Mac tab carries `needs.count` the way the Claude and Codex tabs carry theirs; nothing at zero.
+* Sessions page: a row whose session has an item (matched on pid and process start) draws the item's `words` in its
+  right cell and its `tip` in the tooltip. Under the helpers line, one line per vendor (`text`, `tip`).
+* Every row reachable. Rows still fold quiet first, then background, then working. When all of those are folded and
+  the page is still over 760 pt, waiting rows fold next (the shortest wait first), then End-eligible rows (the
+  smallest first). The `+N more` line is always the parent of a native submenu that lists every folded row with its
+  name and words; a folded End-eligible row's entry runs the same End (asked first). No session is ever in neither
+  place. One filled button per screen still holds; rows and type never shrink.
+
+### 17.5 Leftovers: launchd's own list of its jobs
+
+A process whose parent is launchd and whose `XPC_SERVICE_NAME` could not be read after three reads was still offered
+as a leftover of unknown origin. Now launchd is asked.
+
+* `procs.launchd_job_pids(runner=None, *, uid=None, timeout=2.0) -> frozenset[int] | None`: the pids launchd reports
+  for its jobs in this user's domains and the system domain, from read-only `launchctl print` (and `list` where that
+  is what answers), spawned as an argv list with an absolute path, no shell, bounded. `None` when it could not be
+  read. Pids only: no label is stored, logged or returned.
+* The engine asks at most once per pass, and only when a launchd-parented candidate's origin is still unknown. A
+  listed pid is refused as `launchd_job`. When the list could not be read, the candidate is refused with the new code
+  `origin_unread` ("its origin could not be read"): unknown is never offered.
+* Tests run on a saved real output whose labels are replaced by invented ones.
+
+### 17.6 Worktrees: a folder made in a live session of its repository is in use
+
+An agent of a running session makes a worktree with no lock and works in it with no process of its own inside, so
+after 120 quiet minutes a clean, merged folder it still needs could be offered. New rule, read at the verdict like
+the others: a worktree created after the start of a live Claude Code session whose folder is in the same repository
+(its main checkout or any of its worktrees), and less than 24 hours ago, is kept, with the reason `made in a live
+session of this repository`. Both times come from disk (the worktree's own admin folder, the session registry); a
+time that cannot be read keeps the folder. After 24 hours the other rules decide alone.
+
+### 17.7 The container VM's figure, and the last trap fixture
+
+* Beside a container app's Quit the figure counts only what that app owns: its own process tree and the VM helpers
+  whose executable lies inside its bundle. Another runtime's VM (colima, lima, a bare qemu) is not in it. When that
+  cannot be told the figure is the app's own tree and the row says so.
+* Trap 2.6 gets its fixture: a folder name and an argv that hold `$(...)` and backticks reach no shell.
+
+### 17.8 Ownership: four gaps
+
+* Sidechain records. A transcript record with `isSidechain` true (a subagent's) neither sets nor clears
+  `awaiting_account_choice`, `thinking_dropped` or the limit and credits latches of the main session. No separate
+  flag is kept: no surface would read it.
+* The explicit default profile. `CLAUDE_CONFIG_DIR` unset, empty, `~/.claude` or `~/.claude/` all mean the default
+  profile, in the PreCompact hook line and in the mark reader alike. `bswap hooks status` knows the earlier hook text
+  as installed and older, `on` replaces it, `off` removes either spelling, and the byte-identical round trip holds.
+* Two notices, on by default under the notifications switch, each with its own setting: a live session asks which
+  account to use (one notice per ask), and a live session lost its thinking (one per drop). They name the session
+  the way the existing stopped-session notice does and carry no path.
+* The warmest session. `SessionRow.context_tokens` (a new LAST field: the latest main-thread assistant usage's input,
+  cache-read and cache-creation tokens, `None` when not read) lets the Thinking Guard hold longer for a follower
+  with a large context, since a switch makes it read all of that again. It never shortens a hold, at most doubles
+  one, and an unread context changes nothing.
+* The `claude_swap` contract test scans every module that imports it.
+
+### 17.9 Lanes and files
+
+| Lane | Owns |
+|---|---|
+| guard | `capacity.py`, `procs.py`, `capacity_stop.py`, `apps.py`, `worktrees.py`, `worktrees_trash.py`, their tests |
+| own | `accounts.py`, `fleet.py`, `hooks.py`, `notify.py`, `contracts.py` (new settings), their tests |
+| answer | new `needs.py` and `vendors.py`, `control.py`, `app.py`, `bswap_cli.py`, their tests, the tests that pin `UiSnapshot` |
+| view | `themes/belkins.py`, the view functions of `themes/__init__.py`, their tests |
+
+Decided without a build, as the owner was told on 5 December: the Mac tab stays fourth (13.5 corrected); an orphaned
+shell stays refused for Stop (12.9's open decision closes as no); the copyable queue snippet is dropped, since the
+Mac-wide queue's own shell wrapper does that job.
+
+### 17.10 As built, and what two reviews changed (5 December 2026)
+
+Four lanes built 17.1 to 17.8 and merged with no conflict. The join, a five-dimension review and a second read by a
+model of another family then changed the following. Where this section and 17.1 to 17.8 differ, this section is what
+the code does.
+
+**The answer (17.1).** `needs.limit_owner` gives a `LimitOwner(slot, alias, rejection, why, window, until)`; its
+`serves_now` is the one meaning of open, and "can serve it now" is pinned admission
+(`accounts.pinned_admission_rejection`) with the settings' ceiling and the Fable Guard, so `needs.build` also takes
+`settings`, `burn_eta` and `accounts_at`. The account a row is about is `owner_account_slot`, else the session's own
+`slot`: a row's words mean that typing continue in that session works. `bswap handoff` keeps the organization's
+owner in between for its recovery commands (`limit_slot(..., org_owner=True)`), and its successor pool follows
+`serves_now`, so a stale owner that looks empty is no longer preferred. Unread is no figure at all or a stale read:
+one window alone is a read, since which windows an account has is its plan's shape (on the build Mac the active
+account reports a seven-day and a scoped window and no five-hour one). When the stop's own time is known and the
+account's reading is older than the stop, the item is blocked (`usage_unread`) until a reading taken after the stop
+arrives. A session that asks for an account is not offered End (`END_NOTES["asking"]`, and `session_end` refuses it
+again at the click). The short words are `account?`, the wait's length (`15m+`, or `waiting` when its start was not
+read), `can go on`, `no credits`, and `till 23:00` (or `blocked` when the clock is not a bare time); a test measures
+every word the model can make against the 54 pt cell, after `can resume` (58.3 pt) had been dropped from its row
+unseen. The sentence's words are `asks for an account`, `waiting`, `can continue`, `out of credits`. The command
+line reads no usage, so there a session stopped at a limit is always blocked with `usage_unread`. Known difference:
+the panel knows a Fable burn time for the active account only, so an owner on another account can read open in the
+panel where `bswap handoff` calls it spent.
+
+**The other tools (17.2).** The Codex line is titled `ChatGPT / Codex`: its Capacity group holds the ChatGPT app as
+well. A zero is drawn only when it was read: with a current reading and no group the count and the memory are
+dashes, and Antigravity's count is a dash when its conversation store was not read
+(`AntigravityLocalActivity.conversations_read`). Antigravity has no spend part. `vendors.to_json` returns
+`{"schema", "lines"}`. A memory figure alone does not publish; a count, a spend step of $0.10 or a tool coming into
+use does.
+
+**Stale quota and the badge (17.3).** `QuotaGate.usage_age` is the default login's own age plus the time since the
+accounts were last read with success: a refresh that fails keeps the time of the last good read, so the half goes
+stale through any number of failures (it had been reset by each failure). Stale reads ` · accounts reading is old`.
+In the merged title the Capacity count is added to N; in the plain title it raises the bare warning sign.
+
+**Drawn (17.4).** The Claude and Codex tabs carry no count today, so the Mac tab's is drawn after its label (`Mac
+3`, `99+` past 99). A session with an item is drawn with "Waiting for you" whatever its process looks like. The fold
+order past the quiet, background and working rows is: rows that can be ended, the smallest first, then rows that
+wait (blocked first, an ask last, the shortest wait first), so on a fleet too big for the page the rows still drawn
+are the longest waits; every folded row is in the `+N more` submenu, an End row with its End. The overview folds the
+`Holding most` line into a tooltip as its fourth step. Beside a holder whose Quit reaches less than the row's figure
+the tooltip, the pill and the accessibility words name what the quit frees (`Quit frees about 4.6 GB of it`).
+
+**Leftovers (17.5).** The reader asks `launchctl print` for `gui/<uid>`, `user/<uid>` and `system` under one 2.0 s
+limit (measured here: 0.005 to 0.006 s each; 179, 27 and 155 running jobs), with `launchctl list` standing in for
+the gui domain. An answer with no job row, or with a line that is not a whole row (the pid or a dash, the status,
+the label), makes that domain unread: a header alone had read as an empty list and turned a protected job into an
+offer. The reader is the engine's own default beside the real process table, so no caller can leave it out (the
+command line's stop had), and the listing passes it through its recording wrapper. `origin_unread` sits after
+`not_dev_tool` in `REFUSALS`. Plain Stop reads the root's start again right before its signal and refuses as
+`changed`, as Force stop does for every member: the launchd question had opened up to two seconds between the
+verdict and the signal.
+
+**Worktrees (17.6).** The rule reads two sources and fails closed. The registry: the worker and the command line
+hand the engine each live session's folder with its start. The process table: a Claude Code process whose folder
+lies in the repository. A worktree under 24 hours old is kept when either shows a session of its repository that
+started before it was made or whose start is not known. A process that cannot be read, a Claude Code process whose
+folder cannot be read, a scan that fails, and a scan that finds no Claude Code process while the registry lists a
+session all count as a session of unknown repository and start. The rule decides only where no other rule keeps the
+folder; its code is `live_session`, its words `made in a live session of this repository` (`made in a live
+session` on the quiet line). A slice shares one scan of the process table among its verdicts for at most 5 s; the
+move's own verdict scans afresh.
+
+**The container figure (17.7).** A macOS Virtualization VM is tied to its app through the process macOS holds
+responsible for it (`procs.responsible_pid`), since its own executable lies in `/System`; the bundle compared is the
+outermost one. When that cannot be told the figure is the app's own tree and `AppOffer.figure_note` says so in the
+row's tooltip, the sheet, `bswap apps` and its JSON. Measured here: Docker's own tree 0.26 GiB in 4 processes, what
+it owns 4.53 GiB in 11. An app is offered for Quit only when every session root's ancestry was read up to launchd:
+a chain that stops at an unread parent makes the hosts unknown and nothing is offered (a partly read chain had left
+an editor that hosted a session open to Quit). A registry record whose process no reader knows at all is taken as
+an ended session and passed over.
+
+**Ownership (17.8).** No main transcript among the newest 40 on the build Mac holds a sidechain record (4,753 such
+records sit in the subagents' own files), so the rule guards older layouts; it now covers every reader: the flags,
+the latches, the owner lookup behind `bswap fix-thinking`, and the crossings count. A compaction mark never holds a
+path: `config_dir` is empty for the default profile and the word `pinned` otherwise, with the profile's slot number
+in `slot`; marks an earlier build wrote are scrubbed as they are read. `bswap hooks status` says when the installed
+hook text is older and how to replace it. The warm-session hold is `accounts.warm_hold_s`: from 200,000 tokens of
+context the hold grows to at most twice its length, not under a fast Fable burn, and a catch-up read that finds no
+usage record keeps the last known context. On a catch-up the flags behave as before: past 16 KiB of unread growth
+(256 KiB while a stop is held) they are reset and read again from the tail. The notices are keyed
+`asking:<pid>:<session>` and `thinking-dropped:<pid>:<session>` through the ledger's 60 s throttle. The
+`claude_swap` contract test reads every importing module, dynamic imports included, and lists the ones whose module
+name is not a literal.
+
+**Not taken from the second read.** Its rule that both the five-hour and the seven-day figure must be read before an
+account can be open: the build Mac's own active account has no five-hour window. Its finding that a session's name
+can carry a path into a tooltip and JSON is real and is built in wave 7 (19.6).
+
+**Checked.** Suite 110 modules / 2,150 tests and the CI mirror 110 / 2,143, 0 failed, on a frozen copy of 8d00c93. 227 planted bugs, each caught by its own test: 108 in the lanes, 13 at the join and the first fixes, 22 and 82 in the two fix rounds, 2 after. Live in the owner's bar since 21:52 UTC on 5 December; the needs line read `2 need you: 2 waiting` from live data.
+
+## 18. Wave 6: the facts of a session, every worktree's move, a gate for Codex, the command line (5 December 2026)
+
+The second wave of the owner's list. A session row tells what it is and opens its folder; every worktree's move is
+reachable from the panel; Codex waits for memory as Claude Code does; the gaps of the command line close. Five lanes on
+disjoint files (18.6). As in wave 5, words are made in the model and travel with the data.
+
+### 18.1 The facts of a session row
+
+* `SessionLine` gains, as new LAST fields in this order: `model` (the model that took most of the session's tokens
+  today, `""` when not known), `context_tokens` (the fleet row's `context_tokens`, `None` when not read), `growth`
+  (bytes its memory grew over Capacity's own window, `None` when not read), `children` (up to three `(label, bytes)`
+  of its largest child processes, labelled by `capacity.label_for`, never an argv), `workflow_usd` (today's notional
+  spend of its workflow runs, `None` when there is none), `parent` (the name of the session it was copied from, `""`
+  when it was not or the parent is not known), `facts` (a tuple of `(label, value)` text pairs, the whole list a
+  surface prints, in this order and only the ones that were read: process id, running for, model, context, memory
+  with its growth, the largest children, tokens today, spend today, workflow runs with their cost, copied from).
+* `SessionSpend` gains `top_model` and `workflow_usd` as new LAST fields, from the spend store the worker already
+  reads. No new reader and no extra file read per pass.
+* `SessionRow.parent_session_id` (a new LAST field after `context_tokens`). The lane first counts on this Mac which
+  fork field Claude Code really writes for "copy to ... and continue" (`forkedFrom`, `parentSessionId` or a
+  fork-context reference, in the registry record or the transcript's first records) and reads only that one, from
+  what the fleet already reads. With none found in real data the field stays empty and the lane says so.
+* `control.sessions_heading(room)` says the count, and the average and the largest memory when every row's memory
+  was read (`Sessions · 12 · average 610 MB · largest 1.9 GB`); else the count alone, as today.
+* Open folder. `ThemeActions.session_open_folder(line)` reveals the session's folder in Finder. The folder is read
+  again from the registry for that pid and process start at the click; a session that is gone or changed reveals
+  nothing and says so once in the menu. The path is never drawn, never logged (the reveal's own log line names the
+  session, not the folder) and never in JSON. A row stopped at a limit says in its tooltip that typing `continue` in
+  it resumes it once its account has room.
+* `bswap capacity --json`: each session gains `pid`, `model`, `tokens`, `context_tokens`, `growth` and `parent`.
+* The Machine rows of the native menus show swap growth over ten minutes and the compressor's size, which the
+  command line already prints; a session's and a tool's tooltip show the compressed share beside its footprint.
+
+### 18.2 Worktrees: every move reachable, what was moved aside earlier, the settings
+
+* The overflow submenu of a group (`Show N more`) gives each `work` row its `Move…` (asked first, one folder), where
+  it only revealed the folder before. The same verdict is read again at the move.
+* When no folder may go, the overview's disk card says why in one line from the engine's own counts
+  (`Nothing can go: 12 hold changes, 3 are in use`), never a bare empty state.
+* `.ccd-trash`. Folders an earlier tool moved aside sit in `.ccd-trash` folders beside the repositories. The engine
+  lists them read-only with a size by the walk rules of 15.5: `WorktreeSnapshot.aside`, a new LAST field holding
+  `Aside(count, size_min, partial)` or `None` when none was found or the read did not get there. The Worktrees page
+  and `bswap worktrees` show one line (`Moved aside earlier: 3 folders, at least 1.2 GB`). Nothing offers to delete
+  them, and no name of theirs is drawn.
+* Settings. The Belkins Settings tab gains: a row that chooses the worktree search root with the system's folder
+  picker (`ThemeActions.pick_worktree_root()`, stored as `worktree_root`; the row shows the folder's name, never its
+  path), a switch for Capacity (`capacity_enabled`), and switches for the two notices of 17.8
+  (`notify_session_asking`, `notify_thinking_dropped`). The switches use the settings toggle the tab already has.
+* `bswap worktrees --group safe|yours|local|work|kept` filters the list; `bswap worktrees why <token>` shows a
+  measured size (`du` of that one folder as an argv-list spawn, bounded at 10 s, `not measured` when it does not
+  finish) beside the `at least` figure. The menu keeps no such figure (14.7).
+
+### 18.3 Codex waits for memory too
+
+* Codex has hooks of the same shape as Claude Code's (`~/.codex/hooks.json`: PreToolUse with a matcher, a command fed
+  JSON on stdin; its feature `hooks` is stable in codex-cli 0.173). The gate script grows a second entry point:
+  `tools/agent_memory_gate.py --codex`. The rules of 16.2 hold (never deny, no permission decision, silent on any
+  error, the same off switch and log), plus one of its own: after a wait that ran to its bound, the same Codex
+  session is not held again for 10 minutes (a state file per session id under the gate's state folder, mode 0600,
+  swept after a day), since Codex has no tool that only starts agents and a hold on every command would stall it.
+* The lane first reads which tool names and which payload Codex really sends: its own help and docs, the hook
+  commands already in `~/.codex/hooks.json` as read-only examples of the contract, and a throwaway `CODEX_HOME` only
+  if that needs no credentials. It never edits `~/.codex`. It reports the matcher and the entry it proposes; the
+  integrator installs the entry, with a backup, after the review.
+* `bswap room --for session|heavy|fanout:N`. `session` is today's answer. `heavy` adds the heavy-check queue: no
+  while its lanes are full. `fanout:N` (N from 1 to 64) asks whether N more agents fit: yes when the headroom is at
+  least N, tight when it is at least one, else no. Exit statuses as 16.1. Without `--for` nothing changes.
+  `room.answer_for(doc, scope)` is the one function behind it.
+
+### 18.4 The command line
+
+* `NO_COLOR` set, or stdout not a terminal: no colour codes, in every command.
+* `bswap sessions` prints a dash for a session whose status was not reported, where it printed `idle`; it prints the
+  name of the session a row was copied from where one is known.
+* `bswap claude` and the shim record `{pid, slot, start}` of each pinned launch in a 0600 file under the data folder
+  (bounded to the live ones), so a pinned session's slot is known before its registry record exists.
+* `bswap shim on|off` wakes the panel as the other changing commands do.
+* `bswap doctor`: a line when the earlier SwiftBar capacity plugin is still installed, with the command that removes
+  it; and sessions that are account-shifted, asking for an account or without their thinking count as issues.
+* The TUI's Capacity screen refreshes on a timer while it is open.
+* `bswap handoff`: an ambiguous prefix or name is refused with the candidates; the session's own id-named note wins in
+  the git folder too; the successor starts in the matched session's folder.
+* `bswap capacity` reads the quota half from `room.json` while that is fresh, so its verdict can be yes; its headline
+  comes from the shared view (`themes.capacity_view`), not a second text; its help says what `needs` and `vendors`
+  hold.
+* `bswap worktrees` prints the `.ccd-trash` line of 18.2 when the snapshot has one.
+
+### 18.5 Drawn (the Belkins widget)
+
+* A session row is the parent of a native submenu: its `facts`, `Open folder`, the pin choices the Classic layout
+  already offers, and `End…` when it may be ended. The row's own click and its End pill keep doing what they do.
+* The heading of 18.1, the parent's name in a copied session's tooltip, the Machine rows' two figures.
+* The worktree overflow's `Move…`, the disk card's reason, the `.ccd-trash` line, and the Settings rows of 18.2.
+
+### 18.6 Lanes and files
+
+| Lane | Owns |
+|---|---|
+| rows | `control.py`, `fleet.py`, `app.py` (the spend index, the Open folder and Settings handlers), in `themes/__init__.py` only the new `ThemeActions` fields, their tests, the tests that pin `SessionLine`, `SessionSpend` or `SessionRow` |
+| worktrees | `worktrees.py`, `worktrees_job.py`, `worktrees_trash.py`, their tests |
+| codex | `tools/agent_memory_gate.py`, its tests |
+| cli | `bswap_cli.py`, `room.py`, their tests |
+| view | `themes/belkins.py`, the view functions of `themes/__init__.py`, their tests |
+
+Closed without a build: unticking every Codex account keeps its controls while the registry file exists, and the
+README now says so (v1.5.0); the code was right and the text was not.
+
+### 18.7 As built, and what two reviews changed (5 December 2026)
+
+Five lanes built 18.1 to 18.5 and merged with one conflict (two lanes each added an attribute to the worktrees
+engine). The join, a five-dimension review and a second read by a model of another family then changed the
+following. Where this section and 18.1 to 18.5 differ, this section is what the code does.
+
+**The facts of a session row (18.1).** Growth is told as what was measured, a rate: `SessionLine.growth` is bytes a
+minute (the engine's own rate), the fact reads `600 MB, +10 MB a minute`, and the JSON key is `growth_per_min`. The
+first build multiplied the rate by five minutes and printed the product as bytes grown. The fact labels are `Process
+ID`, `Running for`, `Model`, `Context`, `Memory`, `Largest children`, `Tokens today`, `Spend today`, `Workflow runs`
+and `Copied from`. `top_model` and `workflow_usd` are made in `AttributionStore.session_index`; `SessionSpend` and
+`SessionLine` also carry `workflow_unpriced` (new LAST fields), and a workflow cost with run tokens that have no
+price ends in a plus (`2 · $3.75+`), as the row's own spend does. The field Claude Code writes for a copied session
+is `forkedFrom`, on the records the copy carries over, so the parent is read from the transcript's first 32 KiB, once
+per file; on the build Mac one of five copied transcripts has its first such record past that bound and shows no
+parent. An empty answer is kept only once the head is whole, so a young transcript is read again. The older test
+that held every read of a transcript to a 16 KiB tail now holds each reader on its own: the stop detection to 16
+KiB, the fleet pass to tails of 16 KiB and one head read of 32 KiB. The heading keeps `Sessions · N` as its title
+and puts the average and the largest on a caption line when the row is too narrow. The compressed share of a
+session and a tool is not built (19.6).
+
+**Open folder (18.1).** The click carries the drawn row's session id with its process id and start, and the worker
+reveals a folder only when the registry row for that process has the same session id and the same start. A drawn
+row with no session id reveals nothing. The first build matched on process id and start alone, and a process that
+had become another session could show that session's folder under the first one's name. A refusal reads `Could not
+show the folder of <name>: ...` with one of four endings (the session has ended; its process is another session now;
+its folder is not known; the sessions could not be read again) and leaves the menu as stop notes do.
+
+**The Machine rows (18.1).** The swap's growth and the compressor's size come from the one shared view
+(`themes.capacity_view`). Two lanes had each added them, and the native menus drew the growth twice on the Swap line
+and two Compressor lines; the second copy is removed. A native title holds about 270 pt, so a row whose figure does
+not fit continues on a second line: after its last ` · `, else at a space that never parts a number from its unit.
+A Machine row's label is never shortened, and both lines carry the whole figure in their tooltip. The Compressor row
+is drawn only when its size was read.
+
+**Worktrees (18.2).** `.ccd-trash` folders are looked for in each main checkout, in its `.claude/worktrees` and
+`.worktrees` folders, and beside every registered worktree. A folder there that git still registers as a worktree
+(one put there by `git worktree move`) is an ordinary row, judged and named as every row is, and is left out of the
+moved-aside line: the first build counted it in both and its name was drawn. A moved-aside folder whose contents
+could not be listed stays in the count, adds no size and makes the line partial; with none measured the size is
+unknown, never `0 MB`. The same holds for a row: a finished size walk that met a listing it could not read gives no
+size. The finished figures of the moved-aside folders are kept in `worktree_sizes.json` beside the rows', as
+`aside:<mark>` records (a hash of the folder's device, inode and modification time, no name and no path), so a
+restart does not walk them again. The line says `at least` always on the command line and only while partial in the
+panel. `Worktree.created` (a new LAST field) is the time the worktree's own git folder was made. One folder's Move
+carries the stamp of the row that was drawn (`TrashAsk.expect_created`, `worktrees_trash.trash(...,
+expect_created=)`), and the move is refused as `changed` when the folder now registered under that token was made at
+another time or either time cannot be read: a folder made in place of the drawn one had passed every fresh check. A
+move of a group carries no stamp and keeps its own rule. While the read is partial the disk card says `Nothing can
+go so far: ...`; the reasons are drawn as `words (n)`, the commonest first and each in its shortest words, with `and
+N more` counting folders.
+
+**Settings (18.2).** The worktree folder, the Capacity switch and the two notice switches are one row of four
+segments on the Engine page. `worktree_root` is stored exactly as the picker gave it and read exactly as stored: no
+strip and no normalising, since a folder's name may end in a space and a strip would walk its sibling. One form is
+still expanded, a value written by hand that starts with `~`, which 1.5.0 took as the home folder. The settings
+toggle takes only keys that `settings.json` keeps.
+
+**Codex waits for memory (18.3).** Codex 0.173 does have a tool that starts agents (`spawn_agent`), so the gate
+holds `Bash` and `spawn_agent` (matcher `Bash|spawn_agent`) and is silent for every other tool. A cooldown file is
+named by a hash of the session id, and a Codex log line adds `"client": "codex"`. No read of the answer starts once
+the bound has passed, for either client, and a Codex wait that reached its bound cools whatever its last read said:
+the first build read once more after the bound and let that read decide the cooldown. For Claude Code this changes
+one case: a Mac that frees during the last re-read before the bound now reads `still full after N s`.
+
+**`bswap room --for` (18.3).** `room.json`'s queue object is `{running, waiting, free}`. `null` means the queue is
+not installed or is switched off; a queue that is on and was not read has every count `null`. `free` is the number
+of free slots over the lanes, and is `null` on every Mac today because the queue's folders do not say a lane's size.
+So `heavy` answers: no queue, the session's answer; not read, unknown (`heavy_unread`); a check waiting, no
+(`heavy_full`); checks running and the size not known, unknown (`heavy_unsized`); idle, the session's answer. The
+first build said yes from a queue nobody had read. `room`'s join of the two halves is tested against the control
+room's own for all sixteen pairs.
+
+**The command line (18.4).** The launch record is not kept: nothing read it, and two launches at once lost one. A
+session is a row once its registry record exists, and that record names its profile. `bswap doctor` names the
+SwiftBar plugin's own file and says to remove it from SwiftBar's plugin folder; its JSON holds `swiftbar_plugin:
+{installed, file}` and no path. `bswap handoff` takes the session's own note from the git folder, then its own note
+from the home handoff folder, then the newest note in the git folder whose name carries no session id; a note named
+for another session is never taken, and a note with no id is called out before the question when more than one live
+session shares the checkout. A relative `--note` is made absolute once, so the preview and the successor read the
+same file. A matched session whose folder is gone is refused and nothing is started; the successor never starts in
+the caller's folder instead. `bswap capacity` carries yes, tight and no from a fresh `room.json`. After `bswap shim
+on|off` the panel reads the ownership probe again and publishes when its answer changed, so the Shim switch is right
+on the next publish, not up to five minutes later. The Capacity screen of the TUI refreshes every 10 s. The tested
+range of claude-swap now ends at 1.4.
+
+**Not taken, with the reason.** A session name that is itself a path can still reach the reveal's log line and a
+copied session's `parent`: built in wave 7 (`control.safe_name`, 19.6). The Settings label of the worktree folder
+collapses spaces in the name it shows; the stored value does not. The gate's first read, which decides whether to
+hold at all, is outside the bound by design, and the hook's own 120 s limit leaves room for it. The `/handoff` skill
+still names its git-folder note by time alone; the reader already prefers a note named for the session.
+
+**Checked.** Suite 116 modules / 2,283 tests and the CI mirror 116 / 2,275, 0 failed, on a frozen copy of 45ad551. 271 planted
+bugs, each caught by its own test's assertion: 153 in the lanes, 17 at the join, 90 in the fix round and 11 after it.
+The first whole-suite run of the wave found one older test red since the build (the tooltip test of the control
+room's cells, which lacked the line of 18.1): the join had run a picked list of 48 modules, and a join now runs
+every module. The Codex entry point was tested with payloads of the shape Codex 0.173's hooks send; it has not run
+under a live Codex turn, and the panel installs no entry in `~/.codex/hooks.json`.
+
+**After the install: 17.3 corrected.** The live log showed the answer turning to unknown (`quota_stale`) 15 times in
+the 66 minutes after wave 5 was installed, and never before that day. 17.3 called the default login's usage old after
+three of the panel's own one-minute passes, but the panel triggers no usage read: the account runtime reads about
+every five minutes, so a figure is up to six minutes old in ordinary running. The quota half is now old past three
+refresh intervals and past `QUOTA_STALE_FLOOR_SECONDS` (fifteen minutes: three of the runtime's periods, and the
+floor its own menu uses). The same floor decides whether a stopped session's account was read, which had used the
+menu's five-minute mark and would have turned such an item from can go on to blocked and back. Five planted bugs
+fail the two tests.
+
+## 19. Wave 7: what the helpers cost, what tuning would help, live Codex sessions, and the panel's own cost (5 December 2026)
+
+The last wave of the owner's list. It measures three things nothing measured yet (the MCP servers every session
+starts, the habits the CTO's write-up names, the containers inside the VM), shows live Codex sessions that can be
+proven, lowers the panel's own cost, and closes the privacy and bookkeeping items. Six lanes on disjoint files
+(19.8). Words are made in the model and travel with the data, and one lane measures the real words in the real view.
+
+### 19.1 What each session's MCP servers cost: `cc_usage_widget/mcp.py`
+
+A new engine module (standard library only, pure). Built on the worker after a Capacity pass and published as
+`UiSnapshot.mcp`, a new LAST field.
+
+* The engine's pass keeps, for each session, every direct child of its root as `SessionLoad.kids`: `(label,
+  footprint, started_after, has_tty)`, the footprint with the child's own subtree, in the pass it already makes.
+* An MCP server here is a direct child process of a live Claude Code session root that is not a shell, not a
+  Claude Code process and not a helper the engine already names (`caffeinate`), and that either carries `mcp` in its
+  own label (`capacity.label_for`) or runs for the whole life of the session with no terminal (started within 30 s
+  of the root, still there). The label is the only name kept: never an argv, a path or an environment value, and
+  no file of Claude Code's own configuration is read (it holds commands and secrets).
+* `McpKind(label, sessions, procs, footprint, called_sessions, calls, text, tip)`: one line per label. `sessions` is
+  how many live sessions run one, `footprint` the memory of those processes with their own children, `calls` how
+  many tool calls today's transcripts hold for a server of that name and `called_sessions` in how many of those
+  sessions, both `None` when the label cannot be tied to a tool-name prefix or the spend store is off. `text` is the
+  line as drawn (`server.py · 10 sessions · 422 MB · called in 2 today`), `tip` one sentence.
+* `McpCost(built_at, kinds, footprint, sessions, sentence, schema)` with `MCP_SCHEMA = "bswap.mcp/1"`. `sentence` is
+  the one line a surface draws (`MCP servers: 12 in 10 sessions hold 453 MB`), `""` when none runs.
+* Tool calls are counted where the spend index is already built, from the names of tool-use blocks only
+  (`mcp__<server>__<tool>`): the server part is kept as a count per session and day, nothing else of the block is
+  read or stored. A label is tied to a server when the server's name is in the label, folded to lower case; a kind
+  that cannot be tied says so in its tip and gives no call figure.
+* `mcp.build(capacity, sessions, calls, *, now)`, `mcp.to_json(cost)`. A doctor finding, not an alarm: when a kind
+  runs in three or more sessions and was called in fewer than half of them today, `bswap doctor` says how much
+  memory that kind holds and that it can be switched off per project in Claude Code's own settings. No action is
+  offered: the panel never edits Claude Code's configuration.
+
+### 19.2 Which tuning would help this Mac: `cc_usage_widget/tuning.py`
+
+The CTO's write-up names three habits that fill a Mac: test runners that fork a worker per core, full typechecks
+run again and again, and heavy runs that go around the queue. This module measures them, read-only, and says
+whether a change helped. Standard library only.
+
+* Evidence comes from two places the panel already reads: the Capacity pass, which now also gives
+  `CapacitySnapshot.dev_counts` (`(label, count, footprint)` over this user's developer-tool processes, labels
+  only), and the heavy-check queue's own record of runs (read-only, as `heavy_queue.py` reads the queue today; the
+  queue's folder is never written).
+* Counters per local day, kept in `tuning.json` in the data folder (mode 0600, 35 days, counts and sums only:
+  no name, no path, no label of a package): the largest number of test workers seen at once and their memory, how
+  many typecheck runs started and how many overlapped another, how many heavy processes ran outside the queue while
+  the queue was on, and the queue's own totals (runs, waits, the longest wait).
+* `TuningDay` and `TuningReport(days, findings, schema)` with `TUNING_SCHEMA = "bswap.tuning/1"`. A finding is
+  `(key, text, tip)`, `key` one of `forked_workers`, `repeated_typechecks`, `queue_bypass`; it is made only from
+  counters of at least three days and says its numbers (`Test workers: up to 8 at once, 9.6 GB (seen on 4 of 7
+  days)`). `tuning.compare(before, after)` gives the same counters for two spans, so a change can be read as
+  before and after; nothing is called an improvement unless the later span has at least three days.
+* Nothing here changes a repository or a setting. The words name what was measured, never what to edit.
+
+### 19.3 The containers inside the VM, on demand: `cc_usage_widget/containers.py`
+
+* The Memory page's container row gains a submenu that is filled only when the person opens the page: one bounded
+  call of the container tool's own command line (`docker stats --no-stream` with a format of name, memory use and
+  memory limit; argv list, absolute path found once, 4 s limit, never a shell), run on the worker, at most once a
+  minute, never while Capacity is critical.
+* `ContainerRead(read_at, ok, rows, vm_bytes, used_bytes, advice, note)`, each row `(name, bytes, limit)`. A name is a
+  container's own name as its tool prints it: shown in the submenu only, never logged, never in `room.json`.
+  `advice` is one sentence when the containers use less than half of what the VM holds (`The VM holds 4.5 GB and
+  its containers use 1.1 GB: its memory limit can be lowered in the app's own settings`), else `""`. The panel
+  never changes the VM (16.4 stands). When the command is missing, fails or times out: `ok` false and a note, and
+  the row says the containers could not be listed.
+* `ThemeActions.containers_read()` asks the worker for a read; `ThemeActions.app_open(offer)` opens the container
+  app by its bundle id through the opener seam that Restart already uses.
+
+### 19.4 Live Codex sessions that can be proven: `cc_usage_widget/codex_sessions.py`
+
+13.9 left single Codex sessions out because nothing tied a process to an account and a thread. A join that can be
+proven does: the process's own open files.
+
+* For each Codex command-line process of this user (the roots `capacity` already recognises), read with libproc,
+  read-only: its start, its folder, its `CODEX_HOME` (the one environment value this module reads, as Capacity reads
+  one) and the paths of its open files. A session is proven when exactly one open file is a rollout file under that
+  `CODEX_HOME`'s sessions folder; its thread id is that file's own id.
+* `procs.open_paths(pid) -> tuple[str, ...] | None` (`None` when the list cannot be read) is the one new read.
+* `CodexSession(pid, start_us, place, account, thread, footprint, running_for, text, tip)`: `place` by
+  `capacity.place_for`, `account` the alias the panel's Codex registry gives that `CODEX_HOME` (`""` for the default
+  home when the registry does not name it), `thread` the first eight characters of the thread id. No path, no
+  title of the thread, no prompt. A process that cannot be proven is not a row: it stays in the count of the vendor
+  line, which says how many of its processes are proven sessions.
+* `VendorLine` gains `rows`, a new LAST field: the proven sessions, drawn as the vendor line's submenu. No action
+  is offered on a Codex row in this wave.
+
+### 19.5 The panel's own cost
+
+* The Belkins widget builds the blocks of the visible tab only; the others are built when shown. A hidden tab's
+  count in the bar (`Mac 3`) still comes from the snapshot, not from built blocks.
+* The 2 s title-fit gate is stamped before the early returns of the icon-only and compact paths, so those paths
+  measure at most once in 2 s as the others do.
+* `_SEEN_FAILURES` and `_DRAW_ERRORS` hold at most 256 entries each, the oldest dropped.
+* The rebuild's remaining allocations (99 blocks per 200 rebuilds, measured on 5 December) are found with the
+  probe in `.research/probes` and removed where they are the panel's own.
+* Names nothing writes or sends are deleted (`SessionLoad.waiting_minutes`, `_CMD_REFRESH_CAPACITY`).
+* The 15-minute load and the performance and efficiency core counts reach `Machine`, the Machine rows and
+  `bswap capacity`.
+* `bswap doctor` compares the panel's footprint with a budget (`capacity_self_budget_mb`, default 150) and says so
+  in one line; a test fails when 200 rebuilds of the whole menu leave more than 64 KB behind.
+
+### 19.6 Privacy and bookkeeping
+
+* A session's name comes from Claude Code and can be anything, a path included. `control.safe_name(name, place)`
+  is the one reader: a name that holds a path separator or starts with `~` is replaced by the session's place; every
+  surface, tooltip and JSON takes the name through it.
+* `SPEC.md` and `SPEC-CODEX.md` exist at the root and under `docs/`: a test fails when the two copies differ.
+* The per-row compressed share (18.1's last sentence) is not built: the engine reads no compressed figure per
+  process, and reading one would cost a `top` pass each interval. The Machine rows carry the compressor instead.
+
+### 19.7 Drawn, and the command line
+
+* Memory page: the MCP sentence with its kinds as a submenu; the container row's submenu (containers, the advice,
+  `Open` the app); the tuning findings as one line each under `Ways to free memory here`, only when there are any.
+  Sessions page: the vendor line's submenu of proven Codex sessions. Machine rows: load over 15 minutes and the
+  cores. All inside 760 pt with the fold order that exists.
+* `bswap capacity mcp [--json]`, `bswap capacity tuning [--json] [--compare DAYS]`, `bswap capacity containers
+  [--json]`, the doctor's MCP finding and budget line, and `bswap capacity --json` gains `mcp` after `vendors`.
+
+### 19.8 Lanes and files
+
+| Lane | Owns |
+|---|---|
+| mcp | `capacity.py`, new `mcp.py`, the tool-call counter in `attribution.py`, their tests |
+| measure | new `tuning.py` and `containers.py`, `heavy_queue.py`, their tests |
+| codexrows | new `codex_sessions.py`, `procs.py`, `vendors.py`, `codex_accounts.py` (read helpers only), their tests |
+| app | `app.py`, `card_base.py`, `control.py`, `needs.py`, `contracts.py`, in `themes/belkins.py` only `build()` and the tab assembly, in `themes/__init__.py` only the new `ThemeActions` fields, their tests |
+| cli | `bswap_cli.py`, the tests of the two SPEC copies, its tests |
+| view | `themes/belkins.py` (the Mac tab's pages), the view functions of `themes/__init__.py`, their tests |
+
+### 19.9 As built, and what the join, two reviews and the live checks changed (6 December 2026)
+
+Six lanes built 19.1 to 19.7, each against stand-ins of the others, and merged with two conflicts (both in the one
+list of engine modules a test imports bare). What stand-ins hide came out at the join, so three more lanes finished
+it; then a five-dimension review, a second read by a model of another family and runs against this Mac's live
+processes changed more, in four lanes. Where this section and 19.1 to 19.8 differ, this section is what the code
+does.
+
+**What the MCP servers cost (19.1).** The rule has no `no terminal` condition: every stdio server shares its
+session's terminal (measured on ten sessions), so with it no server was found at all. The helpers left out are
+`caffeinate`, `git` and `rg`. A kind is tied to its calls only when a server's name is a whole word of its label,
+and most local servers run under a runtime's label (`Python server.py`), so most kinds have no call figure and
+their line says only what was measured. The figure that needs no tie is per session: `McpCost.idle_sessions` and
+`idle_footprint` (new LAST fields), how many of the sessions that run servers made no MCP call since yesterday and
+what their servers hold. The window is two days, today and yesterday (`AttributionStore.mcp_calls_recent`), and the
+figure is unknown until both were counted whole: for two days after an upgrade, a rebuild or the off switch. With
+one calendar day, five minutes past midnight every session read as idle. The words say `since yesterday`. The
+doctor's finding speaks when at least three sessions run servers and at least half of them are idle, else for a tied
+kind as 19.1 says. The counter takes the names of tool-use blocks only (`mcp__<server>__<tool>`), whether or not the
+record carries a usage object, counts a subagent's calls toward its parent session, and keeps a server part only
+when it is 1 to 64 letters, digits, dots, underscores and hyphens: any other is not counted and not stored. `McpKind`
+and `CodexSession` carry `names` and `figure` (new LAST fields; `text` is the two joined), so a submenu row too wide
+loses part of its names and keeps its figure. A subtree's footprint is known only when every member that still runs
+was read, another user's included, and the walk did not pass 4,096 members. On the build Mac: `MCP servers: 11 in 10
+sessions hold 627 MB`.
+
+**Which tuning would help (19.2).** `label_for` reads the title vitest gives its own processes (`node (vitest)` is
+`node vitest`, `node (vitest N)` is `node vitest worker`), and `tsgo` is a developer tool, so the write-up's two
+main cases are counted. The floors are four workers at once and three overlapping typecheck starts; a finding needs
+three measured days, each date counted once. Of the starts in one rise, the first of a rise from zero overlaps
+nothing. The measuring readers take the monitor's newest answered sample (`CapacityMonitor.latest()`): `refresh`
+hands back the previous object while nothing a person can see changed, which had dropped fresh counts for up to a
+minute. `tuning.load` gives `None` for a file that is there and could not be read as its own (unreadable, not JSON,
+another shape, over 256 KB) and `()` only when there is no file; while unread nothing is saved over it
+(`TuningUnread`), and once it reads the two are merged. The queue's record of runs is read in pieces of 256 KB, a
+line is parsed only when its day can fall in the window, the rotated file is not opened when it is older than the
+window, and a record without a numeric wait and run time is not counted. Measured on a synthetic pair of full
+files: 356 ms and 15.8 MB before, 21 ms and 1.1 MB after. `bswap capacity tuning --compare` takes 1 to 35 days and
+uses the model's own words (`better`, `worse`, `no change`, `too few days`); counters that could not be read are
+said so, with exit 1. `tuning.json` holds counts and sums only and is not written under the test switch.
+
+**The containers inside the VM (19.3).** They are asked for at three openings of the Memory page: the page chosen,
+the Mac tab shown with that page, and the menu opened with both showing (the status menu's delegate,
+`menuWillOpen:`, set only when the menu has none). Never on a timer: a read can wake a VM that the container app
+had put to sleep. The answer, about a second later, fills the open submenu in place (`Block.live_rows`,
+`app._live_fill_submenus`: the same submenu object, no other item touched), since nothing else of an open menu is
+rebuilt and the first build's answer was seen only after the menu was opened again. The lines are `Containers not
+read yet`, the containers with their memory and limit (`unknown` for one not read), the advice in lines of at most
+56 characters, `read HH:MM`, and `Open <app>`. A failed read's note is one of four sentences of the module's own.
+The advice is given only when the VM figure is one container product's: `ToolGroup.products` (a new LAST field,
+labels only) names the products in the VM group, macOS's own VM service counted for the app responsible for it, and
+`containers.vm_bytes_for` gives a figure only for exactly one of Docker Desktop, OrbStack and Colima or Lima. With
+two products the command line says the VM's size is not known to be this tool's. `app_open` opens only the
+container row's own app, and only while it is listed as running. A container's name is shown in the submenu and in
+the answer of `bswap capacity containers`, the command whose whole purpose is that list; it is in no log line and no
+file. That command reads nothing while its own reading is critical (`The containers are not listed while this Mac's
+memory is critical.`, exit 1); the once-a-minute bound is the panel's alone.
+
+**Live Codex sessions (19.4).** On the build Mac the `codex` command is a script that runs the binary inside the
+ChatGPT app's bundle, the very program the app's own engine runs, so the first build, which looked only outside app
+bundles, proved no session there: found by running the reader against a real `codex exec`. A process is a session of
+its own when it is Capacity's command line (`capacity.codex_work`), or that same binary inside an app's bundle when
+the app did not start it (its parent's executable lies outside the bundle; a parent that cannot be read proves
+nothing). Where a runtime runs a script, the runtime is node, bun, deno or python and the script is Codex's own
+(`codex`, `codex.js`, `codex.mjs`, `codex.cjs`); a word `codex` elsewhere in the arguments proves nothing. After its
+files and memory are read the process is read once more and must still be the one read first. The environment is
+read through `ProcTable.env_lookup`, which tells unread from unset: an environment that was not read is no row,
+never the default home (the kernel gives a platform binary its arguments and no environment, so an answer with no
+variable at all counts as unread). The row shows 13 characters of the thread id (the first 8 are a clock that two
+threads started together share). A session on the default home is named only when the default login's file is not
+newer than the process's start (`codex_accounts.default_login_changed_at`); a session on a home of its own carries
+that home's alias. The kept aliases are dropped by a wake for the Codex accounts or the settings and by the panel's
+own switch of the default login. An age under a minute reads `<1 min`. The worker calls `read_checked`, so a reader
+that fails is one log line by its error's type and not silence. After the fixes a real run was proven on the first
+pass, twice.
+
+**The panel's own cost (19.5).** Only the shown tab is built (`belkins.TabBlocks`; `every_tab` for readers that are
+not the menu), and a tab clicked in the open menu has its items inserted there (`card_base._insert_shown_tabs`).
+`Machine.load15` is `None` when the load was not read. The kinds of core are `Machine.core_kinds`, pairs of the
+Mac's own name and its logical cores, fastest first, empty when the Mac has one kind or did not say: the build Mac
+names its kinds Super and Performance, and the first build's two fields would have printed performance and
+efficiency there. They are in the CPU row's tooltip and in `bswap capacity` (`on 18 cores: 6 Super, 12
+Performance`); there is no Cores row. `capacity_self_budget_mb` is 150 by default and is held to 32 to 8192. A
+footprint over the budget and under the cap is one issue of `bswap doctor`. The 64 KB guard runs its 200 rebuilds
+four ways (the default tab, the Mac tab's Memory page, its Sessions page, and a tab switched to in a menu at every
+rebuild).
+
+**Privacy and bookkeeping (19.6).** A session's name passes `control.safe_name` where the worker keeps the fleet
+rows and where each command of `bswap` gets its rows, so a name that is a path reaches no row, tooltip, sheet, log
+line, notification or JSON on either side; a copied session's parent that is a path reads `another session`. Two
+processes can share one session id (a session resumed in a second terminal while the first is open): the session's
+spend, tokens and model stand on the row whose process started last, and the other row carries the note `shared`
+and says its spend is counted with that one (`SessionLine.spend_with`, JSON `spend_with`). The `/handoff` skill
+names its git-folder note with the session id. A worker under the test switch does no machine read and writes no
+file of this wave, after a test's worker had written a real `tuning.json` into the checkout.
+
+**Seen on the real screen and against live processes.** Two probes popped the panel's real menu up from a throwaway
+process with fixture data, on an unlocked screen idle for a minute. In the first, four tabs were switched from
+inside the tracking loop: the items of each tab built late were inserted (122, 153, 161 and 189 items), were those
+of a build made with that tab shown, sat in the menu's window, and the window took each tab's height. In the
+second, the menu's opening reached the panel's own delegate once and asked for one container read, and a read
+handed to the live fill replaced the container row's submenu in the same object with every other item unchanged.
+A real container read listed two containers in a second, with one product named.
+
+**Not taken, with the reason.** That `label_for` can show a word of the arguments: its rule is the engine's old one
+(a runtime with its script's own file name or sub-command), and code after `-e`, `-c` or `-p` is not read (measured:
+`node -e X` is `node -e`). That the Codex reader walks the process table a second time each pass: measured at 5.5 ms
+a pass over 812 processes, beside the engine's own 6.5 ms. The VM's size from the container tool's limit column: a
+container can carry a limit of its own. Not seen: the live fill while the submenu itself is open under the mouse. A
+tuning finding needs three days of counters and the idle MCP figure two whole days, so neither has been drawn from
+real data yet.
+
+**Checked.** Suite 123 modules / 2,464 tests and the CI mirror 123 / 2,456, 0 failed, on a frozen copy of 8a4bc18, which
+left no file behind in its tree. 373 planted bugs, each caught by its own test's assertion: 142 in the six lanes,
+99 in the join's lanes, 120 in the fix round and 12 by the integrator (4 at the join, 5 for the command line inside
+an app's bundle, 3 for the kept aliases). The panel installs no entry for Codex in `~/.codex/hooks.json`.

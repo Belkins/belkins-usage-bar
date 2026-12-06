@@ -74,6 +74,7 @@ os.environ.update({
 })
 
 from cc_usage_widget import bswap_cli, worktrees, worktrees_trash  # noqa: E402
+from cc_usage_widget import capacity as capacity_mod  # noqa: E402
 from cc_usage_widget.procs import StaticTable  # noqa: E402
 from cc_usage_widget.worktrees import WorktreeEngine, token_for  # noqa: E402
 
@@ -120,10 +121,15 @@ def _plain(text: str) -> str:
 
 
 class _Table(StaticTable):
-    """A process table of invented pids; this process's own folder is readable."""
+    """A process table of invented pids; this process's own folder is readable. With *session*
+    ``(folder, start)``, a Claude Code process works there, started then."""
 
-    def __init__(self) -> None:
-        super().__init__({os.getpid(): {"cwd": "/", "start_us": 1}})
+    def __init__(self, session: tuple[str, float] | None = None) -> None:
+        procs: dict[int, dict[str, Any]] = {os.getpid(): {"cwd": "/", "start_us": 1}}
+        if session is not None:
+            procs[7000] = {"cwd": session[0], "argv": ("claude",), "path": "/opt/claude/versions/2.1.0",
+                           "start_us": int(session[1] * 1e6)}
+        super().__init__(procs)
 
 
 class _Fixture:
@@ -195,9 +201,12 @@ class _Fixture:
             kw: dict[str, Any] = {}
             if runner is not None:
                 kw["runner"] = runner
-            eng = WorktreeEngine(table=_Table(), clock=_later, codex_root=str(self.codex),
+            # A live session in the main checkout, in the registry and in the process table, that
+            # started after every worktree here was made: SPEC 17.6 keeps none of them for it.
+            session = (str(self.main), time.time())
+            eng = WorktreeEngine(table=_Table(session), clock=_later, codex_root=str(self.codex),
                                  trash_dir=str(self.trash), **kw)
-            eng.discover([str(self.main)], [])
+            eng.discover([session], [])
             return eng
 
         return make
@@ -717,6 +726,33 @@ def test_trash_with_yes_moves_once_and_says_how_to_put_it_back() -> None:
     assert yes_word.rc == 0, yes_word.err
 
 
+def test_trash_hands_the_stamp_it_read_to_the_move() -> None:
+    """SPEC 18.2: the command judges and moves in one call, so the stamp it hands the move is
+    the creation time it read with the verdict it printed. A folder made under the same token
+    while the question waited (git reuses the admin folder for the next worktree of that name)
+    has another time: nothing moves, and the command says it changed."""
+    made: list[Any] = []
+
+    def factory() -> Any:
+        eng = _fx().factory()()
+        made.append(eng)
+        return eng
+
+    def ask(_prompt: str) -> str:
+        made[0].created_of = lambda _token: 1_764_000_999.0  # another folder now holds the token
+        return "y"
+
+    trasher = _Trasher()
+    tok = _fx().tok["done"]
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = bswap_cli._cmd_worktrees(["trash", tok], engine_factory=factory, trasher=trasher, ask=ask,
+                                      is_terminal=lambda: True)
+    assert (rc, trasher.calls) == (1, []), (rc, trasher.calls, _plain(out.getvalue()), _plain(err.getvalue()))
+    text = _plain(out.getvalue() + err.getvalue())
+    assert "another folder made since in its place" in text, text
+
+
 def test_anything_but_a_typed_yes_moves_nothing() -> None:
     """The move happens only after a person typed yes: n, an empty answer, a closed stdin, no
     terminal at all (the folder is not moved and the command says why), and --yes, which this
@@ -776,6 +812,39 @@ def test_a_session_that_opened_while_the_question_waits_keeps_the_folder() -> No
     control = _Trasher()
     assert _run(["trash", tok], trasher=control, ask=lambda _prompt: "y", sessions_now=lambda: []).rc == 0, "the control"
     assert len(control.calls) == 1, control.calls
+
+
+def test_the_command_hands_the_engine_each_sessions_folder_with_its_start() -> None:
+    """SPEC 17.6 reads the session registry beside the process table, and the registry's start
+    says whether a session predates a worktree. ``bswap worktrees`` hands the engine each fleet
+    row's ``cwd`` WITH its ``started_at``, the same pair the panel hands its job."""
+    row = type("Row", (), {})
+    a, b = row(), row()
+    a.cwd, a.started_at = "/work/orbit", 1796500000.0
+    b.cwd, b.started_at = "/work/comet", 0.0
+    saved = bswap_cli._capacity_fleet_rows
+    bswap_cli._capacity_fleet_rows = lambda: (a, b)  # type: ignore[assignment]
+    try:
+        got = bswap_cli._worktrees_session_dirs()  # noqa: SLF001
+    finally:
+        bswap_cli._capacity_fleet_rows = saved  # type: ignore[assignment]
+    assert list(got) == [("/work/orbit", 1796500000.0), ("/work/comet", 0.0)], got
+
+
+def test_a_session_of_the_repository_read_after_the_yes_keeps_a_young_folder() -> None:
+    """The finding's case at the command line: no process works in the folder and the verdict
+    before the question offers it; the sessions read again after the yes list one in the main
+    checkout that started before the folder was made. The move's verdict keeps it, with the
+    session rule's reason, and the trasher is never called."""
+    fx = _fx()
+    tok = fx.tok["done"]
+    trasher = _Trasher()
+    res = _run(["trash", tok], trasher=trasher, ask=lambda _prompt: "y",
+               sessions_now=lambda: [(str(fx.main), 1000.0)])
+    assert "all ten rules held" in res.out, "the folder was not offered before the question"
+    assert (res.rc, trasher.calls) == (1, []), (res.rc, trasher.calls)
+    assert "made in a live session of this repository" in res.err, res.err
+    assert fx.wt["done"].is_dir() and _REAL_REACHED == [], _REAL_REACHED
 
 
 def test_work_added_while_the_question_waits_keeps_the_folder() -> None:
@@ -1022,10 +1091,12 @@ def test_the_root_follows_the_settings_own_rule() -> None:
     """`worktree_root` is walked four levels deep, so the command takes it by the setting's
     own rule (contracts.normalize_worktree_root) and keeps no second, weaker copy: a value
     with a line break or a NUL, or one past 1,024 characters, the old copy walked; the rule
-    walks nothing for it. A good value is normalised as the rule does."""
+    walks nothing for it. A good value is read exactly as it was stored: a folder's name may
+    end in a space, and a strip would walk its sibling."""
     for bad in ("/work/orbit\n/work/lumen", "/work/or\x00bit", "/work/" + "o" * 1100, "work/orbit", 7):
         assert bswap_cli._worktrees_root({"worktree_root": bad}) == "", repr(bad)[:40]
-    assert bswap_cli._worktrees_root({"worktree_root": " /work//orbit/./x/.. "}) == "/work/orbit"
+    assert bswap_cli._worktrees_root({"worktree_root": " /work/orbit"}) == "", "a leading space is no absolute path"
+    assert bswap_cli._worktrees_root({"worktree_root": "/work//orbit/./x/.. "}) == "/work//orbit/./x/.. "
     assert bswap_cli._worktrees_root({}) == ""
 
 
@@ -1054,13 +1125,13 @@ def test_the_command_is_registered_everywhere_the_others_are() -> None:
     with contextlib.redirect_stdout(help_out):
         bswap_cli._cmd_help()
     grouped = _plain(help_out.getvalue())
-    for line in ("bswap worktrees [--json] [--wait SECONDS] [--all]", "bswap worktrees why <token>",
-                 "bswap worktrees trash <token>"):
+    for line in ("bswap worktrees [--json] [--wait SECONDS] [--all] [--group safe|yours|local|work|kept]",
+                 "bswap worktrees why <token>", "bswap worktrees trash <token>"):
         assert line in grouped, line
     for shell in ("zsh", "bash", "fish"):
         script = bswap_cli._render_completions(shell)
         assert re.search(r"(?<![\w-])worktrees(?![\w-])", script.split("\n", 12)[-1] if shell == "zsh" else script), shell
-        for word in ("why", "trash", "--json", "--wait", "--all"):
+        for word in ("why", "trash", "--json", "--wait", "--all", "--group"):
             assert re.search(rf"worktrees\b.*(?<![\w-]){re.escape(word)}(?![\w-])", script), (shell, word)
         assert not re.search(r"worktrees\b.*--yes", script), (shell, "trash has no --yes")
 
@@ -1068,6 +1139,125 @@ def test_the_command_is_registered_everywhere_the_others_are() -> None:
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Wave 6 (SPEC 18.2 and 18.4): --group, the measured size in why, the moved-aside line
+# ---------------------------------------------------------------------------
+
+
+def test_group_filters_the_rows_and_every_count() -> None:
+    """`--group safe` answers "what would the safe group move": a count or a row from another
+    group would make it look bigger or hide what it holds. The JSON's total, counts and rows and
+    the text's header all come from the group's rows only; `kept` is the rows with no group."""
+    res = _run(["--wait", "60", "--json", "--group", "safe"])
+    assert res.rc == 0, res.err
+    doc = json.loads(res.out)
+    assert doc["total"] == 2 and sum(doc["counts"].values()) == 2, (doc["total"], doc["counts"])
+    assert sorted(r["name"] for r in doc["rows"]) == ["ahead", "done"], doc["rows"]
+    assert {r["tier"] for r in doc["rows"]} == {"safe"}, doc["rows"]
+    text = _run(["--wait", "60", "--group=work"])
+    assert text.rc == 0 and "2 worktrees in 1 repository" in text.out, text.out
+    assert "Only the group work: holding work only that folder has." in text.out, text.out
+    assert "orbit / dirty" in text.out and "orbit / detached" in text.out and "orbit / done" not in text.out, text.out
+    kept = json.loads(_run(["--wait", "60", "--json", "--group", "kept"]).out)
+    assert [r["name"] for r in kept["rows"]] == ["locked"] and kept["total"] == 1, kept["rows"]
+    bad = _run(["--group", "everything"])
+    assert bad.rc == 2 and "`--group` takes one of safe, yours, local, work, kept" in bad.err, bad.err
+
+
+def test_why_prints_a_measured_size_beside_the_walks_and_unknown_when_not_measured() -> None:
+    """The menu keeps only an "at least" figure; why measures the one folder now. A measure that
+    did not finish says "not measured", never a zero, and the folder's path goes only to `du`."""
+    token = _fx().tok["done"]
+    seen: list[str] = []
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = bswap_cli._cmd_worktrees_why([token], engine_factory=_fx().factory(),
+                                          measure=lambda path: (seen.append(path), 3 * 1024**3)[1])
+    text = _plain(out.getvalue())
+    assert rc == 0, err.getvalue()
+    assert "Size: measured 3.0 GB now · not walked yet" in text, text
+    assert seen == [str(_fx().wt["done"])], seen
+    assert str(_fx().wt["done"]) not in text, "the folder's path was printed"
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        bswap_cli._cmd_worktrees_why([token], engine_factory=_fx().factory(), measure=lambda _p: None)
+    assert "Size: not measured · not walked yet" in _plain(out.getvalue()), out.getvalue()
+
+
+def test_the_measure_is_one_du_on_an_argv_list_bounded_at_ten_seconds() -> None:
+    """A folder name must never be read as a command, and a huge folder must not hold the command:
+    one `du -sk <folder>` argv list with a 10 s bound; a timeout or a failure is not measured."""
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    hostile = "/work/orbit; $(touch x)"
+
+    def fake_run(argv: Any, **kw: Any) -> Any:
+        calls.append((argv, kw))
+        return SimpleNamespace(returncode=0, stdout="2048\t/work/orbit\n", stderr="")
+
+    saved = subprocess.run
+    try:
+        subprocess.run = fake_run  # type: ignore[assignment]
+        assert bswap_cli._wt_measure_du(hostile) == 2048 * 1024
+        assert calls == [(["du", "-sk", hostile],
+                          {"capture_output": True, "text": True, "timeout": 10.0, "check": False})], calls
+
+        def slow(argv: Any, **kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+
+        subprocess.run = slow  # type: ignore[assignment]
+        assert bswap_cli._wt_measure_du("/work/orbit") is None
+        subprocess.run = lambda argv, **kw: SimpleNamespace(returncode=1, stdout="", stderr="no")  # type: ignore[assignment]
+        assert bswap_cli._wt_measure_du("/work/orbit") is None
+        subprocess.run = lambda argv, **kw: SimpleNamespace(returncode=0, stdout="du: odd\n", stderr="")  # type: ignore[assignment]
+        assert bswap_cli._wt_measure_du("/work/orbit") is None
+    finally:
+        subprocess.run = saved  # type: ignore[assignment]
+
+
+def test_the_moved_aside_line_counts_and_sizes_and_names_nothing() -> None:
+    """Folders an earlier tool moved to `.ccd-trash` still hold disk: one line says how many and
+    at least how much. A size not read is said so; none found prints nothing."""
+    aside = SimpleNamespace(count=3, size_min=1288490188, partial=False)
+    assert bswap_cli._wt_aside_line(SimpleNamespace(aside=aside)) == "Moved aside earlier: 3 folders, at least 1.2 GB"
+    partial = SimpleNamespace(count=1, size_min=1024 * 1024, partial=True)
+    assert bswap_cli._wt_aside_line(SimpleNamespace(aside=partial)) == "Moved aside earlier: 1 folder, at least 1 MB (partial)"
+    unread = SimpleNamespace(count=2, size_min=None, partial=False)
+    assert bswap_cli._wt_aside_line(SimpleNamespace(aside=unread)) == "Moved aside earlier: 2 folders, size not read"
+    assert bswap_cli._wt_aside_line(SimpleNamespace(aside=None)) is None
+    assert bswap_cli._wt_aside_line(SimpleNamespace()) is None
+    snap = SimpleNamespace(items=(), sources=("sessions",), partial=False, repos=1, repos_holding=0, sizes_left=0,
+                           aside=aside)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        bswap_cli._print_worktrees_view(snap)
+    assert "Moved aside earlier: 3 folders, at least 1.2 GB. Nothing here offers to delete them." in _plain(out.getvalue())
+
+
+def test_a_real_engine_snapshot_prints_its_moved_aside_line() -> None:
+    """The worktrees lane's own WorktreeSnapshot.aside, read by a real engine from a throwaway
+    repository with one folder an earlier tool moved aside (as test_worktrees_aside makes it),
+    reaches `bswap worktrees` through the command's engine seam: one line, counted and sized from
+    the real fields, and the moved folder's own name is never printed."""
+    import test_worktrees_aside as wa
+
+    repo = wa._Repo()
+    try:
+        repo.add("lane-a")
+        wa._moved_worktree(repo.trees / ".ccd-trash-a1", files=3)
+        eng = repo.engine()
+        wa._walk_all(eng)
+        res = _run(["--wait", "60"], engine_factory=lambda: eng)
+        assert res.rc == 0, res.err
+        aside = eng.read_slice(1000.0).aside
+        assert aside is not None and aside.count == 1 and aside.size_min is not None, aside
+        assert aside.size_min >= 3 * 40_000 and aside.partial is False, aside
+        want = f"Moved aside earlier: 1 folder, at least {capacity_mod.fmt_size(aside.size_min)}. Nothing here offers"
+        assert want in res.out, (want, res.out)
+        assert ".ccd-trash-a1" not in res.out + res.err, res.out
+    finally:
+        shutil.rmtree(repo.top, ignore_errors=True)
 
 
 def _tests() -> list[tuple[str, Any]]:

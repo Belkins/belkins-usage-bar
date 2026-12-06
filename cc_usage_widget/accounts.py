@@ -214,11 +214,14 @@ _TESTED_CLAUDE_SWAP_PREFIX: Final[tuple[str, ...]] = (
     "1.1.",
     "1.2.",
     "1.3.",
+    "1.4.",
+    "1.5.",
 )
 """claude-swap versions this adapter's upstream symbol reach-ins were verified
-against (tests/test_ops.py contract; 0.26.0..1.3.x). A mismatch WARNS (never
-refuses): the failure policy already degrades gracefully, this just makes the
-degradation datable."""
+against (tests/test_ops.py contract; 0.26.0..1.5.x; 1.4.0 checked on 5 December 2026,
+and 1.5.0 on 6 December 2026 with the whole suite in a throwaway environment).
+A mismatch WARNS (never refuses): the failure policy already degrades gracefully, this
+just makes the degradation datable."""
 
 FETCH_FAILING_KIND: Final[str] = "fetch-failing"
 """Sentinel kind (:meth:`SwapAccountSource.sentinel_kinds`) for a slot whose
@@ -1220,6 +1223,46 @@ def _fresh_busy_session_count(
     return count
 
 
+WARM_CONTEXT_FLOOR_TOKENS: Final[int] = 200_000
+"""Context (tokens) at and below which a follower changes nothing about the
+Thinking Guard's hold. 200k is the standard context window; above it a session is
+in long-context work, where a cold cache costs the most. A judgment, not a
+measurement."""
+
+WARM_HOLD_MAX_FACTOR: Final[float] = 2.0
+"""The longest a warm follower can make a hold: twice its base (90 s becomes at
+most 180 s), reached at twice :data:`WARM_CONTEXT_FLOOR_TOKENS` (400k tokens)."""
+
+
+def warm_hold_s(base_s: float, contexts: Iterable[Any]) -> float:
+    """The Thinking Guard's hold made longer by the warmest live follower.
+
+    The rule: ``base × min(2, max(1, warmest / 200,000))``, where *warmest* is the
+    largest known context among *contexts* (:attr:`fleet.SessionRow.context_tokens`
+    of the live interactive followers). Why: a switch of the default login makes
+    every follower's next turn write its whole context to a cold cache on the other
+    account, so the larger that context, the more it is worth waiting for the turn
+    boundary. Three bounds keep the old safety: the hold is never shorter than
+    *base* (the factor floors at 1), at most double (it caps at 2), and an unread
+    context (``None``, a bool, zero or a negative) is no evidence and changes
+    nothing. The busy percentage caps still release a hold at any length."""
+    try:
+        base = float(base_s)
+    except (TypeError, ValueError):
+        return base_s
+    if not math.isfinite(base) or base <= 0.0:
+        return base_s
+    known = [
+        int(value)
+        for value in contexts
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+    ]
+    if not known:
+        return base
+    factor = min(WARM_HOLD_MAX_FACTOR, max(1.0, max(known) / float(WARM_CONTEXT_FLOOR_TOKENS)))
+    return base * factor
+
+
 # ---------------------------------------------------------------------------
 # Session ownership: followers, the account-choice alert, compaction boundary
 # ---------------------------------------------------------------------------
@@ -1236,7 +1279,8 @@ thresholds the plan caches all read this one value."""
 COMPACT_MARKS_FILENAME: Final[str] = ".compact_marks.jsonl"
 """``WIDGET_HOME`` file the ``bswap hooks`` PreCompact / SessionStart(compact)
 hooks append one JSON line to: ``{"ts", "event", "source", "session_id",
-"config_dir"}``. Read here, never written."""
+"config_dir", "slot"}`` (``config_dir`` ``""`` or ``"pinned"``, never a path:
+:func:`_scrub_compact_mark`). Read here, never written."""
 
 COMPACT_ARMED_FILENAME: Final[str] = ".compact_armed.json"
 """``WIDGET_HOME`` file published here (``0o600``, atomic) for the hooks:
@@ -1426,12 +1470,64 @@ def _row_five_hour(row: AccountRow) -> float:
     return 0.0 if _row_window_expired(row, "five_hour") else float(row.five_hour_pct or 0.0)
 
 
+DEFAULT_PROFILE_DIR_SUFFIXES: Final[tuple[str, ...]] = ("/.claude", "/.claude/")
+"""``CLAUDE_CONFIG_DIR`` spellings that name the default profile, after ``~`` or
+the home folder: a session started with ``CLAUDE_CONFIG_DIR=~/.claude`` (or its
+expanded form) follows the default login exactly like one with the variable
+unset or empty (SPEC-CAPACITY 17.8). The ONE rule: :func:`is_default_profile_dir`
+reads it, and :func:`default_profile_sh` writes it into the hook line."""
+
+
+def is_default_profile_dir(value: Any, *, home: str | None = None) -> bool:
+    """Whether a ``CLAUDE_CONFIG_DIR`` value means the default profile.
+
+    Unset (``None``), empty or blank, ``~/.claude``, ``~/.claude/``, and the same
+    two with the home folder written out (*home*, else ``$HOME`` as the hook's
+    shell sees it). Anything else (a ``cswap run`` profile, another folder) is not
+    the default, and is never guessed into it."""
+    text = "" if value is None else str(value)
+    if not text.strip():
+        return True
+    if text in {"~" + suffix for suffix in DEFAULT_PROFILE_DIR_SUFFIXES}:
+        return True
+    root = os.environ.get("HOME", "") if home is None else str(home)
+    return bool(root) and text in {root + suffix for suffix in DEFAULT_PROFILE_DIR_SUFFIXES}
+
+
+def default_profile_sh(var: str) -> str:
+    """POSIX ``sh`` that empties the shell variable *var* when it names the default
+    profile, by :func:`is_default_profile_dir`'s rule (quoted patterns: no tilde or
+    glob expansion; ``$HOME`` only when set). No Python starts in the hook."""
+    tilde = "|".join(f'"~{suffix}"' for suffix in DEFAULT_PROFILE_DIR_SUFFIXES)
+    homes = "|".join(f'"$HOME{suffix}"' for suffix in DEFAULT_PROFILE_DIR_SUFFIXES)
+    return (
+        f'case "${var}" in *[![:space:]]*) ;; *) {var}="" ;; esac; '
+        f'case "${var}" in {tilde}) {var}="" ;; esac; '
+        f'if [ -n "${{HOME:-}}" ]; then case "${var}" in {homes}) {var}="" ;; esac; fi; '
+    )
+
+
+def _scrub_compact_mark(mark: dict[str, Any]) -> dict[str, Any]:
+    """*mark* with no path in it: ``config_dir`` becomes ``""`` (the default profile,
+    by :func:`is_default_profile_dir`) or ``"pinned"`` (anything else), and ``slot``
+    stays only as a string of at most 6 digits, else ``""``. This build's hook lines
+    already write that; a mark an earlier build wrote holds the profile's full path
+    in ``config_dir``, which names the home folder and the account, so it means a
+    pinned session and goes no further than this function."""
+    out = dict(mark)
+    out["config_dir"] = "" if is_default_profile_dir(mark.get("config_dir")) else "pinned"
+    slot = mark.get("slot")
+    out["slot"] = slot if isinstance(slot, str) and slot.isdigit() and slot.isascii() and len(slot) <= 6 else ""
+    return out
+
+
 def _compaction_mark_qualifies(mark: Mapping[str, Any], *, now: float, platform: str) -> bool:
-    """A mark from a default-profile follower (empty ``config_dir``), recent, of the
-    right event for this platform: ``PreCompact`` on macOS (the ~30 s Keychain
-    cache expires while it compacts), ``SessionStart`` with ``source == "compact"``
-    elsewhere."""
-    if str(mark.get("config_dir") or "").strip():
+    """A mark from a default-profile follower (``config_dir`` the default profile
+    by :func:`is_default_profile_dir`: an older hook wrote ``~/.claude`` verbatim),
+    recent, of the right event for this platform: ``PreCompact`` on macOS (the
+    ~30 s Keychain cache expires while it compacts), ``SessionStart`` with
+    ``source == "compact"`` elsewhere."""
+    if not is_default_profile_dir(mark.get("config_dir")):
         return False
     ts = mark.get("ts")
     if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
@@ -4972,6 +5068,18 @@ class SwapAccountSource:
             return count_live_followers(stash[1])
         return 0
 
+    def _follower_contexts(self) -> tuple[Any, ...]:
+        """``context_tokens`` of the live interactive followers in the fleet rows last
+        handed to :meth:`note_fleet_sessions`, zero I/O. ``()`` when none were handed
+        in: the Thinking Guard's hold then stays as it was (:func:`warm_hold_s`)."""
+        from . import fleet
+
+        with self._lock:
+            sessions = tuple(getattr(self, "_fleet_sessions", ()) or ())
+        return tuple(
+            getattr(row, "context_tokens", None) for row in sessions if fleet.is_interactive_follower(row)
+        )
+
     def live_followers_by_owner(self, sessions: Iterable[Any] | None = None) -> dict[int | None, int]:
         """``{owner slot (None = unknown): live follower count}``, zero I/O.
 
@@ -5387,7 +5495,7 @@ class SwapAccountSource:
                 newest_raw = {bytes(raw)}
             elif ts_f == newest:
                 newest_raw.add(bytes(raw))
-            out.append(obj)
+            out.append(_scrub_compact_mark(obj))
         with self._lock:
             self._marks_pos = (ino, consumed_to)
             self._marks_last_ts = newest
@@ -6398,6 +6506,8 @@ class SwapAccountSource:
            (``max(88%, 95% - 2% * busy_count)`` 5h / ``max(88%, 93% - 1.5% * busy_count)`` 7d/Fable)
            and at most :data:`_GUARD_MAX_HOLD_S` (90 s) while any unpinned default-profile Claude
            session is freshly ``busy`` (updated within 5 min), arming a 2 s turn-boundary handoff.
+           Outside a fast burn, the warmest live follower's context makes that hold longer by
+           :func:`warm_hold_s` (never shorter, at most double, an unread context changes nothing).
         """
         import dataclasses
         import os
@@ -6515,7 +6625,10 @@ class SwapAccountSource:
                         )
                     else:
                         busy_7d_cap = max(88.0, 93.0 - 1.5 * busy_count)
-                        max_hold_s = self._GUARD_MAX_HOLD_S
+                        # A warm follower holds longer (never shorter, at most double).
+                        # Not under a fast burn: that hold is shortened on purpose, to
+                        # rotate before the window reaches 100%.
+                        max_hold_s = warm_hold_s(self._GUARD_MAX_HOLD_S, self._follower_contexts())
                     over_normal = fh >= cur_thresh or wk_max >= effective_weekly
                     if fh < busy_5h_cap and wk_max < busy_7d_cap:
                         if over_normal:

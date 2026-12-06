@@ -128,7 +128,12 @@ class _Repo:
         kw.setdefault("codex_root", str(self.codex))
         kw.setdefault("trash_dir", str(self.trash))
         eng = WorktreeEngine(table=table if table is not None else _Table(), **kw)
-        eng.discover([str(self.main)] if sessions is None else list(sessions), list(processes), app_leased=leased)
+        # With no sessions named, the repository is found through a process folder: a registry
+        # session the process table does not show keeps every folder under 24 hours old (SPEC 17.6).
+        if sessions is None:
+            eng.discover([], [str(self.main), *processes], app_leased=leased)
+        else:
+            eng.discover(list(sessions), list(processes), app_leased=leased)
         return eng
 
 
@@ -830,7 +835,9 @@ def test_rule8_sessions_set_after_discovery_refuse_the_next_judge() -> None:
     eng.set_session_dirs([str(fx["wt"]["control"] / "node_modules"), None, ""])
     held = eng.judge(token)
     assert (held.offered, held.refusal) == (False, "in_use"), held
-    eng.set_session_dirs([str(fx["repo"].main)])
+    # Replaced by none: any registry session the stand-in table does not show would keep the
+    # folder by SPEC 17.6, so "replaced, not added to" is read with the list emptied.
+    eng.set_session_dirs([])
     assert eng.judge(token).offered, "replaced, not added to"
 
 
@@ -856,7 +863,7 @@ def test_discovery_finds_every_layout_from_git_files() -> None:
                       "lane é b": "claude_code", "orbit-c": "codex"}, makers
     assert {w.repo for w in snapshot.items} == {"orbit"} and snapshot.repos == 1, snapshot
     assert "orbit" not in makers, "the main checkout is never listed"
-    assert snapshot.sources == ("sessions", "codex"), snapshot.sources
+    assert snapshot.sources == ("processes", "codex"), snapshot.sources
     assert eng.judge(_token(spaced)).offered, eng.judge(_token(spaced)).checks
     alone = repo.engine(sessions=())
     assert {w.name for w in alone.read_slice(100.0).items} == set(makers), "the Codex root leads to the repo"

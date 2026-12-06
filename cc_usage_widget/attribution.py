@@ -50,6 +50,14 @@ canary):
 A workflow's agent labels and phases (``journal.jsonl``) are read only to
 render the dashboard's workflow table and are never written to the cache.
 
+For the MCP servers' cost (SPEC-CAPACITY 19.1) the cache also keeps, per day,
+session and transcript file stem (one of the ids above), how many tool-use
+blocks named ``mcp__<server>__<tool>`` that file holds per **server name** -
+the name a person gave the server in Claude Code, the first part of a tool's
+name, and only when it is 1 to 64 letters, digits, dots, underscores and
+hyphens (a part of any other shape is not counted). Only the block's ``type`` and ``name`` are read: never its input, never
+its result, never the tool part of the name.
+
 Never the prompt, the completion, a tool result, a git branch, a file name
 inside the project, or any other component of the path.
 """
@@ -58,7 +66,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
+import re
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -81,6 +91,7 @@ from .contracts import (
     VENDOR_CLAUDE,
     VENDOR_CODEX,
     WIDGET_HOME,
+    local_day_key,
     parse_day_key,
 )
 
@@ -96,9 +107,11 @@ __all__ = [
     "UNKNOWN_PROJECT",
     "WorkflowPart",
     "WorkflowRun",
+    "MCP_TOOL_PREFIX",
     "attribution_path_for",
     "claude_scope",
     "codex_scope",
+    "mcp_server",
     "read_workflow_journal",
     "session_label",
     "workflow_label",
@@ -451,10 +464,42 @@ class AttributionPass:
 
     adds: tuple[tuple[Attribution, DayRollup], ...] = ()
     retractions: tuple[tuple[Attribution, DayRollup], ...] = ()
+    mcp_adds: tuple[tuple[str, str, DayKey, str, int], ...] = ()
+    """MCP tool calls read this pass as ``(session key, source, day, server, calls)``
+    (SPEC-CAPACITY 19.1). ``source`` is the transcript's own file stem (a session id or an
+    ``agent-<id>``), so a file re-read from byte 0 replaces exactly what it counted before."""
+    mcp_resets: tuple[tuple[str, str], ...] = ()
+    """``(session key, source)`` of every file re-read from byte 0 this pass: its earlier
+    counts go before this pass's are added, the same retract-then-add rule as the tokens."""
 
     @property
     def changed(self) -> bool:
-        return bool(self.adds or self.retractions)
+        return bool(self.adds or self.retractions or self.mcp_adds or self.mcp_resets)
+
+
+MCP_TOOL_PREFIX: Final[str] = "mcp__"
+
+_MCP_SERVER_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]{1,64}")
+"""What a server name may be (X7 of the wave 7 fix round): 1 to 64 letters, digits, dots,
+underscores and hyphens. A tool name comes from a transcript, so its server part can hold
+anything, a path among them; a part of any other shape is not counted and never stored."""
+
+
+def _is_server_name(server: object) -> bool:
+    return isinstance(server, str) and _MCP_SERVER_RE.fullmatch(server) is not None
+
+
+def mcp_server(name: object) -> str | None:
+    """The server part of an MCP tool's name (``mcp__<server>__<tool>`` -> ``<server>``), or
+    ``None`` for any other tool and for a server part that is not a server name
+    (:data:`_MCP_SERVER_RE`). The name is all that is read of a tool-use block: never its
+    input, never its result (SPEC-CAPACITY 19.1)."""
+    if not isinstance(name, str) or not name.startswith(MCP_TOOL_PREFIX):
+        return None
+    server, sep, tool = name[len(MCP_TOOL_PREFIX):].partition("__")
+    if not sep or not tool:
+        return None
+    return server if _is_server_name(server) else None
 
 
 def _fold(
@@ -504,7 +549,7 @@ class AttributionCollector:
     it went into.
     """
 
-    __slots__ = ("_resolver", "_scopes", "_legacy", "_adds", "_retractions")
+    __slots__ = ("_resolver", "_scopes", "_legacy", "_adds", "_retractions", "_mcp_adds", "_mcp_resets")
 
     def __init__(self, resolver: Callable[[str, str | None], Attribution]) -> None:
         self._resolver = resolver
@@ -515,6 +560,10 @@ class AttributionCollector:
         self._legacy: dict[str, Attribution] = {}
         self._adds: dict[Attribution, dict[DayKey, dict[ModelKey, list[int]]]] = {}
         self._retractions: dict[Attribution, dict[DayKey, dict[ModelKey, list[int]]]] = {}
+        # MCP tool calls (SPEC-CAPACITY 19.1): (session key, source) -> day -> server -> calls,
+        # and the (session key, source) pairs re-read from byte 0 this pass.
+        self._mcp_adds: dict[tuple[str, str], dict[DayKey, dict[str, int]]] = {}
+        self._mcp_resets: set[tuple[str, str]] = set()
 
     def scope_for(self, path: str, hint: str | None = None) -> Attribution:
         """The scope of *path*, resolved once and cached.
@@ -637,20 +686,61 @@ class AttributionCollector:
         scope = legacy if legacy is not None else self.scope_for(path, hint)
         _fold(self._retractions, scope, counters)
 
+    def _mcp_key(self, path: str, hint: str | None) -> tuple[str, str]:
+        """``(session key, source)`` of one transcript: its session's key, and the file's own
+        stem (a session id or an ``agent-<id>``, names the store already keeps)."""
+        return self.scope_for(path, hint).session_key, _clean(Path(path).stem)
+
+    def add_mcp(
+        self,
+        path: str,
+        counts: Mapping[DayKey, Mapping[str, int]],
+        *,
+        hint: str | None = None,
+    ) -> None:
+        """Count the MCP tool calls *path* just contributed, per day and server."""
+        if not counts:
+            return
+        bucket = self._mcp_adds.setdefault(self._mcp_key(path, hint), {})
+        for day, servers in counts.items():
+            cell = bucket.setdefault(str(day), {})
+            for server, calls in servers.items():
+                if int(calls) > 0:
+                    cell[str(server)] = cell.get(str(server), 0) + int(calls)
+
+    def reset_mcp(self, path: str, *, hint: str | None = None) -> None:
+        """*path* is being re-read from byte 0: what it counted before goes, in the store and
+        in this pass, before what the new read counts is added."""
+        key = self._mcp_key(path, hint)
+        self._mcp_resets.add(key)
+        self._mcp_adds.pop(key, None)
+
     def forget(self) -> None:
         """Drop everything - the scanner was reset and will re-read from zero."""
         self._scopes.clear()
         self._legacy.clear()
         self._adds.clear()
         self._retractions.clear()
+        self._mcp_adds.clear()
+        self._mcp_resets.clear()
 
     def take(self) -> AttributionPass:
         """Drain the pass. Called exactly once per scan by the owner."""
         result = AttributionPass(
-            adds=_rollups(self._adds), retractions=_rollups(self._retractions)
+            adds=_rollups(self._adds),
+            retractions=_rollups(self._retractions),
+            mcp_adds=tuple(
+                (key[0], key[1], day, server, calls)
+                for key in sorted(self._mcp_adds)
+                for day in sorted(self._mcp_adds[key])
+                for server, calls in sorted(self._mcp_adds[key][day].items())
+            ),
+            mcp_resets=tuple(sorted(self._mcp_resets)),
         )
         self._adds = {}
         self._retractions = {}
+        self._mcp_adds = {}
+        self._mcp_resets = set()
         return result
 
 
@@ -813,6 +903,14 @@ class AttributionStore:
         # still owed under the old scope (``AttributionCollector.remember``)
         # follows it to where the tokens are now. Bounded like session rows.
         self._aliases: dict[str, tuple[DayKey, str, str]] = {}
+        # MCP tool calls (SPEC-CAPACITY 19.1): day -> session key -> source -> server -> calls.
+        # Bounded like the session rows, and counts only: no input, no result, no tool name
+        # beyond its server part.
+        self._mcp: dict[DayKey, dict[str, dict[str, dict[str, int]]]] = {}
+        # The first day the counts cover from its start: set the first time the store is
+        # pruned after it began counting (that day is partial, so the next one), and dropped
+        # by :meth:`clear`, which a rebuild and the off switch both call.
+        self._mcp_from: DayKey | None = None
         self._pruned_today: DayKey | None = None
         self._lock = threading.RLock()
         self._dirty = False
@@ -862,6 +960,12 @@ class AttributionStore:
         sessions = _days_from_json(parsed, "sessions")
         workflows = _days_from_json(parsed, "workflows")
         aliases = _aliases_from_json(parsed)
+        mcp = _mcp_from_json(parsed)
+        mcp_from = parsed.get("mcp_from") if isinstance(parsed, Mapping) else None
+        try:
+            parse_day_key(str(mcp_from))
+        except ValueError:
+            mcp_from = None
         folded = kept = 0
         version = parsed.get("version") if isinstance(parsed, Mapping) else None
         if (projects or sessions) and version != _VERSION:
@@ -920,6 +1024,8 @@ class AttributionStore:
             self._sessions = sessions
             self._workflows = workflows
             self._aliases = aliases
+            self._mcp = mcp
+            self._mcp_from = None if mcp_from is None else str(mcp_from)
             self._dirty = bool((projects or sessions) and version != _VERSION)
             self._file_read = isinstance(parsed, Mapping)
         if folded or kept:
@@ -942,6 +1048,8 @@ class AttributionStore:
                 "aliases": {
                     key: list(self._aliases[key]) for key in sorted(self._aliases)
                 },
+                "mcp": _mcp_to_json(self._mcp),
+                "mcp_from": self._mcp_from,
             }
             tmp_path: Path | None = None
             try:
@@ -984,7 +1092,33 @@ class AttributionStore:
             raise TypeError(f"apply expects AttributionPass, got {type(result)!r}")
         clamped = self.retract(result.retractions)
         self.merge(result.adds)
+        self._apply_mcp(result.mcp_resets, result.mcp_adds)
         return clamped
+
+    def _apply_mcp(
+        self,
+        resets: Iterable[tuple[str, str]],
+        adds: Iterable[tuple[str, str, DayKey, str, int]],
+    ) -> None:
+        """Resets first, then adds: a file re-read from byte 0 replaces what it counted."""
+        with self._lock:
+            for session_key, source in resets:
+                for day in list(self._mcp):
+                    rows = self._mcp[day]
+                    sources = rows.get(session_key)
+                    if sources is not None and sources.pop(source, None) is not None:
+                        self._dirty = True
+                        if not sources:
+                            del rows[session_key]
+                    if not rows:
+                        del self._mcp[day]
+            for session_key, source, day, server, calls in adds:
+                parse_day_key(day)
+                if int(calls) <= 0 or not _is_server_name(server):
+                    continue  # a server part of any other shape is never stored (X7)
+                cell = self._mcp.setdefault(day, {}).setdefault(session_key, {}).setdefault(source, {})
+                cell[server] = cell.get(server, 0) + int(calls)
+                self._dirty = True
 
     def merge(self, entries: Iterable[tuple[Attribution, DayRollup]]) -> None:
         """Add attributed usage, field-wise, into both dimensions."""
@@ -1089,6 +1223,18 @@ class AttributionStore:
             self._sessions = _within(self._sessions, today, self._session_keep_days)
             # Per-agent cells, so bounded like the session rows they refine.
             self._workflows = _within(self._workflows, today, self._session_keep_days)
+            mcp_days = len(self._mcp)
+            self._mcp = {
+                day: rows
+                for day, rows in self._mcp.items()
+                if _in_window(day, today, self._session_keep_days)
+            }
+            if len(self._mcp) != mcp_days:
+                self._dirty = True
+            if self._mcp_from is None:
+                # Counting began during *today* at the latest, so today is partial.
+                self._mcp_from = (parse_day_key(today) + dt.timedelta(days=1)).isoformat()
+                self._dirty = True
             aliases = {
                 key: alias
                 for key, alias in self._aliases.items()
@@ -1112,6 +1258,8 @@ class AttributionStore:
             self._sessions = {}
             self._workflows = {}
             self._aliases = {}
+            self._mcp = {}
+            self._mcp_from = None
             self._dirty = True
 
     def drop_day_for_vendor(self, day: DayKey, vendor: Vendor) -> int:
@@ -1164,6 +1312,13 @@ class AttributionStore:
             for key in [k for k in self._aliases if _split_key(k)[0] in targets]:
                 del self._aliases[key]
                 self._dirty = True
+            for day in list(self._mcp):
+                for key in [k for k in self._mcp[day] if _split_key(k)[0] in targets]:
+                    removed += len(self._mcp[day].pop(key))
+                if not self._mcp[day]:
+                    del self._mcp[day]
+            if VENDOR_CLAUDE in targets:
+                self._mcp_from = None  # counting starts again, and so does its first full day
             if removed:
                 self._dirty = True
         return removed
@@ -1283,6 +1438,15 @@ class AttributionStore:
         unpriced: the figure is a lower bound, never a ``$0`` that reads as free); and
         ``workflow_runs`` counts the distinct runs stored under the session that day.
 
+        ``top_model`` is the menu's name for the model that took most of the session's
+        tokens that day (ties to the name first in order; ``""`` with no tokens), and
+        ``workflow_usd`` the notional dollars of its workflow runs that day, from the same
+        stored cells (``None`` with no run, and when no token of its runs has a price: an
+        unpriced run is not ``$0``), with ``workflow_unpriced`` the run tokens that have no
+        price, so a figure of the priced part alone reads as a lower bound (review O6). Both
+        come from what this method already holds: no new reader and no file read
+        (SPEC-CAPACITY 18.1).
+
         Never raises into the worker: a failure is ``None``, which the control room
         draws as spend off, never as zero."""
         from .control import SessionSpend, SpendToday
@@ -1294,8 +1458,12 @@ class AttributionStore:
                     key: {model: tuple(values) for model, values in models.items()}
                     for key, models in self._sessions.get(day, {}).items()
                 }
-                workflow_keys = tuple(self._workflows.get(day, {}))
+                workflows = {
+                    key: {model: tuple(values) for model, values in models.items()}
+                    for key, models in self._workflows.get(day, {}).items()
+                }
             totals: dict[str, list[Any]] = {}  # sid -> [usd Decimal, tokens, unpriced]
+            by_model: dict[str, dict[str, int]] = {}  # sid -> model -> tokens
             for key, models in sessions.items():
                 vendor, _project, session = _split_key(key)
                 if vendor != VENDOR_CLAUDE or not session:
@@ -1305,6 +1473,8 @@ class AttributionStore:
                     usage = ModelUsage.from_counters(counters)
                     tokens = usage.total_tokens
                     cell[1] += tokens
+                    per = by_model.setdefault(session, {})
+                    per[str(model)] = per.get(str(model), 0) + int(tokens)
                     if pricing is None:
                         cell[2] += tokens
                         continue
@@ -1312,16 +1482,34 @@ class AttributionStore:
                     cell[0] += usd
                     cell[2] += unpriced
             runs: dict[str, set[str]] = {}
-            for key in workflow_keys:
+            run_cost: dict[str, list[Any]] = {}  # sid -> [usd Decimal, priced tokens, unpriced tokens]
+            for key, models in workflows.items():
                 vendor, _project, session, workflow, _agent = _split_workflow_key(key)
                 if vendor == VENDOR_CLAUDE and session and workflow:
                     runs.setdefault(session, set()).add(workflow)
+                    cost = run_cost.setdefault(session, [Decimal(0), 0, 0])
+                    for model, counters in models.items():
+                        usage = ModelUsage.from_counters(counters)
+                        if pricing is None:
+                            cost[2] += usage.total_tokens
+                            continue
+                        usd, unpriced = _cell_cost(pricing, model, usage, day_date)
+                        cost[0] += usd
+                        cost[1] += usage.total_tokens - unpriced
+                        cost[2] += unpriced
             index = {
                 session: SessionSpend(
                     usd=_quantise(usd),
                     tokens=int(tokens),
                     unpriced_tokens=int(unpriced),
                     workflow_runs=len(runs.get(session, ())),
+                    top_model=_top_model(pricing, by_model.get(session, {})),
+                    workflow_usd=(
+                        _quantise(run_cost[session][0])
+                        if session in run_cost and run_cost[session][1] > 0
+                        else None
+                    ),
+                    workflow_unpriced=int(run_cost[session][2]) if session in run_cost else 0,
                 )
                 for session, (usd, tokens, unpriced) in totals.items()
                 if tokens > 0
@@ -1330,6 +1518,62 @@ class AttributionStore:
         except Exception as exc:
             self._log(f"session index failed: {type(exc).__name__}")
             return None
+
+    def mcp_calls(self, day: DayKey) -> dict[str, dict[str, int]] | None:
+        """``{session id: {server: calls}}`` of *day*'s Claude transcripts (SPEC-CAPACITY 19.1):
+        what ``mcp.build`` ties a server to. A subagent's calls count for the session that
+        spawned it, as its tokens do.
+
+        ``None`` when the counts do not cover the whole of *day*: before the first full day
+        after counting began (the day it began holds only what was read after the upgrade, a
+        rebuild or switching cost by project on), and for a bad day key. A partial count would
+        read as "not called" where the calls were simply not read; unknown is the honest answer."""
+        try:
+            parse_day_key(day)
+        except ValueError:
+            return None
+        with self._lock:
+            if self._mcp_from is None or day < self._mcp_from:
+                return None
+            out: dict[str, dict[str, int]] = {}
+            for key, sources in self._mcp.get(day, {}).items():
+                vendor, _project, session = _split_key(key)
+                if vendor != VENDOR_CLAUDE or not session:
+                    continue
+                per = out.setdefault(session, {})
+                for servers in sources.values():
+                    for server, calls in servers.items():
+                        per[server] = per.get(server, 0) + int(calls)
+            return out
+
+    def mcp_calls_recent(self, now: float) -> dict[str, dict[str, int]] | None:
+        """``{session id: {server: calls}}`` of today and yesterday added together (X8 of the
+        wave 7 fix round): what ``mcp.build`` reads, so a session is idle when it made no call
+        since yesterday, and five minutes past midnight yesterday's calls still count.
+
+        ``None`` unless BOTH days were counted whole: for two days after counting began (an
+        upgrade, a rebuild, the off switch), for a store whose prune keeps no yesterday, and for
+        a *now* that is not a time. A day counted in part would make a session whose calls were
+        not read look idle."""
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+            return None
+        try:
+            today = local_day_key(float(now))
+        except (OverflowError, OSError, ValueError):
+            return None
+        yesterday = (parse_day_key(today) - dt.timedelta(days=1)).isoformat()
+        with self._lock:
+            if self._session_keep_days < 2:
+                return None
+            if self._mcp_from is None or yesterday < self._mcp_from:
+                return None
+            out: dict[str, dict[str, int]] = {}
+            for day in (yesterday, today):
+                for session, servers in (self.mcp_calls(day) or {}).items():
+                    per = out.setdefault(session, {})
+                    for server, calls in servers.items():
+                        per[server] = per.get(server, 0) + int(calls)
+            return out
 
     def top_workflows(
         self,
@@ -1582,6 +1826,13 @@ def _cell_cost(
     return _price(pricing, model, usage, day), 0
 
 
+def _top_model(pricing: PricingTable | None, tokens_by_model: Mapping[str, int]) -> str:
+    """The menu's name for the model with the most tokens, ties to the key first in order;
+    ``""`` when no model has a token (SPEC-CAPACITY 18.1)."""
+    best = sorted((item for item in tokens_by_model.items() if item[1] > 0), key=lambda item: (-item[1], item[0]))
+    return _model_name(pricing, best[0][0]) if best else ""
+
+
 def _model_name(pricing: PricingTable | None, model: str) -> str:
     """The menu's name for a stored model key; the key itself without pricing."""
     if pricing is None:
@@ -1748,6 +1999,47 @@ def _days_from_json(
             if not sep or not key or not model:
                 continue
             out.setdefault(str(day), {}).setdefault(key, {})[model] = values
+    return out
+
+
+def _mcp_to_json(
+    store: Mapping[DayKey, Mapping[str, Mapping[str, Mapping[str, int]]]],
+) -> dict[str, dict[str, int]]:
+    """``{day: {"<session key><SEP><source><SEP><server>": calls}}``, flat as the other sections."""
+    out: dict[str, dict[str, int]] = {}
+    for day in sorted(store):
+        rows: dict[str, int] = {}
+        for key in sorted(store[day]):
+            for source in sorted(store[day][key]):
+                for server, calls in sorted(store[day][key][source].items()):
+                    if calls > 0:
+                        rows[_SEP.join((key, source, server))] = int(calls)
+        if rows:
+            out[str(day)] = rows
+    return out
+
+
+def _mcp_from_json(parsed: object) -> dict[DayKey, dict[str, dict[str, dict[str, int]]]]:
+    """The persisted ``mcp`` section, skipping a malformed row rather than the file."""
+    out: dict[DayKey, dict[str, dict[str, dict[str, int]]]] = {}
+    section = parsed.get("mcp") if isinstance(parsed, Mapping) else None
+    if not isinstance(section, Mapping):
+        return out
+    for day, rows in section.items():
+        if not isinstance(rows, Mapping):
+            continue
+        try:
+            parse_day_key(str(day))
+        except ValueError:
+            continue
+        for flat, calls in rows.items():
+            if isinstance(calls, bool) or not isinstance(calls, int) or calls <= 0:
+                continue
+            parts = str(flat).split(_SEP)
+            if len(parts) != 5 or not all(parts[2:]) or not _is_server_name(parts[4]):
+                continue  # an earlier build could store a server part of any shape (X7)
+            key = _SEP.join(parts[:3])
+            out.setdefault(str(day), {}).setdefault(key, {}).setdefault(parts[3], {})[parts[4]] = calls
     return out
 
 

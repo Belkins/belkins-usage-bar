@@ -65,7 +65,7 @@ SID = "5e550001-0000-4000-8000-00000000000a"
 def _wt(n: int, tier: str, *, state: str = "merged", evidence: str = MERGED, **over: Any) -> Worktree:
     maker = "codex" if tier == "yours" else "claude_code"
     fields = dict(token=f"wt:{n:010x}", repo=f"orbit-{n % 3}", name=f"agent-{n:04x}", maker=maker, state=state,
-                  evidence=evidence, tier=tier, on_branch=True)
+                  evidence=evidence, tier=tier, on_branch=True, created=1_764_000_000.0 + n)
     fields.update(over)
     return Worktree(**fields)
 
@@ -167,7 +167,9 @@ def test_work_goes_one_folder_at_a_time_and_an_unknown_tier_is_refused() -> None
         assert app._on_worktree_trash_tier("safe", (Y1, K1, W1)) is False, "no row of the tier"
         assert submitted == [] and asked == [], (submitted, asked)
         assert app._on_worktree_trash_tier("work", (W1, S1)) is True
-        assert submitted == [("worktree_trash", TrashAsk((W1.token,), allow=("work",)))], submitted
+        # One folder's Move carries the stamp of the row that was drawn (SPEC 18.2).
+        assert submitted == [("worktree_trash", TrashAsk((W1.token,), allow=("work",),
+                                                         expect_created=1_764_000_007.0))], submitted
         assert asked[0][0] == "Move orbit-1 · agent-0007 to the Trash?", asked
         assert "It holds 3 uncommitted or untracked files." in asked[0][1], asked[0][1]
     # The worker's own reading drops work from a batch, so a batch that slipped through moves none.
@@ -180,13 +182,20 @@ def test_one_row_goes_with_its_own_tier_and_a_kept_row_is_refused() -> None:
         assert app._on_worktree_trash_one(W2) is True
         assert app._on_worktree_trash_one(S1) is True
         assert app._on_worktree_trash_one(K1) is False and app._on_worktree_trash_one(None) is False
-        assert submitted == [("worktree_trash", TrashAsk((L1.token,), allow=("local",))),
-                             ("worktree_trash", TrashAsk((W2.token,), allow=("work",))),
-                             ("worktree_trash", TrashAsk((S1.token,), allow=("safe",)))], submitted
+        assert submitted == [("worktree_trash", TrashAsk((L1.token,), allow=("local",), expect_created=1_764_000_005.0)),
+                             ("worktree_trash", TrashAsk((W2.token,), allow=("work",), expect_created=1_764_000_008.0)),
+                             ("worktree_trash", TrashAsk((S1.token,), allow=("safe",), expect_created=1_764_000_001.0))
+                             ], submitted
         assert [a[0] for a in asked] == ["Move orbit-2 · agent-0005 to the Trash?",
                                          "Move orbit-2 · agent-0008 to the Trash?",
                                          "Move orbit-1 · agent-0001 to the Trash?"], asked
         assert "It holds 2 commits on no branch." in asked[1][1], asked[1][1]
+        # A row whose creation time was not read sends None, which the move refuses as changed:
+        # never the group's unstamped ask, which would move whatever now holds the token.
+        assert app._on_worktree_trash_one(replace(W1, created=None)) is True
+        assert submitted[-1] == ("worktree_trash", TrashAsk((W1.token,), allow=("work",), expect_created=None))
+        for _name, ask in submitted:
+            assert app_mod._worktree_trash_ask(ask) == ask, ask  # the worker's reader keeps the stamp
 
 
 def test_a_row_with_a_token_of_another_shape_is_never_named_or_sent() -> None:
@@ -198,7 +207,7 @@ def test_a_row_with_a_token_of_another_shape_is_never_named_or_sent() -> None:
            replace(S1, token="wt:00000000010", name="agent-bad3"))
     with _app(True) as (app, submitted, asked):
         assert app._on_worktree_trash_tier("safe", (*bad, S1)) is True
-        assert submitted == [("worktree_trash", TrashAsk((S1.token,), allow=("safe",)))], submitted
+        assert submitted == [("worktree_trash", TrashAsk((S1.token,), allow=("safe",), expect_created=S1.created))], submitted
         assert asked[0][0] == "Move orbit-1 · agent-0001 to the Trash?", asked
         assert "agent-bad" not in "\n".join(asked[0]), asked
         assert app._on_worktree_trash_tier("safe", bad) is False
@@ -248,8 +257,9 @@ def test_the_theme_actions_carry_the_three_new_names() -> None:
             timer.callback(timer)
         assert [a[0] for a in asked] == ["Move orbit-1 · agent-0001 to the Trash?",
                                          "Move orbit-1 · agent-0007 to the Trash?"], asked
-        assert submitted[1:] == [("worktree_trash", TrashAsk((S1.token,), allow=("safe",))),
-                                 ("worktree_trash", TrashAsk((W1.token,), allow=("work",)))], submitted
+        assert submitted[1:] == [("worktree_trash", TrashAsk((S1.token,), allow=("safe",), expect_created=S1.created)),
+                                 ("worktree_trash", TrashAsk((W1.token,), allow=("work",), expect_created=W1.created))
+                                 ], submitted
     finally:
         app._worker.submit = real_submit  # type: ignore[method-assign]
         app._running = False

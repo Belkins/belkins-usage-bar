@@ -10,6 +10,7 @@ Replaces raw ``cswap`` commands with a Belkins-branded interactive TUI and CLI t
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import datetime as dt
 import difflib
@@ -38,6 +39,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import belkins_game, updater, wake
+from .accounts import DEFAULT_PINNED_ADMISSION_MAX_PCT
 from .contracts import (
     APP_BRAND,
     CODEX_ACCOUNTS_DIR,
@@ -81,6 +83,38 @@ GREEN = "\033[38;2;56;217;122m"
 CYAN = "\033[38;2;77;184;255m"
 RED = "\033[38;2;245;84;84m"
 PURPLE = "\033[38;2;192;132;252m"
+
+_COLOUR_NAMES = ("RESET", "BOLD", "DIM", "ORANGE", "GOLD", "GREEN", "CYAN", "RED", "PURPLE")
+"""The colour constants above. Every print reads them from the module at call time, so
+:func:`_colours_off_unless_wanted` blanks them in one place for the whole process."""
+
+
+def _colour_wanted(environ: Mapping[str, str] | None = None, stream: Any = None) -> bool:
+    """Colour only on a terminal and only while ``NO_COLOR`` is not set (any value counts, the
+    empty string included): a log file, a pipe into ``grep`` or an agent reading the output
+    gets plain words, never escape codes it would print or parse as text."""
+    env = os.environ if environ is None else environ
+    if "NO_COLOR" in env:
+        return False
+    out = sys.stdout if stream is None else stream
+    try:
+        return bool(out.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _colours_off_unless_wanted() -> dict[str, str] | None:
+    """Blank every colour constant for this process when colour is not wanted, and return the
+    old values so :func:`main` can put them back (a test that calls ``main`` twice in one
+    process sees each call decide on its own). ``None`` when colour stays on."""
+    if _colour_wanted():
+        return None
+    module = globals()
+    saved = {name: module[name] for name in _COLOUR_NAMES}
+    for name in _COLOUR_NAMES:
+        module[name] = ""
+    return saved
+
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _UPSTREAM_UPDATE_NOTICE_RE = re.compile(
@@ -617,8 +651,9 @@ def _load_companion_state() -> belkins_game.CompanionState:
     )
 
 
-def _xp_bar(frac: float, width: int = 16, color: str = ORANGE) -> str:
+def _xp_bar(frac: float, width: int = 16, color: str | None = None) -> str:
     filled = max(0, min(width, int(round(frac * width))))
+    color = ORANGE if color is None else color  # read at call time, so NO_COLOR blanks it too
     return f"{color}{'█' * filled}{DIM}{'░' * (width - filled)}{RESET}"
 
 
@@ -652,6 +687,10 @@ def _print_banner() -> None:
         f"{DIM}│{RESET}  🏆 {comp.unlocked_badges_count}/{len(comp.badges)}: {badge_icons}"
     )
     print()
+
+
+TUI_CAPACITY_REFRESH_S = 10.0
+"""How often the TUI's open Capacity menu reads again: the panel's own default pass interval."""
 
 
 def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detected: str | None = None):
@@ -975,6 +1014,53 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             await menu.clear()
             await menu.extend(self._build_menu_widgets(entries))
             menu.index = self._first_selectable_index(entries, 0)
+            self._sync_capacity_timer()
+
+        # The Capacity menu refreshes itself while it is the menu on screen (SPEC 18.4): every
+        # push and pop renders, so the render is where the timer starts and stops.
+        _capacity_timer: Any = None
+        _capacity_busy: bool = False
+
+        def _capacity_menu_open(self) -> bool:
+            return bool(self._menu_stack) and self._menu_stack[-1][0] == "capacity"
+
+        def _sync_capacity_timer(self) -> None:
+            if self._capacity_menu_open():
+                if self._capacity_timer is None:
+                    self._capacity_timer = self.set_interval(TUI_CAPACITY_REFRESH_S, self._capacity_tick)
+            elif self._capacity_timer is not None:
+                timer, self._capacity_timer = self._capacity_timer, None
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+
+        async def _capacity_tick(self) -> None:
+            """One refresh of the open Capacity menu. The reading runs off the event loop (a
+            Capacity pass walks the process table), one at a time, and only while this screen
+            is the one shown; a closed menu stops the timer here too."""
+            if not self._capacity_menu_open():
+                self._sync_capacity_timer()
+                return
+            if self._capacity_busy or self.app.screen is not self:
+                return
+            self._capacity_busy = True
+            try:
+                entries = await asyncio.to_thread(self._capacity_entries)
+                if self._capacity_menu_open():
+                    await self._refresh_current_menu(entries)
+            except Exception:
+                pass
+            finally:
+                self._capacity_busy = False
+
+        def on_unmount(self) -> None:
+            timer, self._capacity_timer = self._capacity_timer, None
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
 
         async def _refresh_current_menu(self, entries: MenuEntries) -> None:
             if not self._menu_stack:
@@ -3882,20 +3968,11 @@ def _ensure_optimal_autoswitch_policy(backup_dir: Path) -> bool:
 
 
 def _fable_pct_and_reset(row: AccountRow) -> tuple[float | None, str | None]:
-    """Return ``(fable_used_pct, fable_reset_label)`` for *row*."""
-    fable_pct: float | None = None
-    for name, pct in row.scoped_windows or ():
-        if pct is not None and str(name).strip().lower().startswith("fable"):
-            fable_pct = float(pct)
-            break
-    fable_reset: str | None = None
-    for name, label in row.scoped_resets_at or ():
-        if label and str(name).strip().lower().startswith("fable"):
-            fable_reset = str(label)
-            break
-    if fable_reset is None:
-        fable_reset = row.seven_day_resets_at
-    return fable_pct, fable_reset
+    """Return ``(fable_used_pct, fable_reset_label)`` for *row* (:func:`needs.fable_pct_and_reset`,
+    the one spelling the panel's needs-you answer reads too)."""
+    from . import needs
+
+    return needs.fable_pct_and_reset(row)
 
 
 def _format_reset_countdown(reset_label: str | None, *, now: float | None = None) -> str:
@@ -5046,6 +5123,100 @@ def _inspect_agy_key_health() -> dict[str, Any]:
     }
 
 
+SWIFTBAR_PLUGIN_NAME = "claude-capacity.10s.sh"
+"""The earlier capacity plugin's file in SwiftBar's plugin folder (its installer's ``NAME``)."""
+_SWIFTBAR_PREFS = "Library/Preferences/com.ameba.SwiftBar.plist"
+_SWIFTBAR_DEFAULT_DIR = ".swiftbar"
+
+
+def _swiftbar_plugin_view(home: Path | None = None) -> dict[str, Any]:
+    """``{"installed", "file"}``: whether the earlier SwiftBar plugin is installed, and the
+    plugin's own file name (``None`` when it is not).
+
+    The folder is SwiftBar's ``PluginDirectory`` (read from its preferences file, never by
+    running ``defaults``) or ``~/.swiftbar``, as the plugin's installer chose it. No folder
+    and no remove command is returned: a plugin folder can be anywhere a person chose (a
+    client's project folder, say), and the doctor's line and JSON would print it (review D1).
+    SwiftBar's own menu opens its plugin folder, so the file's name is all the person needs."""
+    base = Path.home() if home is None else home
+    folders: list[Path] = []
+    try:
+        with open(base / _SWIFTBAR_PREFS, "rb") as handle:
+            prefs = plistlib.load(handle)
+        chosen = prefs.get("PluginDirectory") if isinstance(prefs, dict) else None
+        if isinstance(chosen, str) and chosen.strip():
+            folders.append(Path(chosen.strip()).expanduser())
+    except Exception:
+        pass
+    folders.append(base / _SWIFTBAR_DEFAULT_DIR)
+    for folder in folders:
+        plugin = folder / SWIFTBAR_PLUGIN_NAME
+        try:
+            present = os.path.lexists(plugin)
+        except (OSError, ValueError):
+            present = False
+        if present:
+            return {"installed": True, "file": SWIFTBAR_PLUGIN_NAME}
+    return {"installed": False, "file": None}
+
+
+def _swiftbar_plugin_line(view: Mapping[str, Any]) -> str:
+    """The doctor's one line for an installed plugin: its file name and where to remove it
+    from, in words. No path: see :func:`_swiftbar_plugin_view`."""
+    name = str(view.get("file") or SWIFTBAR_PLUGIN_NAME)
+    return (
+        "The earlier SwiftBar capacity plugin is still installed; the panel's Capacity replaces it. "
+        f"Remove {name} from SwiftBar's plugin folder (SwiftBar's menu opens it)."
+    )
+
+
+_OWNERSHIP_KINDS = (
+    ("account_shifted", "account_shifted", "moved to another account"),
+    ("asking", "awaiting_account_choice", "asking which account to use"),
+    ("thinking_dropped", "thinking_dropped", "without their thinking"),
+)
+"""(JSON key, the fleet row's flag, the words) for each ownership trouble ``bswap doctor``
+counts as an issue (SPEC 18.4)."""
+
+
+def _doctor_ownership_kinds(sessions: Iterable[Any]) -> dict[str, dict[str, Any]]:
+    """``{kind: {"count", "slots"}}`` for each kind: how many sessions carry the flag and the
+    slots they run on (known slots only, sorted, each once). Counts and numbers, no names."""
+    rows = list(sessions or ())
+    out: dict[str, dict[str, Any]] = {}
+    for key, flag, _words in _OWNERSHIP_KINDS:
+        hit = [r for r in rows if bool(getattr(r, flag, False))]
+        slots = sorted({int(r.slot) for r in hit if isinstance(getattr(r, "slot", None), int)
+                        and not isinstance(r.slot, bool)})
+        out[key] = {"count": len(hit), "slots": slots}
+    return out
+
+
+def _doctor_ownership_lines(kinds: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """One line per kind that has sessions, e.g. ``2 sessions moved to another account (slots
+    #2, #3)``. Each line is also one issue."""
+    lines: list[str] = []
+    for key, _flag, words in _OWNERSHIP_KINDS:
+        info = kinds.get(key) or {}
+        count = int(info.get("count") or 0)
+        if count <= 0:
+            continue
+        slots = list(info.get("slots") or ())
+        where = ""
+        if slots:
+            where = f" (slot{'' if len(slots) == 1 else 's'} " + ", ".join(f"#{n}" for n in slots) + ")"
+        noun = "session" if count == 1 else "sessions"
+        if key == "asking":
+            verb = "is" if count == 1 else "are"
+            lines.append(f"{count} {noun} {verb} {words}{where}")
+        elif key == "thinking_dropped":
+            verb = "is" if count == 1 else "are"
+            lines.append(f"{count} {noun} {verb} running {words}{where}")
+        else:
+            lines.append(f"{count} {noun} {words}{where}")
+    return lines
+
+
 def _cmd_doctor(args: list[str]) -> int:
     """End-to-end Fable 5.2, Fleet, Security & LaunchAgent diagnostic report and `--fix` auto-healer."""
     from . import __main__ as main_mod
@@ -5248,7 +5419,7 @@ def _cmd_doctor(args: list[str]) -> int:
     active_slot = active.slot if active else None
     identities = fleet.account_identities(bdir)
     try:
-        snap = fleet.collect(backup_dir=bdir, active_slot=active_slot)
+        snap = _safe_fleet(fleet.collect(backup_dir=bdir, active_slot=active_slot))
     except Exception:
         snap = fleet.FleetSnapshot()
 
@@ -5303,6 +5474,10 @@ def _cmd_doctor(args: list[str]) -> int:
     upd_info = _read_cached_update_info()
     # Capacity: one quick pass over the fleet rows already read above (the section prints no CPU share).
     cap_view = _capacity_machine_view(sessions=snap.sessions, quick=True)
+    # SPEC-CAPACITY 19.1: the MCP finding from the same pass. A line, never an issue.
+    cap_view["mcp_finding"] = _capacity_mcp_finding(
+        _capacity_mcp_cost(cap_view.get("snap"), snap.sessions, cap_view["settings"])
+    ) if cap_view["enabled"] else ""
 
     issues: list[str] = list(policy_warnings)
     if not fable_guard:
@@ -5428,6 +5603,12 @@ def _cmd_doctor(args: list[str]) -> int:
             }
         )
 
+    # SPEC 18.4: sessions that moved account, ask for one, or lost their thinking are issues,
+    # one line per kind, with counts and slot numbers only.
+    ownership_kinds = _doctor_ownership_kinds(snap.sessions)
+    issues.extend(_doctor_ownership_lines(ownership_kinds))
+    swiftbar = _swiftbar_plugin_view()
+
     if as_json:
         claude_fleet_json = []
         slot_prios = v12_diag["priorities"]
@@ -5511,7 +5692,10 @@ def _cmd_doctor(args: list[str]) -> int:
                     "events": list(hooks_info["events"]),
                     "marks_path": hooks_info["marks_path"],
                 },
+                **{kind: {"count": info["count"], "slots": list(info["slots"])}
+                   for kind, info in ownership_kinds.items()},
             },
+            "swiftbar_plugin": {"installed": swiftbar["installed"], "file": swiftbar["file"]},
             "credit_cache": {
                 "stale": bool(stale_credit),
                 "reason": stale_reason if stale_credit else None,
@@ -5697,6 +5881,8 @@ def _cmd_doctor(args: list[str]) -> int:
         )
     elif not shims["installed"]:
         print(f"       {DIM}Tip: run `bswap shim on` for automatic per-session org isolation{RESET}")
+    for line in _doctor_ownership_lines(ownership_kinds):
+        print(f"     {GOLD}⚠ {line}{RESET}")
 
     hooks_badge = (
         f"{GREEN}INSTALLED{RESET} ({', '.join(hooks_info['events'])})"
@@ -5856,6 +6042,10 @@ def _cmd_doctor(args: list[str]) -> int:
 
     # Section 5: Machine (Capacity), and one line for worktrees (SPEC-CAPACITY 14; never an issue)
     _print_capacity_doctor_section(cap_view)
+    if swiftbar["installed"]:
+        # Not an issue: the plugin still works. Two "+N" figures computed two ways disagree,
+        # so the panel's replaces it (SPEC-CAPACITY 8).
+        print(f"     {DIM}{_swiftbar_plugin_line(swiftbar)}{RESET}")
     _print_worktrees_doctor_line(_worktrees_doctor_view())
     print()
 
@@ -6107,7 +6297,7 @@ def _cmd_sessions(args: list[str]) -> int:
     fleet_has_fable = accounts.fleet_has_fable_accounts(row_list, sentinels=sentinels)
     enforce_fable = fable_guard and fleet_has_fable
 
-    snap = fleet.collect(backup_dir=bdir, active_slot=active_slot)
+    snap = _safe_fleet(fleet.collect(backup_dir=bdir, active_slot=active_slot))
     _print_banner()
     print(f"  {BOLD}{ORANGE}🛡️  BELKINS PRESERVED-THINKING & SESSION QUALITY DIAGNOSTIC{RESET}")
     if policy_updated:
@@ -6173,6 +6363,14 @@ def _cmd_sessions(args: list[str]) -> int:
         print(f"  {BOLD}Followers:{RESET} {' · '.join(parts)}")
         print()
 
+    # The sessions on screen by id, for "copied from" (SPEC 18.4): a parent that is not listed
+    # here is not named, since its name could not be checked against a live row.
+    listed_by_id = {
+        str(getattr(s, "session_id", "") or "").strip(): s
+        for s in snap.sessions
+        if str(getattr(s, "session_id", "") or "").strip()
+    }
+
     known_follower_owners = {k for k in follower_owner_counts if k is not None}
     unanimous_follower_owner: int | None = (
         next(iter(known_follower_owners))
@@ -6235,7 +6433,13 @@ def _cmd_sessions(args: list[str]) -> int:
         else:
             mode_badge = f"{GREEN}● MATCHED{RESET}"
         extra_str = ("  " + " ".join(extra_badges)) if extra_badges else ""
-        print(f"  PID {s.pid:<6} {BOLD}{short_w:<18}{RESET} [{s.status or 'idle':<7}] {mode_badge}{extra_str}  cur={cur_lbl}  owner={owner_lbl}")
+        # A status the session did not report is a dash, never "idle": idle is a reading, and
+        # a session that said nothing may be busy (SPEC 18.4, the honesty rule).
+        status_word = str(s.status or "").strip() or "-"
+        print(f"  PID {s.pid:<6} {BOLD}{short_w:<18}{RESET} [{status_word:<7}] {mode_badge}{extra_str}  cur={cur_lbl}  owner={owner_lbl}")
+        parent_name = _sessions_parent_name(s, listed_by_id)
+        if parent_name:
+            print(f"    {DIM}copied from {parent_name}{RESET}")
         if is_latched:
             alt_pool = [
                 r for r in row_list
@@ -6409,6 +6613,25 @@ def _cmd_sessions(args: list[str]) -> int:
             f"choose one of the two recovery options above.{RESET}"
         )
     return 0
+
+
+def _sessions_parent_name(row: Any, listed_by_id: Mapping[str, Any]) -> str:
+    """The name of the session *row* was copied from, when that session is among the listed
+    ones: its own name, else its folder's name (the name this list prints for it). ``""``
+    when the row carries no parent (``SessionRow.parent_session_id``, read with a default
+    since another lane adds it), the parent is the row itself, or it is not listed."""
+    parent_id = str(getattr(row, "parent_session_id", "") or "").strip()
+    own_id = str(getattr(row, "session_id", "") or "").strip()
+    if not parent_id or parent_id == own_id:
+        return ""
+    parent = listed_by_id.get(parent_id)
+    if parent is None:
+        return ""
+    name = str(getattr(parent, "name", "") or "").strip()
+    if name:
+        return name
+    cwd = str(getattr(parent, "cwd", "") or "")
+    return Path(cwd).name if cwd else ""
 
 
 def _pinned_admission_limits() -> tuple[float, float]:
@@ -6627,28 +6850,21 @@ def _resolve_resume_owner_slot(
     return owner_slot
 
 
-def _owner_reset_display(row: AccountRow | None, *, max_pct: float = 85.0) -> str:
-    """Format the most relevant reset countdown for an unhealthy/spent owner slot."""
+def _owner_reset_display(row: AccountRow | None, *, max_pct: float = DEFAULT_PINNED_ADMISSION_MAX_PCT) -> str:
+    """Format the most relevant reset countdown for an unhealthy/spent owner slot.
+
+    Which window and which clock is :func:`needs.reset_clock`, the one rule the panel's
+    needs-you answer reads for a session stopped at a limit (SPEC-CAPACITY 17.1, rule 4);
+    only the countdown beside the clock is the command line's own."""
     if row is None:
         return "reset time unknown"
-    from . import accounts
+    from . import needs
 
-    now_ts = _now_ts()
-    fable_pct, fable_reset = _fable_pct_and_reset(row)
-    if (
-        fable_pct is not None
-        and fable_reset
-        and not accounts._row_window_expired(row, "Fable")
-        and (fable_pct >= max_pct or fable_pct >= float(row.seven_day_pct or 0.0))
-    ):
-        return f"Fable resets {_format_reset_countdown(fable_reset, now=now_ts)}"
-    if row.seven_day_resets_at and not accounts._row_window_expired(row, "seven_day"):
-        return f"7d resets {_format_reset_countdown(row.seven_day_resets_at, now=now_ts)}"
-    if row.five_hour_resets_at and not accounts._row_window_expired(row, "five_hour"):
-        return f"5h resets {_format_reset_countdown(row.five_hour_resets_at, now=now_ts)}"
-    if fable_reset:
-        return f"resets {_format_reset_countdown(fable_reset, now=now_ts)}"
-    return "reset time unknown"
+    window, label = needs.reset_clock(row, max_pct=max_pct)
+    if not label:
+        return "reset time unknown"
+    countdown = _format_reset_countdown(label, now=_now_ts())
+    return f"{window} resets {countdown}" if window else f"resets {countdown}"
 
 
 @dataclass
@@ -6687,6 +6903,23 @@ class _AdmissionContext:
             max_pct=self.pin_max_pct,
             min_eta_min=self.pin_min_eta,
             burn_eta_min=eta,
+            ignore_scoped=self.scoped_fallback_active,
+        )
+
+    def limit_owner(self, row: AccountRow | None) -> Any:
+        """Whether *row* can serve a session stopped at a limit now (:func:`needs.limit_owner`,
+        the one rule the panel's needs-you answer uses): its ``rejection`` is exactly
+        :meth:`admission_reason`'s."""
+        from . import needs
+
+        return needs.limit_owner(
+            row,
+            notes=self.sentinels,
+            fleet_rows=self.row_list,
+            fable_guard=self.fable_guard,
+            max_pct=self.pin_max_pct,
+            min_eta_min=self.pin_min_eta,
+            burn_eta_min=_slot_burn_eta_minutes(self.src, row.slot) if row is not None else None,
             ignore_scoped=self.scoped_fallback_active,
         )
 
@@ -6730,10 +6963,18 @@ def _build_admission_context() -> _AdmissionContext:
     )
 
 
-def _cmd_claude_session(args: list[str], *, ctx: _AdmissionContext | None = None) -> int:
+def _cmd_claude_session(
+    args: list[str],
+    *,
+    ctx: _AdmissionContext | None = None,
+    cwd: Path | None = None,
+) -> int:
     """Launch Claude Code inside an isolated per-account profile (`cswap run --share-history`) locked to the workspace's thinking org.
 
-    *ctx* lets ``bswap handoff`` pass the admission context it already built."""
+    *ctx* lets ``bswap handoff`` pass the admission context it already built, and *cwd* the
+    folder the successor starts in (the handed-off session's); the caller's own working
+    folder is never changed."""
+    launch_dir = cwd
     from . import accounts, fleet
 
     cswap_bin = _find_cswap()
@@ -6818,7 +7059,7 @@ def _cmd_claude_session(args: list[str], *, ctx: _AdmissionContext | None = None
                     f"({exp_reason}) — proceeding per explicit slot argument.{RESET}"
                 )
 
-    cwd = Path.cwd()
+    cwd = Path(launch_dir) if launch_dir is not None else Path.cwd()
     prefer_org: str | None = None
     pinned_target = False
     org_pin_forced = False
@@ -7182,9 +7423,11 @@ def _cmd_claude_session(args: list[str], *, ctx: _AdmissionContext | None = None
     if claude_args:
         run_cmd.extend(["--", *claude_args])
     child_env = _claude_child_env(dialog_off)
-    if child_env is not None:
-        return subprocess.run(run_cmd, env=child_env).returncode
-    return subprocess.run(run_cmd).returncode
+    kwargs: dict[str, Any] = {} if child_env is None else {"env": child_env}
+    if launch_dir is not None:
+        # The handoff successor starts in the handed-off session's folder (SPEC 18.4).
+        kwargs["cwd"] = str(launch_dir)
+    return subprocess.run(run_cmd, **kwargs).returncode
 
 
 _DIALOG_OFF_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
@@ -7300,6 +7543,8 @@ def _cmd_shim(args: list[str]) -> int:
             except OSError:
                 pass
         print(f"{GREEN}✓ Removed Belkins CLI shims from {SHIMS_DIR}{RESET}")
+        # The panel shows whether the shims are on: tell it now, as the other changing commands do.
+        _notify_panel_wake(("settings",))
         return 0
 
     if action in {"on", "install", "enable"}:
@@ -7394,6 +7639,7 @@ def _cmd_shim(args: list[str]) -> int:
         print(f"  • {BOLD}claude{RESET} → auto-isolates sessions via `bswap claude` (Fable-safe, recursion-safe)")
         print(f"  • {BOLD}codex{RESET}  → routes `CODEX_HOME` to healthiest seat via `codex_accounts best`")
         print(f"\n  {GOLD}Add to ~/.zshrc to activate:{RESET}\n    {ORANGE}{path_export}{RESET}")
+        _notify_panel_wake(("settings",))
         return 0
 
     st = _shim_status()
@@ -7467,6 +7713,8 @@ def _cmd_hooks(args: list[str], *, settings_path: Path | None = None) -> int:
         f"{GREEN + 'INSTALLED' if installed else DIM + 'NOT INSTALLED'}{RESET}  "
         f"{DIM}(events: {events_s}){RESET}"
     )
+    if installed and st.get("older"):
+        print(f"  {GOLD}Older hook text: run `bswap hooks on` to replace it with this build's.{RESET}")
     print(f"  {DIM}Settings:{RESET} {st['settings_path']}")
     print(f"  {DIM}Marks:{RESET}    {st['marks_path']}")
     print(f"  {DIM}Enable:{RESET} {ORANGE}bswap hooks on{RESET}   {DIM}│  Disable:{RESET} {ORANGE}bswap hooks off{RESET}")
@@ -7533,11 +7781,12 @@ Prepare this workspace so a fresh pinned Claude Code session can continue seamle
 
 1. **Commit or stash work in progress** (or note any intentional uncommitted changes clearly).
 2. **Write a concise handoff note inside the repository's git folder**, where git never commits it:
-   run `git rev-parse --git-path belkins-handoff-<YYYYMMDD-HHMM>.md` and write the note to the path it
-   prints. Never write it into the working tree, where `git add -A` would commit it. Outside a git
-   repository, write it to `~/.claude/handoffs/belkins-handoff-${CLAUDE_SESSION_ID}-<YYYYMMDD-HHMM>.md`
-   instead (create the folder if it is missing; the session id in the name is how `bswap handoff`
-   finds this note among other sessions' notes). Use these sections:
+   run `git rev-parse --git-path belkins-handoff-${CLAUDE_SESSION_ID}-<YYYYMMDD-HHMM>.md` and write the
+   note to the path it prints. Never write it into the working tree, where `git add -A` would commit
+   it. Outside a git repository, write it to
+   `~/.claude/handoffs/belkins-handoff-${CLAUDE_SESSION_ID}-<YYYYMMDD-HHMM>.md` instead (create the
+   folder if it is missing). The session id in the name is how `bswap handoff` finds this note among
+   other sessions' notes, in the git folder as in the handoffs folder. Use these sections:
    - **Goal**: What we are building or fixing in 1-2 sentences.
    - **Done**: Concrete completed changes, files touched, and verified tests.
    - **Decisions & Why**: Key architectural or trade-off decisions so the next session does not revisit them.
@@ -7545,9 +7794,9 @@ Prepare this workspace so a fresh pinned Claude Code session can continue seamle
    - **Next Step**: Exact first action the successor session should take.
    - **Do Not Redo**: Dead ends, already-tested hypotheses, or constraints not to repeat.
    - **Open Questions**: Any unresolved questions for the user.
-3. **Print the launch command** for the user: `bswap handoff ${CLAUDE_SESSION_ID}` (it finds the newest
-   note in the git folder, or outside git this session's newest note under `~/.claude/handoffs/`, shows
-   it and asks before launching), or `bswap handoff ${CLAUDE_SESSION_ID} --note <path>`.
+3. **Print the launch command** for the user: `bswap handoff ${CLAUDE_SESSION_ID}` (it finds this
+   session's newest note in the git folder, or outside git under `~/.claude/handoffs/`, shows it and
+   asks before launching), or `bswap handoff ${CLAUDE_SESSION_ID} --note <path>`.
 """
 
 # SHA-256 of every earlier text of this tool's own SKILL.md, exactly as an earlier
@@ -7561,9 +7810,11 @@ _HANDOFF_SKILL_MD_EARLIER_SHA256 = frozenset({
     # 18a9c6e (ownership review): the git folder, but outside git a note named without
     # the session id, which `bswap handoff <id>` could not find.
     "b1c07c2a53ed8b53bd5d3a014ad1ca4a3db75f3bec8e38e1581fc7b9c0d24462",
+    # 1c943ee (wave 4b): the session id outside git, but in the git folder a note named by
+    # time alone, which two sessions in one checkout cannot tell apart.
+    "9ad2feffbb2b13252e02c782b1fc894104db1e046e2933068c6e1d17d12b5c6b",
 })
 
-_HANDOFF_NOTE_GLOB = "belkins-handoff-*.md"
 _HANDOFF_PREVIEW_MAX_LINES = 40
 _HANDOFF_PREVIEW_MAX_CHARS = 4000
 
@@ -7663,9 +7914,17 @@ def _discover_handoff_note(
     *,
     notes_dir: Path | None = None,
 ) -> Path | None:
-    """The handoff note for a session: the newest ``belkins-handoff-*.md`` in the git
-    folder of *search_dir*'s repository, else this session's newest note in
-    ``~/.claude/handoffs/``.
+    """The handoff note for a session, in this order (SPEC 18.4 as fixed, review C1):
+
+    1. this session's newest id-named note in the git folder of *search_dir*'s repository;
+    2. this session's newest id-named note in ``~/.claude/handoffs/``;
+    3. the newest note in that git folder whose name carries no session id at all
+       (``belkins-handoff-<YYYYMMDD>-<HHMM>.md``, what the skill's text before wave 7 wrote
+       there; the skill now names it by session id too; see :func:`_handoff_note_is_untied`).
+
+    A note whose name carries another session's id is never taken, however new: two
+    sessions in one checkout each write one, and the successor of one must not follow the
+    other's plan.
 
     Nothing in the working tree is picked up: a cloned or third-party repository can
     ship a ``HANDOFF.md`` written by anyone, and its words would run as instructions
@@ -7674,25 +7933,38 @@ def _discover_handoff_note(
     5 Dec 2026: discovery used to look only in the git folder, so the printed
     ``bswap handoff <id>`` found nothing). That folder is shared by every session, so
     only a note carrying this exact *session_id* is taken there, never another
-    session's newest. The git folder comes first when both hold a note. A note
-    anywhere else is passed with ``--note``."""
-    import fnmatch
-
-    git_dir = _handoff_git_dir(search_dir)
-    if git_dir is not None:
-        in_git = _newest_handoff_note(git_dir, lambda name: fnmatch.fnmatchcase(name, _HANDOFF_NOTE_GLOB))
-        if in_git is not None:
-            return in_git
+    session's newest. A note anywhere else is passed with ``--note``."""
     sid = (session_id or "").strip()
-    if not _HANDOFF_SESSION_ID_RE.fullmatch(sid):
+    own_name = (
+        re.compile(r"belkins-handoff-" + re.escape(sid) + r"(?:-[0-9]{8}(?:-[0-9]{4,6})?)?\.md")
+        if _HANDOFF_SESSION_ID_RE.fullmatch(sid)
+        else None
+    )
+    git_dir = _handoff_git_dir(search_dir)
+    if own_name is not None:
+        def is_own(name: str) -> bool:
+            return own_name.fullmatch(name) is not None
+
+        for folder in (git_dir, notes_dir if notes_dir is not None else _handoff_notes_dir()):
+            if folder is None:
+                continue
+            mine = _newest_handoff_note(folder, is_own)
+            if mine is not None:
+                return mine
+    if git_dir is None:
         return None
-    own_name = re.compile(
-        r"belkins-handoff-" + re.escape(sid) + r"(?:-[0-9]{8}(?:-[0-9]{4,6})?)?\.md"
-    )
-    return _newest_handoff_note(
-        notes_dir if notes_dir is not None else _handoff_notes_dir(),
-        lambda name: own_name.fullmatch(name) is not None,
-    )
+    return _newest_handoff_note(git_dir, _handoff_note_is_untied)
+
+
+_HANDOFF_UNTIED_RE = re.compile(r"belkins-handoff-[0-9]{8}(?:-[0-9]{4,6})?\.md")
+
+
+def _handoff_note_is_untied(name: str) -> bool:
+    """A note name that carries no session id: ``belkins-handoff-<YYYYMMDD>[-<HHMM>].md``, as
+    the skill's text before wave 7 named a note in the git folder. Any other ``belkins-handoff-*`` name carries
+    something else (another session's id, or a name nobody can tell from one) and is never
+    taken for a session it does not name."""
+    return _HANDOFF_UNTIED_RE.fullmatch(name) is not None
 
 
 def _handoff_note_preview(note_path: Path) -> str | None:
@@ -7734,7 +8006,7 @@ def _print_latched_recovery_options(
     owner_slot: int | None,
     owner_row: AccountRow | None,
     best_alt: AccountRow | None,
-    max_pct: float = 85.0,
+    max_pct: float = DEFAULT_PINNED_ADMISSION_MAX_PCT,
 ) -> None:
     """Print BOTH exact recovery paths for a latched/spent session (with exact costs)."""
     sid_q = shlex.quote(session_id) if session_id else "<session_id>"
@@ -7766,14 +8038,14 @@ def _cmd_handoff(
     context, so it passes the pinned-admission gate, prints the warnings ``bswap claude N``
     prints, and keeps the default-login guard. The note is shown and confirmed first
     (*confirm* stands in for the terminal question in tests)."""
-    from . import accounts, fleet
+    from . import accounts, fleet, needs
 
     if any(a in {"-h", "--help", "help"} for a in args):
         print(
             f"{BOLD}Usage:{RESET} {ORANGE}bswap handoff <session_id_or_name> [--note <path>] [--slot <N>] [--yes] [--install-skill]{RESET}\n"
             f"  {DIM}--install-skill  Install opt-in ~/.claude/skills/handoff/SKILL.md (replaces only this tool's own earlier text, never another file){RESET}\n"
-            f"  {DIM}--note <path>    Path to a handoff note (default: newest belkins-handoff-*.md in the repository's git folder, "
-            f"else this session's newest note in ~/.claude/handoffs/){RESET}\n"
+            f"  {DIM}--note <path>    Path to a handoff note (default: this session's own note in the repository's git folder, "
+            f"else in ~/.claude/handoffs/, else the newest note there named by time alone; never another session's){RESET}\n"
             f"  {DIM}--slot <N>       Target slot for the fresh pinned successor session{RESET}\n"
             f"  {DIM}--yes            Launch without asking (the note is still shown){RESET}"
         )
@@ -7847,37 +8119,54 @@ def _cmd_handoff(
     active_slot = ctx.active_slot
 
     try:
-        snap = fleet.collect(backup_dir=ctx.bdir, active_slot=active_slot)
+        snap = _safe_fleet(fleet.collect(backup_dir=ctx.bdir, active_slot=active_slot))
     except Exception:
         snap = fleet.FleetSnapshot()
 
     matched_sess = None
     if session_query:
-        q_low = session_query.lower()
-        for s in snap.sessions:
-            sid = str(getattr(s, "session_id", "") or "")
-            sname = str(getattr(s, "name", "") or "")
-            wname = Path(s.cwd).name if s.cwd else ""
-            if (
-                sid == session_query
-                or (sid and sid.lower().startswith(q_low))
-                or sname.lower() == q_low
-                or wname.lower() == q_low
-            ):
-                matched_sess = s
-                break
+        candidates = _handoff_candidates(snap.sessions, session_query)
+        if len(candidates) > 1:
+            # Two sessions answer to this prefix or name: launching either could hand the wrong
+            # session's work on (SPEC 18.4). Name them and let the person choose.
+            print(
+                f"{RED}✗ {session_query!r} matches {len(candidates)} sessions; give more of the id:{RESET}",
+                file=sys.stderr,
+            )
+            for cand in candidates:
+                print(f"  {_handoff_session_label(cand)}", file=sys.stderr)
+            return 2
+        matched_sess = candidates[0] if candidates else None
 
-    search_dir = Path(matched_sess.cwd) if (matched_sess is not None and matched_sess.cwd) else Path.cwd()
+    launch_dir: Path | None = None
+    if matched_sess is not None:
+        # The successor starts where the session worked, never where bswap was typed (SPEC
+        # 18.4): a session whose folder is empty, gone (an unmounted volume) or not a folder
+        # is refused, since its successor would work on another project's files (review C3).
+        folder = str(getattr(matched_sess, "cwd", "") or "")
+        try:
+            there = bool(folder) and Path(folder).is_dir()
+        except (OSError, ValueError):
+            there = False
+        if not there:
+            who = (str(getattr(matched_sess, "name", "") or "").strip()
+                   or str(getattr(matched_sess, "session_id", "") or "").strip() or session_query)
+            print(
+                f"{RED}✗ Session {who}: its folder is not there, so nothing was started.{RESET}",
+                file=sys.stderr,
+            )
+            return 1
+        launch_dir = Path(folder)
+    search_dir = launch_dir if launch_dir is not None else Path.cwd()
     sess_id = (
         str(getattr(matched_sess, "session_id", "") or "").strip()
         if matched_sess is not None
         else session_query
     )
-    owner_slot = (
-        getattr(matched_sess, "owner_account_slot", None)
-        or (matched_sess.owner_slot if matched_sess is not None else None)
-        or (matched_sess.slot if matched_sess is not None else None)
-    )
+    # The account a stopped session belongs to, by the shared rule (SPEC-CAPACITY 17.1, rule 4),
+    # with the organisation's owner slot kept in between for the recovery commands below: the
+    # needs answer itself reads the transcript's account, else the session's own slot.
+    owner_slot = needs.limit_slot(matched_sess, org_owner=True)
     if owner_slot is None and session_query:
         owner_slot = _resolve_resume_owner_slot(
             search_dir,
@@ -7911,18 +8200,27 @@ def _cmd_handoff(
             or getattr(matched_sess, "hit_rate_limit", False)
         )
     )
-    owner_spent = owner_row is not None and ctx.admission_reason(owner_row) is not None
+    owner_state = ctx.limit_owner(owner_row) if owner_row is not None else None
+    owner_spent = owner_state is not None and owner_state.rejection is not None
+    # The successor pool follows the panel's rule for "can serve it now" (needs.LimitOwner.serves_now,
+    # SPEC-CAPACITY 17.1 rule 5): an owner whose usage was not read, or that carries a note, is not
+    # called open there, so it is not preferred here either. Admission alone judged a stale owner on
+    # its last figures, and one that looked empty was the first choice. "Spent" stays what admission
+    # says: the words below never call an account spent because it could not be read.
+    owner_not_open = owner_state is not None and not owner_state.serves_now
 
     note_path: Path | None = None
     if note_arg is not None:
-        note_path = Path(note_arg).expanduser()
+        # Absolute from the caller's folder, once: the successor starts in the session's
+        # folder, where a relative name would be another file than the one shown (review C2).
+        note_path = Path(note_arg).expanduser().resolve()
         if not note_path.is_file():
             print(f"{RED}✗ Handoff note not found: {note_path}{RESET}", file=sys.stderr)
             return 1
     else:
         note_path = _discover_handoff_note(search_dir, sess_id or session_query)
 
-    best_alt = _pick_best_successor(exclude_slot=owner_slot if (is_latched or owner_spent) else None)
+    best_alt = _pick_best_successor(exclude_slot=owner_slot if (is_latched or owner_not_open) else None)
     if best_alt is None:
         best_alt = _pick_best_successor(exclude_slot=None)
 
@@ -7983,6 +8281,13 @@ def _cmd_handoff(
     print(f"{BOLD}Handoff note {note_path.name}{RESET} {DIM}(the new session follows it as instructions):{RESET}")
     for line in preview.splitlines():
         print(f"  {DIM}│{RESET} {line}")
+    if note_arg is None and _handoff_note_is_untied(note_path.name) and _handoff_sessions_sharing(
+        snap.sessions, note_path.parent
+    ) > 1:
+        # Named by time alone, in a checkout more than one live session works in: it may be
+        # any of theirs (review C1). Said once, before the question.
+        print(f"{GOLD}⚠ This note is not tied to a session: more than one live session works in this "
+              f"checkout, and the note's name does not say which one wrote it.{RESET}")
     if not assume_yes:
         ask = confirm or _confirm_on_terminal
         if not ask(f"Launch a new Claude session on Slot #{target_slot_str} that follows this note? [y/N] "):
@@ -7994,7 +8299,61 @@ def _cmd_handoff(
         f"{GREEN}🛡️  Launching fresh pinned successor on Slot #{target_slot_str} "
         f"from handoff note {note_path.name}{RESET}"
     )
-    return _cmd_claude_session([target_slot_str, "--", prompt], ctx=ctx)
+    return _cmd_claude_session([target_slot_str, "--", prompt], ctx=ctx, cwd=launch_dir)
+
+
+def _handoff_sessions_sharing(sessions: Iterable[Any], git_dir: Path) -> int:
+    """How many live sessions work in the checkout whose git folder is *git_dir* (a session
+    in a subfolder counts: it shares the git folder, and so the notes in it)."""
+    try:
+        want = git_dir.resolve()
+    except (OSError, ValueError):
+        return 0
+    count = 0
+    for row in sessions or ():
+        folder = str(getattr(row, "cwd", "") or "")
+        if not folder:
+            continue
+        found = _handoff_git_dir(Path(folder))
+        try:
+            if found is not None and found.resolve() == want:
+                count += 1
+        except (OSError, ValueError):
+            continue
+    return count
+
+
+def _handoff_candidates(sessions: Iterable[Any], query: str) -> list[Any]:
+    """The sessions *query* names: the one whose id it is exactly, else every session whose id
+    starts with it or whose name or folder name it is (case ignored), each once."""
+    rows = list(sessions or ())
+    exact = [s for s in rows if str(getattr(s, "session_id", "") or "") == query]
+    if exact:
+        return exact[:1]
+    q_low = query.lower()
+    found: list[Any] = []
+    for s in rows:
+        sid = str(getattr(s, "session_id", "") or "")
+        sname = str(getattr(s, "name", "") or "")
+        wname = Path(s.cwd).name if getattr(s, "cwd", "") else ""
+        if (
+            (sid and sid.lower().startswith(q_low))
+            or (sname and sname.lower() == q_low)
+            or (wname and wname.lower() == q_low)
+        ):
+            if not any(f is s for f in found):
+                found.append(s)
+    return found
+
+
+def _handoff_session_label(row: Any) -> str:
+    """A candidate as the refusal lists it: its name (else its folder's name) and its id."""
+    name = str(getattr(row, "name", "") or "").strip()
+    if not name:
+        cwd = str(getattr(row, "cwd", "") or "")
+        name = Path(cwd).name if cwd else "(no name)"
+    sid = str(getattr(row, "session_id", "") or "").strip() or "(no id)"
+    return f"{name}  {sid}"
 
 
 def _cmd_roi(args: list[str]) -> int:
@@ -10466,10 +10825,31 @@ the developer's Mac, and a critical state or a runaway there would flip their
 _CAPACITY_SUBCOMMANDS: tuple[str, ...] = ("sessions", "tools", "why")
 """The views of ``bswap capacity`` that print a part of one sample."""
 
-_CAPACITY_ACTION_SUBCOMMANDS: tuple[str, ...] = ("orphans", "leftovers", "stop", "end")
+_CAPACITY_ACTION_SUBCOMMANDS: tuple[str, ...] = (
+    "orphans", "leftovers", "stop", "end", "mcp", "tuning", "containers",
+)
 """The subcommands with their own arguments (SPEC-CAPACITY 12.6): ``orphans`` (alias
 ``leftovers``) lists every leftover with its token, ``stop`` stops one by its token, and
-``end`` ends one idle session by its exact name (15.6)."""
+``end`` ends one idle session by its exact name (15.6). Wave 7 (19.7) adds ``mcp`` (what each
+session's MCP servers hold), ``tuning`` (which habit fills this Mac, from the panel's own
+counters) and ``containers`` (one read of the containers inside the VM)."""
+
+_CAPACITY_SELF_BUDGET_MB = 150
+"""The default of ``capacity_self_budget_mb`` (SPEC-CAPACITY 19.5): what the panel's own
+footprint should stay under. Far below the self check's cap (1,024 MB), which restarts it."""
+
+_TUNING_MIN_DAYS = 3
+"""SPEC-CAPACITY 19.2: a finding needs counters of three days. The words that say how many days
+are still missing read ``tuning.MIN_DAYS``; this is only their fallback. The findings and the
+verdicts themselves are the module's (``tuning.report``, ``tuning.compare``), never redone here."""
+
+_TUNING_KEYS: tuple[str, ...] = ("forked_workers", "repeated_typechecks", "queue_bypass")
+"""The three habits the tuning counters measure, in the order they are printed."""
+
+_TUNING_COMPARE_MAX_DAYS = 35
+"""``bswap capacity tuning --compare`` takes 1 to 35 days (Z13 of the wave 7 fix round): the
+counters keep 35 days (``tuning.KEEP_DAYS``), and a larger span once ran past the calendar's
+last date."""
 
 _CAPACITY_CAN_END_MARK = "· can end"
 """What `bswap capacity sessions` prints after a row that `bswap capacity end` would take."""
@@ -10496,12 +10876,16 @@ _CAPACITY_JSON_KEYS: tuple[str, ...] = (
     "arithmetic",
     "notes",
     "control",
+    "needs",
+    "vendors",
+    "mcp",
     "system_big",
 )
 """The stable top-level keys of ``bswap capacity --json``, in order (documented in its help).
 ``control`` (SPEC-CAPACITY 13.7) is the control room's ``bswap.control/1`` document: the
 start-another answer and the joined session rows. ``system_big`` (15.7) lists root's and
-other users' processes holding 1 GB or more: name, footprint and compressed part only."""
+other users' processes holding 1 GB or more: name, footprint and compressed part only.
+``mcp`` (19.1, 19.7) is ``mcp.to_json`` of this pass's MCP servers, ``null`` when not built."""
 
 _CAPACITY_LEFTOVER_KEYS: tuple[str, ...] = (
     "token",
@@ -10529,28 +10913,52 @@ _CAPACITY_SINGLE_READING_NOTE = (
 the pass before a session's root disappeared, which only the running panel has."""
 
 
-class _HostRecordingTable:
-    """A ``ProcTable`` that remembers the last host sample it handed out.
+class _HostRecorder:
+    """Remembers the last host sample a ``ProcTable`` handed out, while it is in place.
 
     ``CapacitySnapshot.machine`` carries ``available`` already added up, but
     ``bswap capacity why`` must show its parts (free, purgeable, file-backed) so
     a person can check the sum. Reading ``host()`` a second time would show
     parts from a later moment that need not add up to the figure printed above
     them; recording the very sample the engine used keeps the arithmetic exact.
-    Every other call is passed straight through.
+
+    It sits ON the table (that one instance's ``host`` shadowed), never around it: the engine
+    reads the kinds of core only from the live table itself (``reads_live_processes``), so a
+    wrapper made ``bswap capacity`` print no kinds on a Mac that has them (C3 of the wave 7
+    join). :meth:`close` takes the recorder off again, so a table reused by a caller is left as
+    it was. A table whose ``host`` cannot be shadowed is left alone, and nothing is recorded.
     """
 
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
+    def __init__(self, table: Any) -> None:
         self.last_host: Any = None
+        self._table = table
+        self._placed = False
+        try:
+            self._had_own = "host" in vars(table)
+            self._own = vars(table).get("host")
+            read = table.host
 
-    def host(self) -> Any:
-        sample = self._inner.host()
-        self.last_host = sample
-        return sample
+            def host() -> Any:
+                sample = read()
+                self.last_host = sample
+                return sample
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+            table.host = host
+            self._placed = True
+        except (TypeError, AttributeError):
+            self._placed = False
+
+    def close(self) -> None:
+        if not self._placed:
+            return
+        self._placed = False
+        try:
+            if self._had_own:
+                self._table.host = self._own
+            else:
+                del self._table.host
+        except AttributeError:
+            pass
 
 
 def _capacity_settings() -> dict[str, Any]:
@@ -10618,8 +11026,42 @@ def _capacity_accounts() -> tuple[int | None, dict[int, str]]:
     return active, aliases
 
 
+def _safe_session_rows(rows: Iterable[Any]) -> tuple[Any, ...]:
+    """*rows* (``fleet.SessionRow``) with each session's name through :func:`control.safe_name`
+    and the session's place (Z6 of the wave 7 fix round): Claude Code's name for a session can
+    be anything, a folder path included, and a path may reach no row, sentence or JSON a
+    command prints. The panel applies the same rule where it keeps the fleet rows
+    (``app._safe_fleet_names``); each command applies it here, where it gets its rows, so
+    everything it prints or matches by name sees the safe name. An empty name stays empty, and
+    any other name is kept as it is."""
+    from . import control
+    from .capacity import place_for
+
+    kept: list[Any] = []
+    for row in rows:
+        name = str(getattr(row, "name", "") or "")
+        safe = control.safe_name(name, place_for(str(getattr(row, "cwd", "") or "") or None)) if name else ""
+        if safe != name:
+            if is_dataclass(row) and not isinstance(row, type):
+                row = replace(row, name=safe)
+            else:
+                row = SimpleNamespace(**{**vars(row), "name": safe})
+        kept.append(row)
+    return tuple(kept)
+
+
+def _safe_fleet(snap: Any) -> Any:
+    """*snap* (a ``fleet.FleetSnapshot``) with its sessions through :func:`_safe_session_rows`."""
+    rows = tuple(getattr(snap, "sessions", ()) or ())
+    safe = _safe_session_rows(rows)
+    if all(a is b for a, b in zip(rows, safe)):
+        return snap
+    return replace(snap, sessions=safe)
+
+
 def _capacity_fleet_rows() -> tuple[Any, ...]:
-    """The fleet's live session rows, guarded the way ``bswap doctor`` guards them.
+    """The fleet's live session rows, guarded the way ``bswap doctor`` guards them, each
+    session's name through :func:`_safe_session_rows`.
 
     A default-login session is on whatever account the default login points at, so the
     fleet is given the active slot read by :func:`_capacity_accounts` (two files, no
@@ -10630,7 +11072,7 @@ def _capacity_fleet_rows() -> tuple[Any, ...]:
 
     try:
         active_slot, _aliases = _capacity_accounts()
-        return tuple(fleet.collect(backup_dir=_backup_dir(), active_slot=active_slot).sessions)
+        return _safe_session_rows(fleet.collect(backup_dir=_backup_dir(), active_slot=active_slot).sessions)
     except Exception:
         return ()
 
@@ -10669,7 +11111,7 @@ def _capacity_sample(
             None,
         )
     rows = _capacity_fleet_rows() if sessions is None else tuple(sessions)
-    table: _HostRecordingTable | None = None
+    recorder: _HostRecorder | None = None
     if panel_pid is _PROBE_LOCK:
         try:
             panel_pid, _stale = _probe_lock_pid()
@@ -10677,21 +11119,23 @@ def _capacity_sample(
             panel_pid = None
     try:
         inner = capacity.default_table()
-        table = _HostRecordingTable(inner) if inner is not None else None
+        recorder = _HostRecorder(inner) if inner is not None else None
         snap = capacity.collect_once(
             sessions=rows,
             settings=cfg,
-            table=table,
+            table=inner,
             cpu_window=_CAPACITY_CPU_WINDOW_S,
             self_pid=int(panel_pid) if panel_pid else 0,
             passes=1 if quick else 2,
             # Other users' heavy processes are read with ps only beside the real process
-            # table: a reading over a fixture table must never reach the machine. The table
-            # handed over is the recording wrapper, so the rule is asked of the one inside.
+            # table: a reading over a fixture table must never reach the machine.
             foreign_runner=capacity.run_ps if capacity.reads_live_processes(inner) else None,
             # One ``top`` call for root's and other users' largest processes (SPEC-CAPACITY
             # 15.7), by the same rule, and not for the quick form (the doctor, the TUI).
             system_big_runner=capacity.run_ps if (not quick and capacity.reads_live_processes(inner)) else None,
+            # launchd's own list of its jobs (SPEC-CAPACITY 17.5), by the same rule. A row this
+            # list calls stoppable is then judged the way `bswap capacity stop` judges it.
+            launchd_jobs=capacity.launchd_job_pids if capacity.reads_live_processes(inner) else None,
         )
     except Exception as exc:
         return (
@@ -10702,7 +11146,10 @@ def _capacity_sample(
             ),
             None,
         )
-    host = table.last_host if (table is not None and getattr(snap, "ok", False)) else None
+    finally:
+        if recorder is not None:
+            recorder.close()
+    host = recorder.last_host if (recorder is not None and getattr(snap, "ok", False)) else None
     return snap, host
 
 
@@ -10737,11 +11184,26 @@ def _capacity_self_cap_mb(settings: Mapping[str, Any]) -> int:
         return 1024
 
 
+def _capacity_self_budget_mb(settings: Mapping[str, Any]) -> int:
+    """``capacity_self_budget_mb`` as the panel reads it (SPEC-CAPACITY 19.5): through
+    ``contracts.normalize_settings``, so 150 when it is missing or not a number and a value out
+    of its bounds (32 to 8192) clamped as the panel clamps it. The doctor judges the footprint
+    against the panel's own figure, never one of its own making."""
+    from .contracts import normalize_settings
+
+    raw = settings.get("capacity_self_budget_mb", _CAPACITY_SELF_BUDGET_MB)
+    try:
+        return int(normalize_settings({"capacity_self_budget_mb": raw})["capacity_self_budget_mb"])
+    except Exception:
+        return _CAPACITY_SELF_BUDGET_MB
+
+
 def _capacity_issues(snap: Any, settings: Mapping[str, Any], panel_footprint: int | None) -> list[str]:
     """The doctor's Machine issues. Shared by ``bswap doctor`` and the TUI's counter.
 
-    Four kinds, on purpose: the critical state, a runaway, a panel above its
-    ``capacity_self_cap_mb``, and a leftover whose tree holds 1 GB or more (a
+    Five kinds, on purpose: the critical state, a runaway, a panel above its
+    ``capacity_self_cap_mb`` or (below that) above its ``capacity_self_budget_mb``
+    (SPEC-CAPACITY 19.5), and a leftover whose tree holds 1 GB or more (a
     smaller one is a line in the section, not a finding: SPEC-CAPACITY 12.2 has
     small detached processes on a normal Mac). The soft states (few left,
     swapping, heat, cpu) are a Mac's normal weather (SPEC trap 2.10): an issue
@@ -10785,10 +11247,18 @@ def _capacity_issues(snap: Any, settings: Mapping[str, Any], panel_footprint: in
                 f"{capacity.fmt_size(left.footprint)}; see `bswap capacity orphans`"
             )
     cap_mb = _capacity_self_cap_mb(settings)
+    budget_mb = _capacity_self_budget_mb(settings)
     if panel_footprint is not None and int(panel_footprint) > cap_mb * capacity.MIB:
         issues.append(
             f"Machine: the panel's own footprint is {capacity.fmt_size(panel_footprint)}, "
             f"above capacity_self_cap_mb ({cap_mb} MB)"
+        )
+    elif panel_footprint is not None and int(panel_footprint) > budget_mb * capacity.MIB:
+        # SPEC-CAPACITY 19.5: over the budget is an issue, as over the cap is. One footprint is
+        # one issue: above the cap, the cap's line already says more than the budget's would.
+        issues.append(
+            f"Machine: the panel's own footprint is {capacity.fmt_size(panel_footprint)}, "
+            f"above capacity_self_budget_mb ({budget_mb} MB)"
         )
     return issues
 
@@ -10900,7 +11370,7 @@ def _capacity_control_room(
     if spend is _CAPACITY_SPEND_UNREAD:
         spend = _capacity_spend_index(cfg, at)
     read_at = at if reading is not None and getattr(reading, "ok", False) else None
-    return control.build(
+    built = control.build(
         tuple(rows),
         reading,
         spend,
@@ -10910,6 +11380,45 @@ def _capacity_control_room(
         settings=cfg,
         capacity_read_at=read_at,
     )
+    if quota is not None and quota is _room_quota_tight_gate():
+        built = _without_room_counts(built)
+    return built
+
+
+_ROOM_QUOTA_TIGHT_ROOMS = (1, 1)
+"""A stand-in count, never printed: ``room.json`` says the accounts' half is ``tight`` (the
+default login is full, another account has room, automatic switching is off) and holds no
+counts. ``control``'s quota half reads ``tight`` only from a gate with rooms, so the gate below
+carries this pair, and :func:`_without_room_counts` takes its words back out of the sentence."""
+
+
+_ROOM_QUOTA_TIGHT_GATE: list[Any] = []
+
+
+def _room_quota_tight_gate() -> Any:
+    """The one gate that stands for ``room.json``'s ``tight``, made once (``control`` is
+    imported lazily here, as everywhere in this module) and told apart by identity."""
+    if not _ROOM_QUOTA_TIGHT_GATE:
+        from . import control
+
+        _ROOM_QUOTA_TIGHT_GATE.append(control.QuotaGate(default_has_room=False, rooms=_ROOM_QUOTA_TIGHT_ROOMS))
+    return _ROOM_QUOTA_TIGHT_GATE[0]
+
+
+def _without_room_counts(built: Any) -> Any:
+    """*built* with the stand-in count of :data:`_ROOM_QUOTA_TIGHT_ROOMS` worded without a
+    number: ``switch first (another account has room)``, and where the machine was not read,
+    ``the default login is full, another account has room``. Only the sentence changes; the
+    verdict, halves and reasons are control's own (SPEC 13.4's join)."""
+    from . import control
+
+    gate = _room_quota_tight_gate()
+    sentence = str(built.start.sentence)
+    sentence = sentence.replace(f"({control._rooms_text(gate)})", "(another account has room)")
+    sentence = sentence.replace(
+        control._rooms_text(gate, "accounts"), "the default login is full, another account has room"
+    )
+    return replace(built, start=replace(built.start, sentence=sentence))
 
 
 def _capacity_room_lines(room: Any) -> list[str]:
@@ -10968,16 +11477,42 @@ def _capacity_sentence_colour(room: Any) -> str:
 
 
 def _capacity_headline(snap: Any) -> str:
-    """``+4 · swapping · 18.3 GB already in swap``: the token, the state word, the reason."""
-    from . import capacity
+    """``+4 · swapping · 18.3 GB already in swap``: the shared view's headline
+    (``themes.capacity_view``), the one text every layout of the panel draws, so the command
+    line cannot word the same reading another way (SPEC 18.4). ``not measured`` when there
+    is no reading or the pass failed."""
+    from . import themes
 
     if snap is None or not getattr(snap, "ok", False):
         return "not measured"
-    token = capacity.headroom_token(snap) or "headroom unknown"
-    parts = [token, capacity.STATE_WORDS.get(snap.state, str(snap.state))]
-    if snap.reason:
-        parts.append(str(snap.reason))
-    return " · ".join(parts)
+    view = themes.capacity_view(snap)
+    headline = str(getattr(view, "headline", "") or "") if view is not None else ""
+    return headline or "not measured"
+
+
+def _capacity_room_quota(*, path: str | None = None, now: float | None = None) -> Any:
+    """The accounts' half as the running panel last answered it in ``room.json``, as a
+    :class:`control.QuotaGate`, or ``None`` when that answer is not fresh (``room.read_room``'s
+    own freshness: missing, broken or older than its 60 s is unknown, never yes).
+
+    ``yes``, ``tight`` and ``no`` are carried over alike (review R2: a fresh ``tight`` was
+    dropped and the accounts called unread). The file holds the half's word and no counts, so
+    ``tight`` comes back as :func:`_room_quota_tight_gate`'s gate, whose sentence claims no count; the
+    verdict is then control's own join of the two halves."""
+    from . import control, room as room_mod
+
+    try:
+        doc = room_mod.read_room(path or str(_data_home() / room_mod.ROOM_FILE), now=now)
+    except Exception:
+        return None
+    word = str((doc or {}).get("quota") or "")
+    if word == "yes":
+        return control.QuotaGate(default_has_room=True)
+    if word == "tight":
+        return _room_quota_tight_gate()
+    if word == "no":
+        return control.QuotaGate(default_has_room=False)
+    return None
 
 
 def _capacity_largest(snap: Any) -> tuple[str, str, int] | None:
@@ -11127,7 +11662,60 @@ def _cap_machine_json(machine: Any) -> dict[str, Any]:
         "wall_used": None if machine.wall_used is None else int(machine.wall_used),
         "wall_limit": None if machine.wall_limit is None else int(machine.wall_limit),
         "wall_share": None if share is None else round(share, 4),
+        # SPEC-CAPACITY 19.5: the 15-minute load, null when unread, and the Mac's kinds of core
+        # under its own names, fastest first, [] when unread.
+        "load15": _optional_float(getattr(machine, "load15", None)),
+        "core_kinds": [{"name": name, "cores": cores} for name, cores in _core_kinds(machine)],
     }
+
+
+def _core_kinds(machine: Any) -> tuple[tuple[str, int], ...]:
+    """``Machine.core_kinds`` as ``((name, cores), ...)``, or ``()`` when it was not read or any
+    pair is not a name and a positive count: the engine keeps all kinds or none, and so does
+    this reader. The names are the Mac's own (the build Mac's are Super and Performance), never
+    assumed: a Mac's kinds are not always called performance and efficiency."""
+    pairs: list[tuple[str, int]] = []
+    try:
+        for name, cores in tuple(getattr(machine, "core_kinds", ()) or ()):
+            if not isinstance(name, str) or not name or isinstance(cores, bool) or not isinstance(cores, int) or cores <= 0:
+                return ()
+            pairs.append((name, cores))
+    except (TypeError, ValueError):
+        return ()
+    return tuple(pairs)
+
+
+def _optional_float(value: Any) -> float | None:
+    """A figure that was read, as a float; ``None`` (never 0) when it was not."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_int(value: Any) -> int | None:
+    """A count that was read, as an int; ``None`` (never 0) when it was not."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _machine_load_words(machine: Any) -> str:
+    """``load 6.0 / 7.0 / 8.0 (1, 5 and 15 min) on 18 cores: 6 Super, 12 Performance``: the load
+    averages and the cores, with the 15-minute figure and the kinds of core (as the Mac names
+    them, fastest first) only when they were read (SPEC-CAPACITY 19.5). An unread figure is left
+    out, never written as zero."""
+    load15 = _optional_float(getattr(machine, "load15", None))
+    loads = f"{machine.load1:.1f} / {machine.load5:.1f}" + (f" / {load15:.1f}" if load15 is not None else "")
+    span = " (1, 5 and 15 min)" if load15 is not None else ""
+    kinds = _core_kinds(machine)
+    cores = (": " + ", ".join(f"{count} {name}" for name, count in kinds)) if kinds else ""
+    return f"load {loads}{span} on {machine.ncpu} cores{cores}"
 
 
 def _capacity_arithmetic(snap: Any, host: Any, settings: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -11179,6 +11767,9 @@ def _capacity_payload(
     settings: Mapping[str, Any],
     extra_notes: Iterable[str] = (),
     room: Any = None,
+    needs: Any = None,
+    vendor_lines: Iterable[Any] = (),
+    mcp_cost: Any = None,
 ) -> dict[str, Any]:
     """``bswap capacity --json``: the keys of :data:`_CAPACITY_JSON_KEYS`, labels and names only.
 
@@ -11216,11 +11807,181 @@ def _capacity_payload(
         "notes": [str(n) for n in (getattr(snap, "notes", ()) or ())] + [str(n) for n in extra_notes],
         # The model's own allow-list serializer; no field of it is built here.
         "control": _control_json(room),
+        # The models' own allow-list serializers (SPEC-CAPACITY 17.1, 17.2).
+        "needs": _needs_module().to_json(needs),
+        "vendors": _vendors_module().to_json(vendor_lines),
+        # The MCP model's own allow-list serializer (SPEC-CAPACITY 19.1); null when not built.
+        "mcp": _capacity_mcp_json(mcp_cost),
         "system_big": [_cap_system_json(p) for p in getattr(snap, "system_big", ()) or ()] if ok else None,
     }
     if ok and not snap.runaways:
         payload["notes"].append(_CAPACITY_RUNAWAY_NOTE)
     return {key: payload[key] for key in _CAPACITY_JSON_KEYS}
+
+
+def _needs_module() -> Any:
+    from . import needs
+
+    return needs
+
+
+def _vendors_module() -> Any:
+    from . import vendors
+
+    return vendors
+
+
+def _mcp_module() -> Any:
+    """``cc_usage_widget.mcp`` (SPEC-CAPACITY 19.1), or ``None`` when it cannot be imported: a
+    build without it prints the MCP part as not built, never as no server."""
+    try:
+        from . import mcp
+    except Exception:
+        return None
+    return mcp
+
+
+_CAPACITY_CALLS_UNREAD: Any = object()
+
+
+def _capacity_mcp_calls(settings: Mapping[str, Any], now: float) -> Any:
+    """The MCP tool calls per session since yesterday, ``{session id: {server: calls}}``, as the
+    panel's own ``attribution.json`` holds them, read once and never written. The two days are
+    the store's own rule (``AttributionStore.mcp_calls_recent``, Z8 of the wave 7 fix round): it
+    alone says when both days were counted whole, so no second copy of that rule is kept here.
+    ``None`` (each call figure unknown, never 0) when either day was not counted whole, and by the
+    rule of :func:`_capacity_spend_index`: the store switched off, the test flag, a file missing
+    or unparsed, a store without the counter, or any failure."""
+    if not bool(settings.get("cost_by_project_enabled", True)) or not _capacity_live_reads_allowed():
+        return None
+    try:
+        from .attribution import AttributionStore
+
+        store = AttributionStore(path=_data_home() / "attribution.json", projects_dir=None)
+        store.load()
+        if not store.file_read:
+            return None
+        return store.mcp_calls_recent(now)
+    except Exception:
+        return None
+
+
+def _capacity_mcp_cost(
+    snap: Any,
+    rows: Iterable[Any],
+    settings: Mapping[str, Any],
+    *,
+    now: float | None = None,
+    calls: Any = _CAPACITY_CALLS_UNREAD,
+) -> Any:
+    """What each session's MCP servers hold, from this pass, the way the worker builds it
+    (``mcp.build(capacity, sessions, calls, *, now)``, SPEC-CAPACITY 19.1). ``None`` when it was
+    not built: Capacity switched off, a pass that did not read, no ``mcp`` module, or a build
+    that failed. A failure is never drawn as "no MCP server": that would be a reading."""
+    if not bool(dict(settings).get("capacity_enabled", True)):
+        return None
+    if snap is None or not getattr(snap, "ok", False):
+        return None
+    mcp = _mcp_module()
+    if mcp is None:
+        return None
+    at = float(_now_ts() if now is None else now)
+    if calls is _CAPACITY_CALLS_UNREAD:
+        calls = _capacity_mcp_calls(settings, at)
+    try:
+        return mcp.build(snap, tuple(rows), calls, now=at)
+    except Exception:
+        return None
+
+
+def _capacity_mcp_json(cost: Any) -> Any:
+    """``mcp.to_json(cost)``, the model's own allow-list; ``None`` when nothing was built."""
+    if cost is None:
+        return None
+    mcp = _mcp_module()
+    if mcp is None:
+        return None
+    try:
+        return mcp.to_json(cost)
+    except Exception:
+        return None
+
+
+def _capacity_mcp_idle_line(cost: Any) -> str:
+    """``bswap capacity mcp``'s line for ``McpCost.idle_sessions`` (SPEC-CAPACITY 19.1 as joined):
+    of the sessions that run servers, how many called no MCP tool since yesterday and, when read,
+    what their servers hold. ``None`` (the two days not both counted whole) is said in one line,
+    never printed as 0 and never left out. ``""`` when no session runs a server. A figure, not
+    a finding: when it is worth saying is :func:`mcp.doctor_finding`'s rule, and only the doctor's line applies it."""
+    from . import capacity
+
+    sessions = _optional_int(getattr(cost, "sessions", None))
+    if not sessions:
+        return ""
+    idle = _optional_int(getattr(cost, "idle_sessions", None))
+    if idle is None:
+        return "MCP tool calls are not counted over two whole days yet, so how many sessions called none is unknown."
+    held = _optional_int(getattr(cost, "idle_footprint", None))
+    size = f" (about {capacity.fmt_size(held)})" if held is not None else ""
+    return f"{idle} of the {sessions} sessions that run them called none since yesterday{size}."
+
+
+def _capacity_mcp_finding(cost: Any) -> str:
+    """``mcp.doctor_finding(cost)``, word for word, or ``""``: the model is the one maker of the
+    doctor's MCP sentence and of the rule for when there is one, and no copy of that rule is
+    kept here. A finding, never an issue: the panel never edits Claude Code's configuration, so
+    there is nothing for the doctor to fix."""
+    if cost is None:
+        return ""
+    mcp = _mcp_module()
+    if mcp is None:
+        return ""
+    try:
+        return str(mcp.doctor_finding(cost) or "")
+    except Exception:
+        return ""
+
+
+def _capacity_answer(snap: Any, rows: Iterable[Any], room: Any, settings: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
+    """The needs-you answer and the vendor lines from this pass, the way the worker builds them
+    (SPEC-CAPACITY 17.1, 17.2). This process reads no account usage, no cost index and no
+    Antigravity store, so a session stopped at a limit is blocked with its usage unread (never
+    open), a tool's spend is a dash, and Antigravity's own count is not read."""
+    needs, vendors = _needs_module(), _vendors_module()
+    at = float(getattr(room, "built_at", 0.0) or _now_ts()) if room is not None else _now_ts()
+    answer = needs.build(room, tuple(rows), (), now=at, settings=settings)
+    capacity_on = bool(dict(settings).get("capacity_enabled", True))
+    reading = snap if capacity_on and snap is not None and getattr(snap, "ok", False) else None
+    lines = vendors.build(reading, _CapacityParts(), now=at)
+    return answer, tuple(lines)
+
+
+@dataclass(frozen=True)
+class _CapacityParts:
+    """The parts of a panel snapshot :func:`vendors.build` reads, none of which this process
+    reads: no cost index, no Antigravity store."""
+
+    cost: Any = None
+    antigravity: Any = None
+
+
+def _print_capacity_answer(answer: Any, lines: Iterable[Any]) -> None:
+    """``bswap capacity sessions``: the needs-you items, each in the model's own words and tip,
+    then one line per other AI tool in use."""
+    items = tuple(getattr(answer, "items", ()) or ())
+    print(f"  {BOLD}{CYAN}Needs you{RESET}")
+    if not items:
+        print(f"    {DIM}Nothing needs you now.{RESET}")
+    for item in items:
+        print(f"    {item.name}  {GOLD if item.kind != 'blocked' else DIM}{item.words}{RESET}  {DIM}{item.tip}{RESET}")
+    print()
+    tools = tuple(lines or ())
+    if tools:
+        print(f"  {BOLD}{CYAN}Other tools in the room{RESET}")
+        for line in tools:
+            print(f"    {line.text}")
+            print(f"      {DIM}{line.tip}{RESET}")
+        print()
 
 
 def _control_json(room: Any) -> dict[str, Any]:
@@ -11256,7 +12017,7 @@ def _print_capacity_machine(snap: Any) -> None:
         )
     print(f"    Pressure        {m.pressure}")
     busy = f"{m.cpu_busy_pct:.0f}% busy" if m.cpu_busy_pct is not None else "busy share not rated"
-    print(f"    CPU             {busy}  ·  load {m.load1:.1f} / {m.load5:.1f} on {m.ncpu} cores")
+    print(f"    CPU             {busy}  ·  {_machine_load_words(m)}")
     print(f"    Thermal         {m.thermal}")
     if m.disk_total > 0:
         print(f"    Disk            {capacity.fmt_gb(m.disk_free)} free of {capacity.fmt_gb(m.disk_total)}")
@@ -11328,7 +12089,9 @@ def _print_capacity_busiest_and_runaways(snap: Any) -> None:
     if not snap.top_cpu:
         print(f"    {DIM}Nothing above 1% CPU in this sample.{RESET}")
     for line in snap.top_cpu:
-        owner = f"  {DIM}{line.owner}{RESET}" if line.owner else ""
+        # The owner is a session's name, cut to the width the rows use: a live name that was
+        # the start of a prompt ran past 100 characters here (Z6 of the wave 7 fix round).
+        owner = f"  {DIM}{str(line.owner)[:28]}{RESET}" if line.owner else ""
         print(f"    {str(line.label)[:28]:<28} {line.cpu_pct:>5.0f}% CPU  {capacity.fmt_size(line.footprint):>8}{owner}")
     print()
     print(f"  {BOLD}{CYAN}Runaways{RESET}")
@@ -11453,7 +12216,12 @@ def _capacity_help() -> None:
         f"  {DIM}                 whole tree; null when the pass did not read.{RESET}\n"
         f"  {DIM}                 \"control\" is the control room (schema bswap.control/1): start_another (verdict{RESET}\n"
         f"  {DIM}                 yes, tight, no or unknown, the number, the reasons, the sentence) and one entry{RESET}\n"
-        f"  {DIM}                 per session. Accounts' quota is not read here, so its half is unknown.{RESET}\n"
+        f"  {DIM}                 per session. Accounts' quota is not read here: its half is the running{RESET}\n"
+        f"  {DIM}                 panel's last answer (room.json) while that is under a minute old, else unknown.{RESET}\n"
+        f"  {DIM}                 \"needs\" is the needs-you answer: how many sessions wait for you and why.{RESET}\n"
+        f"  {DIM}                 \"vendors\" is one line each for Codex and Antigravity: their accounts and sessions.{RESET}\n"
+        f"  {DIM}                 \"mcp\" is what each session's MCP servers hold (schema bswap.mcp/1), null when{RESET}\n"
+        f"  {DIM}                 it could not be built.{RESET}\n"
         f"  {DIM}Samples once in this process (about half a second); reads today's spend from the panel's{RESET}\n"
         f"  {DIM}attribution.json and writes nothing.{RESET}\n"
         f"\n"
@@ -11475,7 +12243,29 @@ def _capacity_help() -> None:
         f"  {DIM}\"{_CAPACITY_CAN_END_MARK}\": idle 15 minutes or more). Says what it is, asks [y/N] on a terminal, reads{RESET}\n"
         f"  {DIM}the session again and sends it one quit request; nothing is forced. Its conversation is{RESET}\n"
         f"  {DIM}saved: claude --resume in its folder continues it. There is no --yes: with no terminal{RESET}\n"
-        f"  {DIM}nothing is ended. Exit 0 only when the request was sent; 1 when refused or declined.{RESET}"
+        f"  {DIM}nothing is ended. Exit 0 only when the request was sent; 1 when refused or declined.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap capacity mcp [--json]{RESET}\n"
+        f"  {DIM}The MCP servers every live session started: one line per kind with its sessions, memory and{RESET}\n"
+        f"  {DIM}calls since yesterday, and the doctor's finding when a kind runs widely and is seldom called.{RESET}\n"
+        f"  {DIM}Reads the calls of today and yesterday from the panel's attribution.json (unknown until both{RESET}\n"
+        f"  {DIM}days were counted whole); writes nothing and changes no setting.{RESET}\n"
+        f"  {DIM}--json prints the bswap.mcp/1 document. Exit 1 when nothing could be read.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap capacity tuning [--json] [--compare DAYS]{RESET}\n"
+        f"  {DIM}Which of three habits fills this Mac (test runners that fork a worker per core, typechecks{RESET}\n"
+        f"  {DIM}run again and again, heavy runs around the queue), from the panel's daily counters in{RESET}\n"
+        f"  {DIM}tuning.json. A finding needs three days. --compare N (1 to 35) puts the last N calendar{RESET}\n"
+        f"  {DIM}days beside the N before them; nothing is called better until the later span has three{RESET}\n"
+        f"  {DIM}days. Read-only. Exit 1 when the counters could not be read.{RESET}\n"
+        f"\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap capacity containers [--json]{RESET}\n"
+        f"  {DIM}One read of the containers inside the VM: each one's memory and limit, the total, and{RESET}\n"
+        f"  {DIM}advice when they use less than half of what the VM holds; no advice while more than one{RESET}\n"
+        f"  {DIM}container product runs, as the VM's size is then not known to be this tool's. Changes{RESET}\n"
+        f"  {DIM}nothing. While this Mac's memory is critical no container is read (exit 1). Each run is its{RESET}\n"
+        f"  {DIM}own asking: the once-a-minute bound is the panel's alone. Exit 1, with the reason, when{RESET}\n"
+        f"  {DIM}the containers could not be listed.{RESET}"
     )
 
 
@@ -11489,6 +12279,12 @@ def _cmd_capacity(args: list[str]) -> int:
             return _cmd_capacity_stop(rest)
         if args[action].lower() == "end":
             return _cmd_capacity_end(rest)
+        if args[action].lower() == "mcp":
+            return _cmd_capacity_mcp(rest)
+        if args[action].lower() == "tuning":
+            return _cmd_capacity_tuning(rest)
+        if args[action].lower() == "containers":
+            return _cmd_capacity_containers(rest)
         return _cmd_capacity_orphans(rest)
 
     if any(a in {"-h", "--help", "help"} for a in args):
@@ -11511,7 +12307,8 @@ def _cmd_capacity(args: list[str]) -> int:
                     hint = f" Did you mean `bswap capacity {close[0]}`?"
             print(
                 f"{RED}Unknown option for `bswap capacity`: {arg!r}.{hint} "
-                f"Usage: bswap capacity [sessions|tools|why|orphans|stop <token>] [--json]{RESET}",
+                f"Usage: bswap capacity [sessions|tools|why|orphans|stop <token>|mcp|tuning|containers] "
+                f"[--json]{RESET}",
                 file=sys.stderr,
             )
             return 2
@@ -11519,7 +12316,8 @@ def _cmd_capacity(args: list[str]) -> int:
     settings = _capacity_settings()
     rows = _capacity_live_fleet_rows()
     snap, host = _capacity_sample(rows, settings)
-    room = _capacity_control_room(snap, rows, settings)
+    room = _capacity_control_room(snap, rows, settings, quota=_capacity_room_quota())
+    answer, vendor_lines = _capacity_answer(snap, rows, room, settings)
     extra_notes: list[str] = []
     if not bool(settings.get("capacity_enabled", True)):
         extra_notes.append(
@@ -11527,7 +12325,9 @@ def _cmd_capacity(args: list[str]) -> int:
         )
 
     if as_json:
-        print(json.dumps(_capacity_payload(snap, host, settings, extra_notes, room), indent=2))
+        mcp_cost = _capacity_mcp_cost(snap, rows, settings)
+        print(json.dumps(_capacity_payload(snap, host, settings, extra_notes, room, answer, vendor_lines,
+                                           mcp_cost), indent=2))
         return 0
 
     from . import capacity
@@ -11535,6 +12335,9 @@ def _cmd_capacity(args: list[str]) -> int:
     print(f"{BOLD}{ORANGE}━━━ CAPACITY · THIS MAC ━━━{RESET}\n")
     # SPEC-CAPACITY 13.7: the command opens with the model's start-another sentence.
     print(f"  {BOLD}{_capacity_sentence_colour(room)}{room.start.sentence}{RESET}")
+    # SPEC-CAPACITY 17.1: the needs-you sentence under it, nothing when it is empty.
+    if answer.sentence:
+        print(f"  {GOLD if answer.count else DIM}{answer.sentence}{RESET}")
     print()
     if not getattr(snap, "ok", False):
         print(f"  {GOLD}Not measured.{RESET}")
@@ -11542,6 +12345,8 @@ def _cmd_capacity(args: list[str]) -> int:
         if sub in ("", "sessions"):
             # The sessions keep everything but memory (SPEC-CAPACITY 13.5).
             _print_capacity_room(room)
+        if sub == "sessions":
+            _print_capacity_answer(answer, vendor_lines)
         _print_capacity_notes([*(getattr(snap, "notes", ()) or ()), *extra_notes])
         return 0
 
@@ -11556,6 +12361,7 @@ def _cmd_capacity(args: list[str]) -> int:
         _print_capacity_why(snap, _capacity_arithmetic(snap, host, settings))
     elif sub == "sessions":
         _print_capacity_room(room)
+        _print_capacity_answer(answer, vendor_lines)
         _print_capacity_sessions(snap)
     elif sub == "tools":
         _print_capacity_groups("AI tools", snap.tools, "No AI tool running.")
@@ -11625,6 +12431,433 @@ def _cmd_capacity_orphans(args: list[str]) -> int:
     else:
         _print_capacity_leftovers(leftovers)
     _print_capacity_notes(notes)
+    return 0
+
+
+def _capacity_sub_args(args: list[str], name: str, usage: str) -> tuple[bool, int | None]:
+    """``(as_json, exit code or None)`` for a subcommand whose only option is ``--json``:
+    help prints the capacity help and exits 0, anything else is a usage error (exit 2)."""
+    as_json = False
+    for arg in args:
+        if arg in {"-h", "--help", "help"}:
+            _capacity_help()
+            return as_json, 0
+        if arg in {"--json", "-j"}:
+            as_json = True
+            continue
+        print(f"{RED}Unknown option for `bswap capacity {name}`: {arg!r}. Usage: {usage}{RESET}", file=sys.stderr)
+        return as_json, 2
+    return as_json, None
+
+
+def _cmd_capacity_mcp(args: list[str]) -> int:
+    """``bswap capacity mcp [--json]``: what each session's MCP servers hold (SPEC-CAPACITY 19.1).
+
+    One quick Capacity pass (memory only, no CPU share) and the tool calls since yesterday from the panel's
+    own ``attribution.json``, read once and never written. The sentence, one line per kind in
+    the model's own words, then the doctor's finding when there is one. ``--json`` prints
+    ``mcp.to_json``. A pass that did not read, or a count that could not be built, says so
+    and exits 1: nothing read is never "no MCP server"."""
+    as_json, code = _capacity_sub_args(args, "mcp", "bswap capacity mcp [--json]")
+    if code is not None:
+        return code
+    settings = _capacity_settings()
+    # Asked for by name: counted even while the panel's own sampling is switched off.
+    asked = dict(settings, capacity_enabled=True)
+    rows = _capacity_live_fleet_rows()
+    snap, _host = _capacity_sample(rows, asked, quick=True)
+    notes = [str(n) for n in (getattr(snap, "notes", ()) or ())]
+    if not getattr(snap, "ok", False):
+        if as_json:
+            print("null")
+        print(f"{GOLD}Not measured: the MCP servers were not counted"
+              f"{' (' + '; '.join(notes) + ')' if notes else ''}.{RESET}", file=sys.stderr)
+        return 1
+    cost = _capacity_mcp_cost(snap, rows, asked)
+    if cost is None:
+        if as_json:
+            print("null")
+        print(f"{GOLD}The MCP servers could not be counted in this reading.{RESET}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(_capacity_mcp_json(cost), indent=2))
+        return 0
+    print(f"{BOLD}{ORANGE}━━━ CAPACITY · MCP SERVERS ━━━{RESET}\n")
+    sentence = str(getattr(cost, "sentence", "") or "")
+    print(f"  {BOLD}{sentence or 'No MCP server runs in a live Claude Code session.'}{RESET}")
+    for kind in tuple(getattr(cost, "kinds", ()) or ()):
+        print(f"    {getattr(kind, 'text', '')}")
+    idle_line = _capacity_mcp_idle_line(cost)
+    finding = _capacity_mcp_finding(cost)
+    # The model's finding, when it is the one about idle sessions, says the idle figure itself
+    # with what to do about it: the same numbers are not printed on two lines. No copy of the
+    # finding's rule is kept here: the line is left out only when the finding holds its words.
+    if idle_line and idle_line.split(" (")[0].rstrip(".") not in finding:
+        print(f"  {idle_line}")
+    if finding:
+        print(f"  {GOLD}ℹ {finding}{RESET}")
+    print()
+    return 0
+
+
+def _tuning_module() -> Any:
+    """``cc_usage_widget.tuning`` (SPEC-CAPACITY 19.2), or ``None`` when it cannot be imported."""
+    try:
+        from . import tuning
+    except Exception:
+        return None
+    return tuning
+
+
+def _tuning_finding(finding: Any) -> tuple[str, str, str]:
+    """A finding's ``(key, text, tip)``, as a tuple or as an object with those three names."""
+    try:
+        key, text, tip = finding
+        return str(key), str(text), str(tip)
+    except (TypeError, ValueError):
+        return (str(getattr(finding, "key", "")), str(getattr(finding, "text", "")),
+                str(getattr(finding, "tip", "")))
+
+
+def _tuning_findings(report: Any) -> list[tuple[str, str, str]]:
+    return [_tuning_finding(f) for f in tuple(getattr(report, "findings", ()) or ())]
+
+
+_TUNING_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+"""A tuning record's day as ``tuning`` writes it. ``date.fromisoformat`` alone also takes
+``20261205`` and ``2026-12-05T00:00``, which no record of the module's carries."""
+
+
+def _tuning_record_day(item: Any) -> dt.date | None:
+    """The calendar day of one ``tuning.TuningDay``, from its ``day`` field alone; ``None`` when
+    that is not a ``YYYY-MM-DD`` date."""
+    raw = getattr(item, "day", None)
+    if not isinstance(raw, str) or _TUNING_DAY_RE.fullmatch(raw) is None:
+        return None
+    try:
+        return dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _tuning_spans(days: Any, n: int, today: dt.date) -> tuple[list[Any], list[Any]]:
+    """``(before, after)``: the records of the last *n* calendar days (today included) and of the
+    *n* calendar days before them, oldest first, from what ``tuning.load`` returned (a tuple of
+    ``TuningDay``).
+
+    Calendar days, not the last *n* entries: on a Mac where the panel did not run every day
+    the later span can hold fewer days of counters than it spans, which is exactly when a
+    comparison must not call anything better (SPEC-CAPACITY 19.2). Each record's day is its own
+    ``day`` field; a record without a ``YYYY-MM-DD`` day is left out, never a reason to slice by
+    position, which would compare spans that are not the same calendar days (Z14 of the wave 7
+    fix round). *n* is 1 to 35, which the caller checked: the dates below stay in range."""
+    after_from = today - dt.timedelta(days=n - 1)
+    before_from = after_from - dt.timedelta(days=n)
+    before: list[Any] = []
+    after: list[Any] = []
+    for item in tuple(days) if isinstance(days, (list, tuple)) else ():
+        day = _tuning_record_day(item)
+        if day is None:
+            continue
+        if after_from <= day <= today:
+            after.append(item)
+        elif before_from <= day < after_from:
+            before.append(item)
+    return before, after
+
+
+def _plain_json(value: Any, depth: int = 0) -> Any:
+    """Numbers, words, lists and mappings of them, from dataclasses, mappings and sequences;
+    anything else is ``None``. For the tuning counters, which hold counts and sums only."""
+    if depth > 6:
+        return None
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if is_dataclass(value) and not isinstance(value, type):
+        return {name: _plain_json(getattr(value, name), depth + 1) for name in value.__dataclass_fields__}
+    if isinstance(value, Mapping):
+        return {str(k): _plain_json(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(v, depth + 1) for v in value]
+    return None
+
+
+def _tuning_judged_days(span: Any, key: str) -> int:
+    """The days of *span* (a ``tuning.TuningSpan``) that can judge the habit *key*: the days the
+    queue was on for ``queue_bypass``, which is counted only in such passes, and the measured
+    days for the others, as ``tuning.report`` and ``tuning.compare`` count them."""
+    field = "queue_days" if key == "queue_bypass" else "days"
+    return _optional_int(getattr(span, field, None)) or 0
+
+
+def _tuning_span_word(findings: Mapping[str, Any], key: str, days: int, min_days: int) -> str:
+    if key in findings:
+        return str(findings[key][1])
+    if days < min_days:
+        return f"not judged ({days} day{'s' if days != 1 else ''})"
+    return "not seen"
+
+
+def _cmd_capacity_tuning(args: list[str]) -> int:
+    """``bswap capacity tuning [--json] [--compare DAYS]``: which of the three habits fills this
+    Mac (SPEC-CAPACITY 19.2), from the panel's own daily counters in ``tuning.json``.
+
+    Read-only: it never observes a pass and never writes the counters (the running panel
+    keeps them). A finding needs three days of counters; with fewer it says how many there
+    are. ``--compare N`` (1 to :data:`_TUNING_COMPARE_MAX_DAYS`) puts the last N calendar days
+    beside the N before them and calls a habit better only when the later span has three days.
+    A tuning.json that is there and could not be read (``tuning.load`` gives ``None``) says so
+    and exits 1, ``null`` under --json: unread counters are never zero days (Z13 of the wave 7
+    fix round)."""
+    as_json = False
+    compare: int | None = None
+    usage = "bswap capacity tuning [--json] [--compare DAYS]"
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in {"-h", "--help", "help"}:
+            _capacity_help()
+            return 0
+        if arg in {"--json", "-j"}:
+            as_json = True
+        elif arg == "--compare" or arg.startswith("--compare="):
+            raw = arg.partition("=")[2] if "=" in arg else (args[index + 1] if index + 1 < len(args) else "")
+            index += 0 if "=" in arg else 1
+            try:
+                compare = int(raw)
+            except ValueError:
+                compare = 0
+            if not 1 <= compare <= _TUNING_COMPARE_MAX_DAYS:
+                print(f"{RED}--compare takes a whole number of days, 1 to {_TUNING_COMPARE_MAX_DAYS}. "
+                      f"Usage: {usage}{RESET}", file=sys.stderr)
+                return 2
+        else:
+            print(f"{RED}Unknown option for `bswap capacity tuning`: {arg!r}. Usage: {usage}{RESET}",
+                  file=sys.stderr)
+            return 2
+        index += 1
+
+    tuning = _tuning_module()
+    if tuning is None:
+        print(f"{GOLD}The tuning counters cannot be read: this build has no tuning module.{RESET}", file=sys.stderr)
+        return 1
+    min_days = int(getattr(tuning, "MIN_DAYS", _TUNING_MIN_DAYS))
+    try:
+        days = tuning.load(path=str(_data_home() / "tuning.json"))
+    except Exception:
+        days = None
+    if days is None:
+        # There and not read (no permission, a folder, not JSON, another schema): unread
+        # counters are not zero days, so nothing below may count them.
+        if as_json:
+            print("null")
+        print(f"{GOLD}The tuning counters could not be read.{RESET}", file=sys.stderr)
+        return 1
+    try:
+        # Days of counters are the days with a measured pass, as the module counts them: a day
+        # it kept with no pass read is no evidence, and tuning.report makes no finding from it.
+        count = int(tuning.span(days).days)
+    except Exception as exc:
+        print(f"{GOLD}The tuning counters could not be read ({type(exc).__name__}).{RESET}", file=sys.stderr)
+        return 1
+    schema = str(getattr(tuning, "TUNING_SCHEMA", "bswap.tuning/1"))
+
+    if compare is None:
+        try:
+            # The module's own rule: no finding from fewer than three days of counters.
+            findings = _tuning_findings(tuning.report(days))
+        except Exception as exc:
+            print(f"{GOLD}The tuning report could not be made ({type(exc).__name__}).{RESET}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps({
+                "schema": schema,
+                "days": count,
+                "enough_days": count >= min_days,
+                "findings": [{"key": k, "text": t, "tip": p} for k, t, p in findings],
+            }, indent=2))
+            return 0
+        print(f"{BOLD}{ORANGE}━━━ CAPACITY · TUNING ━━━{RESET}\n")
+        if count < min_days:
+            print(f"  {GOLD}Not three days of counters yet: {count} day{'s' if count != 1 else ''} so far.{RESET}")
+            print(f"  {DIM}The running panel counts each day; a finding needs three.{RESET}")
+        elif not findings:
+            print(f"  {GREEN}None of the three habits shows in {count} days of counters.{RESET}")
+        for _key, text, tip in findings:
+            print(f"  {text}")
+            print(f"    {DIM}{tip}{RESET}")
+        print()
+        return 0
+
+    before, after = _tuning_spans(days, compare, dt.date.fromtimestamp(_now_ts()))
+    try:
+        found_before = {k: (k, t, p) for k, t, p in _tuning_findings(tuning.report(before))}
+        found_after = {k: (k, t, p) for k, t, p in _tuning_findings(tuning.report(after))}
+        # Both spans' counters and each habit's verdict, by the module's own rule (better only
+        # when the later span has three days that can judge it); no second copy of it here.
+        compared = tuning.compare(before, after)
+        verdicts = {str(k): str(v) for k, v in tuple(getattr(compared, "verdicts", ()) or ())}
+        span_before, span_after = compared.before, compared.after
+    except Exception as exc:
+        print(f"{GOLD}The tuning report could not be made ({type(exc).__name__}).{RESET}", file=sys.stderr)
+        return 1
+    n_before, n_after = _tuning_judged_days(span_before, ""), _tuning_judged_days(span_after, "")
+    counters = _plain_json(compared)
+    rows = []
+    for key in (*_TUNING_KEYS, *sorted((set(found_before) | set(found_after)) - set(_TUNING_KEYS))):
+        rows.append({
+            "key": key,
+            "before": _tuning_span_word(found_before, key, _tuning_judged_days(span_before, key), min_days),
+            "after": _tuning_span_word(found_after, key, _tuning_judged_days(span_after, key), min_days),
+            "verdict": verdicts.get(key, ""),
+        })
+    if as_json:
+        print(json.dumps({
+            "schema": schema,
+            "days": count,
+            "compare_days": compare,
+            "before_days": n_before,
+            "after_days": n_after,
+            "habits": rows,
+            "counters": counters,
+        }, indent=2))
+        return 0
+    print(f"{BOLD}{ORANGE}━━━ CAPACITY · TUNING, BEFORE AND AFTER ━━━{RESET}\n")
+    print(f"  The last {compare} day{'s' if compare != 1 else ''} ({n_after} with counters) beside the "
+          f"{compare} before them ({n_before} with counters)")
+    for row in rows:
+        print(f"    {BOLD}{row['key']}{RESET}")
+        print(f"      before  {row['before']}")
+        print(f"      after   {row['after']}")
+        if row["verdict"]:
+            colour = GREEN if row["verdict"] == "better" else DIM
+            print(f"      {colour}{row['verdict']}{RESET}")
+    if n_after < min_days:
+        print(f"  {DIM}ℹ Nothing is called better until the later span has three days.{RESET}")
+    print()
+    return 0
+
+
+def _containers_module() -> Any:
+    """``cc_usage_widget.containers`` (SPEC-CAPACITY 19.3), or ``None`` when it cannot be imported."""
+    try:
+        from . import containers
+    except Exception:
+        return None
+    return containers
+
+
+def _containers_vm_held(snap: Any) -> bool:
+    """Whether this reading holds a container VM group (``container_vm``) at all: with one and no
+    figure from ``containers.vm_bytes_for`` the VM's size is there but not known to be this
+    tool's (more than one container product runs, or one whose owner was not read)."""
+    if snap is None or getattr(snap, "ok", False) is not True:
+        return False
+    groups = tuple(getattr(snap, "tools", ()) or ()) + tuple(getattr(snap, "other_apps", ()) or ())
+    return any(getattr(group, "key", "") == "container_vm" for group in groups)
+
+
+def _containers_json(read: Any) -> dict[str, Any]:
+    """One read for ``--json``: each row's name, memory and limit (bytes; null when unread)."""
+    return {
+        "ok": bool(getattr(read, "ok", False)),
+        "read_at": _optional_float(getattr(read, "read_at", None)),
+        "rows": [
+            {"name": str(name), "bytes": _optional_int(size), "limit": _optional_int(limit)}
+            for name, size, limit in tuple(getattr(read, "rows", ()) or ())
+        ],
+        "vm_bytes": _optional_int(getattr(read, "vm_bytes", None)),
+        "used_bytes": _optional_int(getattr(read, "used_bytes", None)),
+        "advice": str(getattr(read, "advice", "") or ""),
+        "note": str(getattr(read, "note", "") or ""),
+    }
+
+
+def _cmd_capacity_containers(args: list[str]) -> int:
+    """``bswap capacity containers [--json]``: one read of the containers inside the VM
+    (SPEC-CAPACITY 19.3) through ``containers.read``, with the VM's size from one quick pass.
+
+    Each container's name, memory and limit, the totals and the advice. A container's name is
+    printed here and nowhere else: never logged, never written. A read that failed says why in
+    its own note and exits 1. Nothing here changes the VM.
+
+    While this command's own Capacity reading is critical no container is read (a read is a
+    process start): one sentence, exit 1, ``null`` under --json (Z1 of the wave 7 fix round).
+    The panel's once-a-minute bound is not kept here: a command a person runs is its own asking.
+    The VM's size is ``containers.vm_bytes_for`` alone, one container product's VM; with none
+    (two products, an owner not read) there is no advice and the line says the size is not
+    known to be this tool's (Z9)."""
+    as_json, code = _capacity_sub_args(args, "containers", "bswap capacity containers [--json]")
+    if code is not None:
+        return code
+    from . import capacity
+
+    containers = _containers_module()
+    read: Any = None
+    note = ""
+    vm_unowned = False
+    if containers is None:
+        note = "this build has no containers reader"
+    elif not _capacity_live_reads_allowed():
+        note = "containers are not read under CC_USAGE_WIDGET_NO_REVEAL"
+    else:
+        snap, _host = _capacity_sample((), _capacity_settings(), quick=True)
+        if getattr(snap, "state", "") == capacity.STATE_CRITICAL:
+            if as_json:
+                print("null")
+            print(f"{GOLD}The containers are not listed while this Mac's memory is critical.{RESET}",
+                  file=sys.stderr)
+            return 1
+        try:
+            vm_bytes = containers.vm_bytes_for(snap)
+        except Exception:
+            vm_bytes = None  # no figure known to be this tool's: no advice, never a guess
+        vm_unowned = vm_bytes is None and _containers_vm_held(snap)
+        try:
+            read = containers.read(vm_bytes=vm_bytes)
+        except Exception as exc:
+            note = f"the read failed ({type(exc).__name__})"
+    if read is not None and not getattr(read, "ok", False):
+        note = str(getattr(read, "note", "") or "") or "the read failed"
+    if read is None or not getattr(read, "ok", False):
+        if as_json:
+            doc = _containers_json(read) if read is not None else {
+                "ok": False, "read_at": None, "rows": [], "vm_bytes": None, "used_bytes": None,
+                "advice": "", "note": note,
+            }
+            print(json.dumps(doc, indent=2))
+        print(f"{GOLD}The containers could not be listed: {note}.{RESET}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(_containers_json(read), indent=2))
+        return 0
+
+    def size(value: Any) -> str:
+        known = _optional_int(value)
+        return capacity.fmt_size(known) if known is not None and known >= 0 else "–"
+
+    rows = tuple(getattr(read, "rows", ()) or ())
+    print(f"{BOLD}{ORANGE}━━━ CAPACITY · CONTAINERS ━━━{RESET}\n")
+    if not rows:
+        print(f"  {DIM}No container is running.{RESET}")
+    else:
+        width = min(32, max(len("container"), *(len(str(r[0])) for r in rows)))
+        print(f"    {DIM}{'container':<{width}}  {'memory':>9}  {'limit':>9}{RESET}")
+        for name, used, limit in rows:
+            label = str(name) if len(str(name)) <= width else str(name)[: width - 1] + "…"
+            print(f"    {label:<{width}}  {size(used):>9}  {size(limit):>9}")
+    vm = getattr(read, "vm_bytes", None)
+    if _optional_int(vm) is not None:
+        vm_words = f"the VM holds {size(vm)}"
+    elif vm_unowned:
+        vm_words = "the VM's size is not known to be this tool's"
+    else:
+        vm_words = "the VM holds an amount that was not read"
+    print(f"  Together {size(getattr(read, 'used_bytes', None))}  ·  {vm_words}")
+    advice = str(getattr(read, "advice", "") or "")
+    if advice:
+        print(f"  {GOLD}{advice}{RESET}")
+    print()
     return 0
 
 
@@ -11766,7 +12999,7 @@ def _cmd_capacity_stop(
     if force:
         result = capacity_stop.force_stop(pid, start_us, judge=engine.judge, identity=engine.identity, killer=killer)
     else:
-        result = capacity_stop.stop(pid, start_us, judge=engine.judge, killer=killer)
+        result = capacity_stop.stop(pid, start_us, judge=engine.judge, identity=engine.identity, killer=killer)
 
     label = result.label or verdict.label or token
     if result.outcome == capacity_stop.OUTCOME_REFUSED:
@@ -11938,16 +13171,18 @@ ROOM_USAGE_EXIT = 1
 ROOM_REREAD_S = 5.0
 """``--wait`` re-reads the file this often (SPEC 16.1)."""
 ROOM_WAIT_CAP_S = 3600.0
-_ROOM_USAGE = "Usage: bswap room [--json] [--wait SECONDS] [--max-age SECONDS]"
+_ROOM_USAGE = "Usage: bswap room [--json] [--wait SECONDS] [--max-age SECONDS] [--for session|heavy|fanout:N]"
 
 
 def _room_help() -> None:
     print(
-        f"{BOLD}Usage:{RESET} {ORANGE}bswap room [--json] [--wait SECONDS] [--max-age SECONDS]{RESET}\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap room [--json] [--wait SECONDS] [--max-age SECONDS] [--for SCOPE]{RESET}\n"
         "  Whether this Mac has room for one more agent, as the usage bar last answered it.\n"
         "  Reads the panel's answer file; never measures the Mac itself.\n"
         "  --wait S      while the machine says no, read again every 5 s, for at most S seconds\n"
         "  --max-age S   an answer older than S seconds (default 60) is unknown\n"
+        "  --for SCOPE   session (the default answer), heavy (no while a heavy check waits for a lane)\n"
+        "                or fanout:N (N from 1 to 64: yes when N more fit, tight when at least one does)\n"
         "  Exit status (the machine half): 0 yes, 2 tight, 3 no, 4 unknown; 1 a usage error."
     )
 
@@ -11977,6 +13212,7 @@ def _cmd_room(
     as_json = False
     wait = 0.0
     max_age = room_mod.MAX_AGE_SECONDS
+    scope: str | None = None
     i = 0
     while i < len(args):
         arg = args[i]
@@ -11985,6 +13221,19 @@ def _cmd_room(
             return 0
         if arg in {"--json", "-j"}:
             as_json = True
+        elif arg.split("=", 1)[0] == "--for":
+            if "=" in arg:
+                value = arg.split("=", 1)[1]
+            else:
+                value = args[i + 1] if i + 1 < len(args) else ""
+                i += 1
+            try:
+                room_mod.parse_scope(value)
+            except ValueError:
+                print(f"{RED}`--for` takes session, heavy or fanout:N with N from 1 to {room_mod.FANOUT_MAX}, "
+                      f"not {value!r}. {_ROOM_USAGE}{RESET}", file=sys.stderr)
+                return ROOM_USAGE_EXIT
+            scope = value
         elif arg.split("=", 1)[0] in {"--wait", "--max-age"}:
             flag = arg.split("=", 1)[0]
             if "=" in arg:
@@ -12011,7 +13260,10 @@ def _cmd_room(
         i += 1
 
     def read() -> dict[str, Any] | None:
-        return room_mod.read_room(path, max_age=max_age, now=clock())
+        found = room_mod.read_room(path, max_age=max_age, now=clock())
+        # The scoped answer (SPEC 18.3): its machine half is what --wait waits on and what the
+        # exit status follows. Without --for the answer is read exactly as before.
+        return found if scope is None else room_mod.answer_for(found, scope)
 
     def machine_of(doc: dict[str, Any] | None) -> str:
         return "unknown" if doc is None else str(doc.get("machine") or "unknown")
@@ -12030,7 +13282,14 @@ def _cmd_room(
         print(json.dumps(doc if doc is not None else {"schema": room_mod.ROOM_SCHEMA, "machine": "unknown",
                                                       "verdict": "unknown"}, indent=2))
         return status
-    for line in room_mod.room_words(doc, now=clock()):
+    if scope is not None and doc is not None and "written_at" not in doc:
+        # A scoped unknown carries no answer: the words are the unknown answer's own.
+        lines = room_mod.room_words(None, now=clock())
+    else:
+        lines = room_mod.room_words(doc, now=clock())
+    if scope is not None:
+        lines.insert(1, room_mod.scope_words(scope))
+    for line in lines:
         print(line)
     return status
 
@@ -12153,7 +13412,8 @@ def _cmd_apps(
         if want_json:
             print(json.dumps({"schema": "bswap.apps/1", "apps": [
                 {"key": o.key, "name": o.title, "footprint": o.footprint, "procs": o.procs,
-                 "can_quit": o.can_quit, "can_restart": o.can_restart, "note": o.note} for o in offers]}, indent=2))
+                 "can_quit": o.can_quit, "can_restart": o.can_restart, "note": o.note,
+                 "figure_note": str(getattr(o, "figure_note", "") or "")} for o in offers]}, indent=2))
             return 0
         if not bool(getattr(snap, "ok", False)):
             print(f"{GOLD}The memory reading failed, so no app is listed.{RESET}")
@@ -12168,6 +13428,9 @@ def _cmd_apps(
             size = "—" if offer.footprint is None else capacity.fmt_size(offer.footprint)
             procs = f"{offer.procs} process{'' if offer.procs == 1 else 'es'}"
             print(f"  {offer.title:<24} {size:>8}  {procs:<14} {_apps_row_words(offer)}")
+            figure_note = str(getattr(offer, "figure_note", "") or "")
+            if figure_note:
+                print(f"  {'':<24} {DIM}{figure_note}{RESET}")
         return 0
     wanted = " ".join(words)
     matches = [o for o in offers if o.title == wanted] or [o for o in offers if o.title.casefold() == wanted.casefold()]
@@ -12417,9 +13680,11 @@ def _worktrees_load_sizes(engine: Any, home: Path | None = None) -> bool:
         return False  # a size not read is a dash, never a failed command
 
 
-def _worktrees_session_dirs() -> list[str | None]:
-    """The working folders of the live sessions, read now."""
-    return [getattr(row, "cwd", None) for row in _capacity_fleet_rows()]
+def _worktrees_session_dirs() -> list[tuple[str | None, float | None]]:
+    """The live sessions, read now: each one's working folder WITH its start (the fleet row's
+    ``started_at``), because SPEC 17.6 keeps a worktree made after a live session of its
+    repository started, and a folder alone would be a session of unknown start."""
+    return [(getattr(row, "cwd", None), getattr(row, "started_at", None)) for row in _capacity_fleet_rows()]
 
 
 def _worktrees_open(engine_factory: Callable[[], Any] | None) -> tuple[Any, str]:
@@ -12624,13 +13889,14 @@ def _worktrees_help() -> None:
     from . import worktrees
 
     print(
-        f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees [--json] [--wait SECONDS] [--all]{RESET}\n"
+        f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees [--json] [--wait SECONDS] [--all] [--group GROUP]{RESET}\n"
         f"  {DIM}Every git worktree the panel can find, by what could be lost first. It looks in the folders of{RESET}\n"
         f"  {DIM}live sessions and of every process of yours, in Codex's worktree folder and in the folder the{RESET}\n"
         f"  {DIM}worktree_root setting names; a repository none of these lead to is not counted.{RESET}\n"
         f"  {DIM}It reads for {_WORKTREES_WAIT_S:.0f} s and prints what it has, saying when the read is partial.{RESET}\n"
         f"  {DIM}--wait SECONDS  read for this long instead{RESET}\n"
         f"  {DIM}--all           read to the end (minutes on a busy Mac), with a progress line on stderr{RESET}\n"
+        f"  {DIM}--group GROUP   only safe, yours, local, work or kept (rows and counts alike){RESET}\n"
         f"  {DIM}--json / -j     schema {_WORKTREES_SCHEMA}: {', '.join(_WORKTREES_JSON_KEYS)};{RESET}\n"
         f"  {DIM}                \"counts\" has every state ({', '.join(worktrees.WORKTREE_STATES)}),{RESET}\n"
         f"  {DIM}                each row has {', '.join(_WORKTREES_ROW_KEYS)}.{RESET}\n"
@@ -12638,7 +13904,8 @@ def _worktrees_help() -> None:
         f"\n"
         f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees why <token>{RESET}\n"
         f"  {DIM}Every rule for the Trash, in order, with its outcome for that folder now (held, did not hold,{RESET}\n"
-        f"  {DIM}could not be read), and why it is kept.{RESET}\n"
+        f"  {DIM}could not be read), and why it is kept; then its size measured now (du, at most 10 s){RESET}\n"
+        f"  {DIM}beside the at-least figure of the last walk.{RESET}\n"
         f"\n"
         f"{BOLD}Usage:{RESET} {ORANGE}bswap worktrees trash <token>{RESET}\n"
         f"  {DIM}Moves one folder of any group to the Trash, after saying what it is, what only it holds and{RESET}\n"
@@ -12686,6 +13953,7 @@ def _cmd_worktrees(
 
     as_json = read_all = False
     wait = _WORKTREES_WAIT_S
+    group: str | None = None
     i = 0
     while i < len(args):
         arg = args[i]
@@ -12697,6 +13965,15 @@ def _cmd_worktrees(
             as_json = True
         elif arg == "--all":
             read_all = True
+        elif arg == "--group" or arg.startswith("--group="):
+            value = arg.split("=", 1)[1] if "=" in arg else (args[i + 1] if i + 1 < len(args) else "")
+            if "=" not in arg:
+                i += 1
+            if value.strip().lower() not in _WORKTREES_GROUPS:
+                return _wt_usage_error(
+                    f"`--group` takes one of {', '.join(_WORKTREES_GROUPS)}, not {value!r}."
+                )
+            group = value.strip().lower()
         elif arg == "--wait" or arg.startswith("--wait="):
             value = arg.split("=", 1)[1] if "=" in arg else (args[i + 1] if i + 1 < len(args) else "")
             if "=" not in arg:
@@ -12748,6 +14025,8 @@ def _cmd_worktrees(
             )
     elif snap is not None:
         notes = [*(str(n) for n in snap.notes), *notes]
+    if ok and group is not None:
+        snap = _wt_only_group(snap, group)
 
     if as_json:
         print(json.dumps(_worktrees_payload(snap if ok else None, notes), indent=2))
@@ -12759,9 +14038,58 @@ def _cmd_worktrees(
         print()
         _print_capacity_notes(notes)
         return 0
+    if group is not None:
+        print(f"  {DIM}Only the group {group}: {_WORKTREES_GROUP_WORDS[group]}.{RESET}")
     _print_worktrees_view(snap)
     _print_capacity_notes(notes)
     return 0
+
+
+_WORKTREES_GROUPS: tuple[str, ...] = ("safe", "yours", "local", "work", "kept")
+"""What ``--group`` takes: the four tiers of ``worktrees.WORKTREE_TIERS`` and ``kept`` (no
+tier: kept, or not judged yet)."""
+_WORKTREES_GROUP_WORDS: dict[str, str] = {
+    "safe": "made by Claude Code and safe to move",
+    "yours": "made by you or another tool, otherwise safe",
+    "local": "holding ignored files that are not caches",
+    "work": "holding work only that folder has",
+    "kept": "kept, or not judged yet",
+}
+
+
+def _wt_only_group(snap: Any, group: str) -> Any:
+    """*snap* with only the rows of *group*, so every count and list drawn from it (the text,
+    the JSON's ``total``, ``counts`` and ``rows``) is the group's and nothing else's."""
+    import dataclasses
+
+    wanted = "" if group == "kept" else group
+    items = tuple(i for i in (getattr(snap, "items", ()) or ()) if str(getattr(i, "tier", "") or "") == wanted)
+    if dataclasses.is_dataclass(snap) and not isinstance(snap, type):
+        return dataclasses.replace(snap, items=items)
+    clone = SimpleNamespace(**vars(snap))
+    clone.items = items
+    return clone
+
+
+def _wt_aside_line(snap: Any) -> str | None:
+    """``Moved aside earlier: 3 folders, at least 1.2 GB`` for the ``.ccd-trash`` folders an
+    earlier tool left (``WorktreeSnapshot.aside``, read with a default: another lane adds it).
+    ``None`` when the snapshot has none. No name of theirs is ever printed."""
+    from . import capacity
+
+    aside = getattr(snap, "aside", None)
+    if aside is None:
+        return None
+    count = getattr(aside, "count", None)
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+        return None
+    noun = "folder" if count == 1 else "folders"
+    size = getattr(aside, "size_min", None)
+    if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+        words = f"at least {capacity.fmt_size(size)}" + (" (partial)" if getattr(aside, "partial", False) else "")
+    else:
+        words = "size not read"
+    return f"Moved aside earlier: {count} {noun}, {words}"
 
 
 def _print_worktrees_view(snap: Any) -> None:
@@ -12775,6 +14103,9 @@ def _print_worktrees_view(snap: Any) -> None:
     # "in 23 of 85 repositories": most repositories a source leads to hold no worktree.
     print(f"  {BOLD}{len(items)} {noun} in {worktrees.repos_phrase(snap)}{RESET}{partial}")
     print(f"  {DIM}Looked in: {sources}. A repository none of these lead to is not counted.{RESET}")
+    aside = _wt_aside_line(snap)
+    if aside:
+        print(f"  {DIM}{aside}. Nothing here offers to delete them.{RESET}")
     print()
 
     by_state: dict[str, list[Any]] = {state: [] for state in worktrees.WORKTREE_STATES}
@@ -12885,8 +14216,59 @@ def _print_wt_verdict(verdict: Any) -> None:
         print(f"  {n:>2}. {colour}{_WORKTREES_OUTCOME_WORDS[outcome]:<17}{RESET} {_WORKTREES_RULE_WORDS.get(rule, rule)}")
 
 
-def _cmd_worktrees_why(args: list[str], *, engine_factory: Callable[[], Any] | None = None) -> int:
-    """``bswap worktrees why <token>``: every rule of SPEC 14.4 in order, from a fresh judge."""
+WORKTREES_DU_TIMEOUT_S = 10.0
+"""``bswap worktrees why`` measures one folder with ``du`` for at most this long (SPEC 18.2)."""
+
+
+def _wt_measure_du(path: str, *, timeout: float = WORKTREES_DU_TIMEOUT_S) -> int | None:
+    """The bytes ``du -sk`` counts in *path*, or ``None``: it did not finish inside *timeout*,
+    failed, or printed something that is not a number. An argv list, never a shell string: a
+    folder name is never read as a command. Nothing is written."""
+    try:
+        done = subprocess.run(["du", "-sk", path], capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if done.returncode != 0:
+        return None
+    first = (done.stdout or "").split("\t", 1)[0].split(None, 1)
+    if not first or not first[0].isdigit():
+        return None
+    return int(first[0]) * 1024
+
+
+def _wt_size_lines(engine: Any, token: str, measure: Callable[[str], int | None]) -> list[str]:
+    """``Size: measured 1.3 GB now · at least 1.2 GB by the last walk``. Each half is said to be
+    unknown when it was not read: no zero, no guess. The folder's path goes to *measure* only."""
+    from . import capacity
+
+    measured: int | None = None
+    path_of = getattr(engine, "path_of", None)
+    path = path_of(token) if callable(path_of) else None
+    if path:
+        try:
+            measured = measure(str(path))
+        except Exception:
+            measured = None
+    walked: int | None = None
+    try:
+        rec = (engine.export_sizes() or {}).get(token) if callable(getattr(engine, "export_sizes", None)) else None
+        value = rec.get("bytes") if isinstance(rec, Mapping) else None
+        walked = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    except Exception:
+        walked = None
+    now_words = f"measured {capacity.fmt_size(measured)} now" if measured is not None else "not measured"
+    walk_words = f"at least {capacity.fmt_size(walked)} by the last walk" if walked is not None else "not walked yet"
+    return [f"  Size: {now_words} · {walk_words}"]
+
+
+def _cmd_worktrees_why(
+    args: list[str],
+    *,
+    engine_factory: Callable[[], Any] | None = None,
+    measure: Callable[[str], int | None] | None = None,
+) -> int:
+    """``bswap worktrees why <token>``: every rule of SPEC 14.4 in order, from a fresh judge,
+    then the folder's size measured now (*measure*, ``du`` by default) beside the last walk's."""
     from . import worktrees_trash
 
     token, rc = _wt_parse_token(args, "why")
@@ -12904,6 +14286,8 @@ def _cmd_worktrees_why(args: list[str], *, engine_factory: Callable[[], Any] | N
     else:
         print(f"  {GOLD}Kept: {worktrees_trash.refusal_sentence(verdict.refusal)}{RESET}")
     _print_wt_tier(verdict, token)
+    for line in _wt_size_lines(engine, token, measure or _wt_measure_du):
+        print(line)
     return 0
 
 
@@ -12981,6 +14365,7 @@ def _cmd_worktrees_trash(
     if engine is None:
         return rc
     verdict = engine.judge(token)
+    stamp = engine.created_of(token)  # the row as read with this verdict: handed to the move below
     label = f"{verdict.repo} / {verdict.name}"
     tier = str(getattr(verdict, "tier", "") or "")
     if not tier and verdict.offered:
@@ -13032,7 +14417,11 @@ def _cmd_worktrees_trash(
         engine.set_session_dirs([d for d in sessions_now() if d])
     # The person agreed to this folder as it is now: the same tier, read again after the yes.
     # An offered folder keeps today's rule (all ten, read again); any other keeps its tier.
-    result = worktrees_trash.trash(token, engine=engine, allow=None if verdict.offered else (tier,), trasher=trasher)
+    # It judges and moves in one call, so the stamp is the one read now, with the verdict
+    # printed above in hand: a folder made under the same token while the question waited is
+    # refused as changed.
+    result = worktrees_trash.trash(token, engine=engine, allow=None if verdict.offered else (tier,), trasher=trasher,
+                                   expect_created=stamp)
     name = result.name or verdict.name
     if result.outcome == worktrees_trash.OUTCOME_MOVED:
         print(f"{GREEN}✓ {result.repo or verdict.repo} / {name}: {result.message}{RESET}")
@@ -13206,6 +14595,7 @@ def _capacity_doctor_json(view: Mapping[str, Any]) -> dict[str, Any]:
     snap = view["snap"]
     panel = view["panel"]
     cap_mb = _capacity_self_cap_mb(view["settings"])
+    budget_mb = _capacity_self_budget_mb(view["settings"])
     ok = bool(getattr(snap, "ok", False)) if snap is not None else False
     machine = snap.machine if ok else None
     largest = _capacity_largest(snap) if ok else None
@@ -13244,9 +14634,14 @@ def _capacity_doctor_json(view: Mapping[str, Any]) -> dict[str, Any]:
             "footprint_bytes": footprint,
             "self_cap_mb": cap_mb,
             "over_cap": bool(footprint is not None and int(footprint) > cap_mb * capacity.MIB),
+            # SPEC-CAPACITY 19.5; null when the footprint was not read (never "within").
+            "self_budget_mb": budget_mb,
+            "over_budget": None if footprint is None else int(footprint) > budget_mb * capacity.MIB,
         },
         "issues": list(view["issues"]),
         "notes": [str(n) for n in (getattr(snap, "notes", ()) or ())] if snap is not None else [],
+        # SPEC-CAPACITY 19.1: the doctor's MCP finding, "" when none; it is never an issue.
+        "mcp_finding": str(view.get("mcp_finding", "") or ""),
     }
 
 
@@ -13265,6 +14660,25 @@ def _capacity_panel_text(view: Mapping[str, Any]) -> str:
         f"PID {panel.get('pid')} · {capacity.fmt_size(footprint)} "
         f"(cap {_capacity_self_cap_mb(view['settings'])} MB)"
     )
+
+
+def _capacity_budget_text(view: Mapping[str, Any]) -> str:
+    """The doctor's one line on the panel's footprint against ``capacity_self_budget_mb``
+    (SPEC-CAPACITY 19.5). An unread footprint is said to be unread, never within budget."""
+    from . import capacity
+
+    budget = _capacity_self_budget_mb(view["settings"])
+    panel = view["panel"]
+    if panel.get("running") is None:
+        return f"Panel budget: {budget} MB (capacity_self_budget_mb); the footprint was not read"
+    if not panel.get("running"):
+        return f"Panel budget: {budget} MB (capacity_self_budget_mb); no panel runs to compare"
+    footprint = panel.get("footprint")
+    if footprint is None:
+        return f"Panel budget: {budget} MB (capacity_self_budget_mb); the footprint could not be read"
+    if int(footprint) > budget * capacity.MIB:
+        return f"Panel budget: {capacity.fmt_size(footprint)}, above its {budget} MB (capacity_self_budget_mb)"
+    return f"Panel budget: {capacity.fmt_size(footprint)} of {budget} MB (capacity_self_budget_mb)"
 
 
 def _print_capacity_doctor_section(view: Mapping[str, Any]) -> None:
@@ -13288,6 +14702,10 @@ def _print_capacity_doctor_section(view: Mapping[str, Any]) -> None:
                 f"     Memory wanted {capacity.fmt_gb(m.wanted)} of {capacity.fmt_gb(m.ram_total)} RAM"
                 f"  │  swap {capacity.fmt_gb(m.swap_used)} of {capacity.fmt_gb(m.swap_total)}"
             )
+            if _optional_float(getattr(m, "load15", None)) is not None:
+                # SPEC-CAPACITY 19.5: only when the 15-minute load was read.
+                words = _machine_load_words(m)
+                print(f"     {words[0].upper()}{words[1:]}")
         largest = _capacity_largest(snap)
         if largest is not None:
             print(f"     Largest holder: {largest[0]} ({largest[1]}) {capacity.fmt_size(largest[2])}")
@@ -13299,8 +14717,13 @@ def _print_capacity_doctor_section(view: Mapping[str, Any]) -> None:
                 f"{DIM}(`bswap capacity orphans`){RESET}"
             )
     print(f"     Panel footprint: {_capacity_panel_text(view)}")
+    print(f"     {_capacity_budget_text(view)}")
     for note in (getattr(snap, "notes", ()) or ()) if snap is not None else ():
         print(f"     {DIM}ℹ {note}{RESET}")
+    finding = str(view.get("mcp_finding", "") or "")
+    if finding:
+        # A finding, not an issue (SPEC-CAPACITY 19.1): it is counted nowhere and changes no exit code.
+        print(f"     {DIM}ℹ {finding}{RESET}")
     for issue in view["issues"]:
         print(f"     {RED}⚠ {issue}{RESET}")
     if not view["issues"] and snap is not None and getattr(snap, "ok", False):
@@ -13570,11 +14993,11 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "handoff": ("--install-skill", "--note", "--slot"),
     "account-dialog": ("on", "off", "status"),
     "doctor": ("--fix", "--json", "--strict"),
-    "capacity": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "--json", "--force", "--yes"),
-    "cap": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "--json", "--force", "--yes"),
-    "machine": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "--json", "--force", "--yes"),
-    "worktrees": ("why", "trash", "--json", "--wait", "--all"),
-    "room": ("--json", "--wait", "--max-age"),
+    "capacity": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "mcp", "tuning", "containers", "--json", "--force", "--yes", "--compare"),
+    "cap": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "mcp", "tuning", "containers", "--json", "--force", "--yes", "--compare"),
+    "machine": ("sessions", "tools", "why", "orphans", "leftovers", "stop", "end", "mcp", "tuning", "containers", "--json", "--force", "--yes", "--compare"),
+    "worktrees": ("why", "trash", "--json", "--wait", "--all", "--group"),
+    "room": ("--json", "--wait", "--max-age", "--for"),
     "apps": ("quit", "restart", "--json"),
     "dashboard": ("--no-open", "--path"),
     "update": ("--force", "--no-runtime"),
@@ -13733,8 +15156,11 @@ def _cmd_help() -> int:
     print(f"  {ORANGE}bswap capacity [sessions|tools|why] [--json]{RESET} How full this Mac is, who holds it & how many more sessions fit (aliases: cap, machine)")
     print(f"  {ORANGE}bswap capacity orphans [--json]{RESET} Developer processes nobody is waiting for, each with its token (alias: leftovers)")
     print(f"  {ORANGE}bswap capacity stop <token> [--force] [--yes]{RESET} Stop one leftover by its token, after it says what and why and asks")
-    print(f"  {ORANGE}bswap room [--json] [--wait SECONDS] [--max-age SECONDS]{RESET} Whether this Mac has room for one more agent (exit 0 yes, 2 tight, 3 no, 4 unknown)")
-    print(f"  {ORANGE}bswap worktrees [--json] [--wait SECONDS] [--all]{RESET} Git worktrees by what could be lost, and which may go to the Trash")
+    print(f"  {ORANGE}bswap capacity mcp [--json]{RESET} The MCP servers every session starts: sessions, memory and calls since yesterday")
+    print(f"  {ORANGE}bswap capacity tuning [--json] [--compare DAYS]{RESET} Which habit fills this Mac, from three days of the panel's counters")
+    print(f"  {ORANGE}bswap capacity containers [--json]{RESET} The containers inside the VM: memory, limits and whether the VM is too big")
+    print(f"  {ORANGE}bswap room [--json] [--wait SECONDS] [--max-age SECONDS] [--for session|heavy|fanout:N]{RESET} Whether this Mac has room for one more agent, a heavy check or N more agents (exit 0 yes, 2 tight, 3 no, 4 unknown)")
+    print(f"  {ORANGE}bswap worktrees [--json] [--wait SECONDS] [--all] [--group safe|yours|local|work|kept]{RESET} Git worktrees by what could be lost, and which may go to the Trash")
     print(f"  {ORANGE}bswap worktrees why <token>{RESET} Every rule for the Trash with its outcome for one folder")
     print(f"  {ORANGE}bswap worktrees trash <token>{RESET} Move one folder every rule allows to the Trash, after asking (no --yes)")
     print(f"  {ORANGE}bswap apps [--json]{RESET} The apps holding the most memory, and whether Quit and Restart are offered")
@@ -13863,10 +15289,12 @@ def _run_cswap(args: list[str], *, show_banner: bool = False) -> int:
         capture_output=True,
         text=True,
     )
+    # The runtime's own colours go when ours do (RESET blanked = colour off for this process).
+    plain = (lambda text: _ANSI_RE.sub("", text)) if not RESET else (lambda text: text)
     if proc.stdout:
-        sys.stdout.write(sanitize_cswap_output(proc.stdout, is_json=is_json))
+        sys.stdout.write(plain(sanitize_cswap_output(proc.stdout, is_json=is_json)))
     if proc.stderr:
-        cleaned_err = sanitize_cswap_output(proc.stderr, is_json=False)
+        cleaned_err = plain(sanitize_cswap_output(proc.stderr, is_json=False))
         if cleaned_err:
             sys.stderr.write(cleaned_err)
     return proc.returncode
@@ -14023,6 +15451,15 @@ def _dispatch_command(args: list[str]) -> tuple[int, bool]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    saved = _colours_off_unless_wanted()
+    try:
+        return _main(argv)
+    finally:
+        if saved is not None:
+            globals().update(saved)
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
 
     # Bare `bswap` in an interactive terminal launches the full arrow-key TUI

@@ -383,15 +383,20 @@ def test_maybe_print_update_notice_mock_cache_and_skip_rules() -> None:
 
                 # 6. Fresh cache file triggers notice unless BELKINS_UPDATE_CHECK=0
                 cache_file = env.widget_dir / "update_check.json"
+                # A cached release that is NEWER than this build, whatever this build is: the
+                # literal 1.6.0 that stood here stopped being newer the day the panel became
+                # 1.6.0, and the notice this test expects was rightly not printed.
+                major, minor, _patch = (int(part) for part in contracts.WIDGET_VERSION.split("."))
+                newer = f"{major}.{minor + 1}.0"
                 cache_file.write_text(
                     json.dumps(
                         {
                             "schema_version": 1,
                             "checked_at": time.time(),
                             "ok": True,
-                            "latest_version": "1.6.0",
-                            "release_url": "https://github.com/Belkins/belkins-usage-bar/releases/tag/v1.6.0",
-                            "release_name": "Belkins Usage Panel v1.6.0",
+                            "latest_version": newer,
+                            "release_url": f"https://github.com/Belkins/belkins-usage-bar/releases/tag/v{newer}",
+                            "release_name": f"Belkins Usage Panel v{newer}",
                             "engine_latest_version": None,
                         }
                     ),
@@ -407,7 +412,7 @@ def test_maybe_print_update_notice_mock_cache_and_skip_rules() -> None:
                     err_cached = io.StringIO()
                     with contextlib.redirect_stderr(err_cached):
                         bswap_cli._maybe_print_update_notice(["status"])
-                    assert "v1.6.0" in _plain(err_cached.getvalue()), err_cached.getvalue()
+                    assert f"v{newer}" in _plain(err_cached.getvalue()), err_cached.getvalue()
 
                 with _env_patch(
                     {

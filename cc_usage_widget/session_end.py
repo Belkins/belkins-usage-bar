@@ -45,7 +45,9 @@ REFUSAL_CHANGED = "changed"
 REFUSAL_NOT_A_SESSION = "not_a_session"
 REFUSAL_NOT_IDLE = "not_idle"
 REFUSAL_NOT_MINE = "not_mine"
-REFUSALS = ("", REFUSAL_GONE, REFUSAL_CHANGED, REFUSAL_NOT_A_SESSION, REFUSAL_NOT_IDLE, REFUSAL_NOT_MINE)
+REFUSAL_ASKING = "asking"
+REFUSALS = ("", REFUSAL_GONE, REFUSAL_CHANGED, REFUSAL_NOT_A_SESSION, REFUSAL_NOT_IDLE, REFUSAL_NOT_MINE,
+            REFUSAL_ASKING)
 
 Killer = Callable[[int, int], None]
 """``killer(pid, signal_number)``; raises ``OSError`` when the system refuses."""
@@ -56,6 +58,7 @@ _SENTENCES = {
     REFUSAL_NOT_A_SESSION: "It is not a session the panel can end from here.",
     REFUSAL_NOT_IDLE: "It is no longer idle for 15 minutes or more, so nothing was sent.",
     REFUSAL_NOT_MINE: "It belongs to another user.",
+    REFUSAL_ASKING: "It asks for an account and waits for you to pick one, so nothing was sent.",
 }
 _MSG_SENT = "Asked to end. Its conversation is saved."
 _MSG_SUPPRESSED = "Nothing was signalled: this is a test run."
@@ -140,7 +143,9 @@ def _record_for(sessions: Iterable[Any], pid: int) -> Any:
 def _judge(pid: int, start_us: int, sessions: Iterable[Any], table: Any, now: float) -> str:
     """The first refusal that holds, or ``""``. In this order: the process is gone, or
     another one holds the pid; it is not this user's; it is not a person's session root;
-    it is not idle for long enough."""
+    it asks for an account (it waits for the person, whatever its status word and stamp
+    say: :func:`control.end_check`'s ``asks for an account``); it is not idle for long
+    enough."""
     info = table.info(pid)
     if info is None:
         return REFUSAL_GONE
@@ -161,6 +166,8 @@ def _judge(pid: int, start_us: int, sessions: Iterable[Any], table: Any, now: fl
         return REFUSAL_NOT_A_SESSION  # nothing ties this record to the process a signal reaches
     if abs(start_us / 1_000_000.0 - proc_start) > START_TOLERANCE_SECONDS:
         return REFUSAL_CHANGED
+    if bool(getattr(row, "awaiting_account_choice", False)):
+        return REFUSAL_ASKING
     since = _float(getattr(row, "status_since", None))
     state = session_state(
         getattr(row, "status", ""),

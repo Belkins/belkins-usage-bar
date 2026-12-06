@@ -40,6 +40,7 @@ from .capacity import (
     REFUSAL_LAUNCHD_JOB,
     REFUSAL_NOT_DEV_TOOL,
     REFUSAL_NOT_MINE,
+    REFUSAL_ORIGIN_UNREAD,
     REFUSAL_PANEL,
     REFUSAL_PID1,
     REFUSAL_SESSION_ROOT,
@@ -122,6 +123,10 @@ _REFUSAL_SENTENCES = {
     REFUSAL_APP_MAIN: "It is an app: quit it from the app.",
     REFUSAL_HAS_PARENT: "Its parent is still running, so it is not a leftover.",
     REFUSAL_NOT_DEV_TOOL: "It is not a developer tool the panel knows how to judge.",
+    REFUSAL_ORIGIN_UNREAD: (
+        "Its origin could not be read: it may be a background job the system keeps running, "
+        "so it is not offered."
+    ),
     REFUSAL_IN_USE_BELOW: (
         "Something under it is still in use (a live Claude Code session, a terminal or a shared helper), "
         "so it is not a leftover."
@@ -215,7 +220,25 @@ def _fresh_verdict(pid: int, start_us: int, judge: Judge) -> Verdict | None:
     return verdict
 
 
-def stop(pid: int, start_us: int, *, judge: Judge, killer: Killer | None = None) -> StopResult:
+def _identity_of(judge: Judge, identity: Identity | None) -> Identity | None:
+    """The identity reader for a plain Stop: the one given, else the ``identity`` of the object
+    whose bound ``judge`` was given (:class:`cc_usage_widget.capacity.CapacityEngine` and the
+    monitor both have one), else ``None``: a judge with no owner to ask (a test's lambda)."""
+    if identity is not None:
+        return identity
+    owner = getattr(judge, "__self__", None)
+    found = getattr(owner, "identity", None) if owner is not None else None
+    return found if callable(found) else None
+
+
+def stop(
+    pid: int,
+    start_us: int,
+    *,
+    judge: Judge,
+    killer: Killer | None = None,
+    identity: Identity | None = None,
+) -> StopResult:
     """Ask one leftover to quit: ``SIGTERM`` to the root only, and only on a fresh verdict.
 
     The verdict is taken here, now, after the person has answered (trap 2.2): anything but
@@ -223,8 +246,16 @@ def stop(pid: int, start_us: int, *, judge: Judge, killer: Killer | None = None)
     is refused as ``pid1`` whatever the verdict says. Nothing escalates: a process that
     ignores the request is offered "Force stop" by the menu, a second, separate action.
 
-    Never raises. A judge or a killer that raises ends the action as ``failed`` with a fixed
-    sentence that names no path and no argv."""
+    The judge checks the start time before it asks launchd for its jobs, which may take up to
+    two seconds, so the pid can pass to another process inside the verdict itself (the wave-5
+    second reading, F2). The root's start is therefore read again through *identity*, as
+    Force stop does for every member, immediately before the signal, with nothing in between:
+    another start is refused as ``changed``, no process as ``gone``. *identity* defaults to the
+    ``identity`` of the object a bound *judge* belongs to; a judge with no such owner is not
+    read again.
+
+    Never raises. A judge, an identity read or a killer that raises ends the action as
+    ``failed`` with a fixed sentence that names no path and no argv."""
     ident = _as_identity(pid, start_us)
     if ident is None:
         return _failed(0, 0, _MSG_NOT_CHECKED)
@@ -240,6 +271,16 @@ def stop(pid: int, start_us: int, *, judge: Judge, killer: Killer | None = None)
     use = _killer_or_none(killer)
     if use is None:
         return StopResult(OUTCOME_SUPPRESSED, pid, start_us, label=label, message=_MSG_SUPPRESSED)
+    read_again = _identity_of(judge, identity)
+    if read_again is not None:
+        try:
+            now_start = read_again(pid)
+        except Exception:  # noqa: BLE001 - see the docstring
+            return _failed(pid, start_us, _MSG_BROKE_OFF, label)
+        if now_start is None:
+            return _refused(pid, start_us, Verdict(pid, start_us, refusal=REFUSAL_GONE, label=label))
+        if isinstance(now_start, bool) or now_start != start_us:
+            return _refused(pid, start_us, Verdict(pid, start_us, refusal=REFUSAL_CHANGED, label=label))
     try:
         _send(use, pid, signal.SIGTERM)
     except OSError:

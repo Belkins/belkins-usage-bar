@@ -782,6 +782,92 @@ def test_a_failed_pass_keeps_the_figures_marked_stale_and_diagnostics_hold_no_ar
     assert not any(CANARY in line for line in lines), lines
 
 
+# ---------------------------------------------------------------------------
+# Wave 7 fix round: X10 (the newest answered sample) and X11 (a subtree read whole or not at all)
+# ---------------------------------------------------------------------------
+
+
+def _kids_of_session(rows: dict[int, dict[str, Any]], table_class: Any = StaticTable) -> Any:
+    table = table_class(rows, _host())
+    for row in rows.values():
+        row.setdefault("start_us", 5_000_000)
+    for pid, row in table._procs.items():  # noqa: SLF001
+        row.setdefault("start_us", 5_000_000 + pid)
+    engine = capacity.CapacityEngine(table, clock=lambda: 1_000_100.0, self_pid=1, folder_stat=lambda _p: None)
+    snap = engine.sample()
+    return next(s for s in snap.sessions if s.pid == 100).kids
+
+
+def test_x11_a_childs_footprint_is_known_only_when_its_whole_subtree_was_read() -> None:
+    """X11: a session's child is drawn with the footprint of its whole subtree. The figure is
+    known only when every member that still exists was read: a member of another user (whose
+    memory this user cannot read) or one whose read was refused while it runs makes it None;
+    a subtree larger than the walk's bound of 4,096 members is None, never the sum so far (the
+    reviewer's 4,097 one-byte members read as 4,096 bytes); a member that ended between the
+    list and its read is simply not counted."""
+    server = ("node", "/srv/tools/server.mjs")
+
+    def base() -> dict[int, dict[str, Any]]:
+        return {100: _proc(50, 500, ("claude",), CLAUDE), 101: _proc(100, 10, server, NODE)}
+
+    big = base()
+    for n in range(4096):
+        big[2000 + n] = _proc(101, 1 / MIB, ("node", "/srv/tools/w.mjs"), NODE)
+    assert _kids_of_session(big)[0][1] is None, "4,097 members: past the bound, no figure"
+    under = base()
+    for n in range(4095):
+        under[2000 + n] = _proc(101, 1 / MIB, ("node", "/srv/tools/w.mjs"), NODE)
+    assert _kids_of_session(under)[0][1] == 10 * MIB + 4095, "the control: 4,096 members are read whole"
+
+    foreign = base()
+    foreign[102] = _proc(101, 5, ("node", "/srv/tools/x.mjs"), NODE, uid=0, ruid=0)
+    assert _kids_of_session(foreign)[0][1] is None, "another user's member is not read: unknown, never left out"
+
+    class _Ends(StaticTable):
+        def usage(self, pid: int) -> Any:
+            if pid == 103:
+                self._procs.pop(103, None)  # it ends between the list and its read
+            return super().usage(pid)
+
+    ended = base()
+    ended[103] = _proc(101, 5, ("node", "/srv/tools/y.mjs"), NODE)
+    assert _kids_of_session(ended, _Ends)[0][1] == 10 * MIB, "an ended member is not counted"
+    read = base()
+    read[103] = _proc(101, 5, ("node", "/srv/tools/y.mjs"), NODE)
+    assert _kids_of_session(read)[0][1] == 15 * MIB, "the control: a member read is counted"
+
+
+def test_x10_latest_is_the_newest_answered_sample_whatever_its_display_key() -> None:
+    """X10: refresh returns the previous object while nothing a person can see has changed, and
+    the display key leaves out the developer-tool counts and each session's children. Tuning
+    and the MCP cost read those, so they would read a pass minutes old: two typechecks that
+    started read as none. latest() is the newest answered sample, published or not; a failed
+    pass does not replace it; and refresh's own rule is unchanged."""
+    rows = {100: _proc(50, 500, ("claude",), CLAUDE), 400: _proc(1, 4, ("-zsh",), "/bin/zsh")}
+    table = _table(rows)
+    host = [_host()]
+    table.host = lambda: host[0]  # type: ignore[method-assign]
+    clock = [1000.0]
+    monitor = capacity.CapacityMonitor(settings=lambda: dict(SETTINGS), table=table, clock=lambda: clock[0])
+    assert monitor.latest() is None, "nothing answered yet"
+    first = monitor.refresh()
+    assert first is not None and monitor.latest() is first
+    assert first.dev_counts == () or all(label != "tsc" for label, _n, _f in first.dev_counts), first.dev_counts
+    table._procs[501] = _proc(400, 30, ("tsc", "--noEmit"), "/opt/tools/bin/tsc", start_us=6_000_501)  # noqa: SLF001
+    table._procs[502] = _proc(400, 30, ("tsc", "--noEmit"), "/opt/tools/bin/tsc", start_us=6_000_502)  # noqa: SLF001
+    clock[0] += 10
+    again = monitor.refresh()
+    newest = monitor.latest()
+    assert again is first, "refresh keeps its publish-on-change rule"
+    assert newest is not None and newest is not first and newest.display_key() == first.display_key()
+    assert [(label, n) for label, n, _f in newest.dev_counts if label == "tsc"] == [("tsc", 2)], newest.dev_counts
+    host[0] = None  # type: ignore[assignment]
+    clock[0] += 10
+    failed = monitor.refresh()
+    assert failed is not None and failed.ok is False
+    assert monitor.latest() is newest, "a failed pass does not replace the newest answered sample"
+
+
 def _tests() -> list[tuple[str, Any]]:
     items = [
         (name, obj)

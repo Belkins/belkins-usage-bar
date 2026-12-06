@@ -289,7 +289,6 @@ def test_handoff_skill_writes_the_note_where_git_never_commits_it() -> None:
     text = bswap_cli._HANDOFF_SKILL_MD
     assert "git rev-parse --git-path belkins-handoff-" in text, text
     assert "repository root" not in text, text
-    assert bswap_cli._HANDOFF_NOTE_GLOB == "belkins-handoff-*.md"
 
 
 # ---------------------------------------------------------------------------

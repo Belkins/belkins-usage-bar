@@ -241,6 +241,9 @@ class AppOffer:
     """Why it is not offered, in plain words; ``""`` when it is."""
     history: tuple[tuple[float, int], ...] = ()
     """``(minute start, highest footprint of that minute)``, oldest first, at most six hours."""
+    figure_note: str = ""
+    """One sentence when :attr:`footprint` leaves out what could not be tied to the app
+    (:data:`FIGURE_NOTE_VM_UNTOLD`); ``""`` when the figure is whole. SPEC-CAPACITY 17.7."""
 
     @property
     def identity(self) -> tuple[str, int, float | None]:
@@ -356,10 +359,81 @@ def _match(group: Any, apps: Sequence[RunningApp], parent_of: Callable[[int], in
 
 
 _KEEPS_GROUP_FIGURE = frozenset({"container_vm"})
-"""Groups whose figure is what their app's quit reaches although it is no descendant of the
-app: the container VM is started by launchd for Docker Desktop (measured 5 December 2026: one
-``com.apple.Virtualization.VirtualMachine`` beside ``com.docker.virtualization`` and three
-``com.docker.backend``), and quitting Docker Desktop stops it."""
+"""Groups whose app's quit reaches more than the app's own tree: the container VM is started by
+launchd for Docker Desktop (measured 5 December 2026: one ``com.apple.Virtualization.VirtualMachine``
+beside ``com.docker.virtualization`` and three ``com.docker.backend``), and quitting Docker
+Desktop stops it. Their figure is :func:`_owned_usage`, never the whole group: the group also
+holds every other runtime's VM (colima, lima, a bare qemu), which that quit never touches
+(SPEC-CAPACITY 17.7)."""
+
+_VM_SERVICE = "com.apple.Virtualization.VirtualMachine"
+"""macOS's own VM process, run for whichever app asked for it, from ``/System``: its executable
+says nothing about its owner. The process macOS holds responsible for it does."""
+
+FIGURE_NOTE_VM_UNTOLD = "Its VM is not counted: the panel could not tell which app runs it."
+""":attr:`AppOffer.figure_note` when a VM's owner could not be read, or the app's bundle is not
+known: the figure is then what the app is known to own, and says so."""
+
+
+def _owned_usage(table: Any, app: "RunningApp", children: Mapping[int, Sequence[int]],
+                 responsible_of: Callable[[int], int | None] | None) -> tuple[int | None, int, str]:
+    """``(footprint, procs, note)`` of what a container app owns (SPEC-CAPACITY 17.7): its own
+    tree, every process whose executable lies inside its bundle (Docker's launchd-started
+    backend) with that process's tree, and each macOS VM service whose responsible process lies
+    inside its bundle. Nothing else of the group: a colima, lima or Homebrew qemu VM is another
+    runtime's. *note* is :data:`FIGURE_NOTE_VM_UNTOLD` when a VM service's owner could not be
+    read, or the bundle is not known; then the figure is what is known to be the app's.
+    Paths are read to decide and never kept. The executable is compared, never run."""
+    # The OUTERMOST bundle: Docker's app is ``Docker.app/Contents/MacOS/Docker Desktop.app``,
+    # a child of the backend in ``Docker.app/Contents/MacOS/`` (measured 5 December 2026).
+    spelled = str(app.bundle_path or "").rstrip("/") + "/"
+    cut = spelled.find(".app/")
+    roots = [app.pid]
+    untold = cut < 0
+    if not untold:
+        inside = spelled[: cut + 5]
+        try:
+            pids = tuple(table.pids())
+        except Exception:  # noqa: BLE001 - the caller read them a moment ago; unknown now
+            pids = ()
+            untold = True
+        for pid in pids:
+            try:
+                path = str(table.path(pid) or "")
+            except Exception:  # noqa: BLE001 - one unreadable process is not the app's
+                continue
+            if path.startswith(inside):
+                roots.append(pid)
+            elif _VM_SERVICE in path:
+                try:
+                    owner = responsible_of(pid) if responsible_of is not None else None
+                    owner_path = str(table.path(owner) or "") if type(owner) is int else ""
+                except Exception:  # noqa: BLE001
+                    owner_path = ""
+                if not owner_path:
+                    untold = True
+                elif owner_path.startswith(inside):
+                    roots.append(pid)
+    total, counted = 0, 0
+    seen: set[int] = set()
+    for root in roots:
+        stack = [root]
+        while stack:
+            pid = stack.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            stack.extend(children.get(pid, ()))
+            try:
+                use = table.usage(pid)
+            except Exception:  # noqa: BLE001 - one unreadable process adds nothing
+                use = None
+            size = getattr(use, "footprint", None)
+            if type(size) is int and size >= 0:
+                total += size
+                counted += 1
+    note = FIGURE_NOTE_VM_UNTOLD if untold else ""
+    return (total, counted, note) if counted else (None, 0, note)
 
 
 def _children_of(table: Any) -> dict[int, list[int]] | None:
@@ -446,6 +520,7 @@ def offers(
     parent_of: Callable[[int], int | None] | None = None,
     panel_pid: int | None = None,
     table: Any = None,
+    responsible_of: Callable[[int], int | None] | None = None,
 ) -> tuple[AppOffer, ...]:
     """Every heavy group of *capacity* as an :class:`AppOffer`, the largest first.
 
@@ -461,10 +536,17 @@ def offers(
     its own tree (its pid and every descendant), since that is what its quit reaches: the
     ChatGPT / Codex group also counts every standalone Codex CLI, which quitting ChatGPT never
     touches. :data:`OFFER_FLOOR` judges that figure, and an app whose tree could not be read is
-    left out. The container VM keeps its group's figure (:data:`_KEEPS_GROUP_FIGURE`). With no
-    table, every offer carries its group's figure."""
+    left out. A container app's figure is what it owns (:func:`_owned_usage`, SPEC 17.7): its
+    tree, the helpers inside its bundle, and the macOS VM service *responsible_of* ties to it
+    (default :func:`procs.responsible_pid` beside the real table; a fixture table gets none, so
+    its VM services are untold). With no table, every offer carries its group's figure."""
     if capacity is None or not bool(getattr(capacity, "ok", True)):
         return ()
+    if responsible_of is None and table is not None:
+        from . import procs
+
+        if procs.reads_live_processes(table):
+            responsible_of = procs.responsible_pid
     groups = [*tuple(getattr(capacity, "tools", ()) or ()), *tuple(getattr(capacity, "other_apps", ()) or ())]
     hosts = None if sessions is None else frozenset(int(pid) for pid in sessions if type(pid) is int)
     apps = tuple(app for app in (running_apps or ()) if isinstance(app, RunningApp))
@@ -487,12 +569,16 @@ def offers(
                                 NOTE_OTHER_USER, points))
             continue
         app, note = (None, NOTE_UNREAD) if running_apps is None else _match(group, apps, parent_of)
-        if app is not None and table is not None and key not in _KEEPS_GROUP_FIGURE:
+        figure_note = ""
+        if app is not None and table is not None:
             if not walked:
                 children, walked = _children_of(table), True
             if children is None:
                 continue  # the table's pids were not read: the app's figure is unknown
-            footprint, procs = _tree_usage(table, app.pid, children)
+            if key in _KEEPS_GROUP_FIGURE:
+                footprint, procs, figure_note = _owned_usage(table, app, children, responsible_of)
+            else:
+                footprint, procs = _tree_usage(table, app.pid, children)
             if footprint is None or footprint < OFFER_FLOOR:
                 continue
         if app is not None:
@@ -515,6 +601,7 @@ def offers(
                 can_restart=offered,
                 note=note,
                 history=points,
+                figure_note=figure_note,
             )
         )
     out.sort(key=lambda offer: -(offer.footprint or 0))
@@ -612,7 +699,10 @@ def _ps_parents() -> Callable[[int], int | None]:
 def session_hosts(table: Any, sessions: Iterable[Any] = (), *,
                   fallback: Callable[[int], int | None] | None = None) -> frozenset[int] | None:
     """Every process id that is an ancestor of a live session root, or ``None`` when the
-    process table could not be read. The roots are the registry's sessions (*sessions*: rows
+    process table could not be read, or any root's ancestry could not be read all the way up
+    to launchd (:func:`_ancestry_to_launchd`): a host missing from the set would be offered
+    for Quit with the session inside it. A registry pid that no reader knows at all has ended
+    and is passed over. The roots are the registry's sessions (*sessions*: rows
     with a ``pid``, or pids) and every Claude Code or Codex CLI process in *table*. Read-only:
     the executable path, and the command line only of a runtime (``node``), never kept. A
     parent the table cannot give is asked of *fallback*; with the live table and no fallback
@@ -662,10 +752,43 @@ def session_hosts(table: Any, sessions: Iterable[Any] = (), *,
             return int(info.ppid)
         return fallback(pid) if fallback is not None else None
 
+    listed = set(pids)
     hosts: set[int] = set()
     for root in roots:
-        hosts.update(_ancestors(root, parent_of))
+        chain = _ancestry_to_launchd(root, parent_of)
+        if chain is None:
+            if root not in listed and _parent_or_none(root, parent_of) is None:
+                continue  # a registry session that has ended: no reader knows the pid, it hosts nothing
+            return None
+        hosts.update(chain)
     return frozenset(hosts)
+
+
+def _parent_or_none(pid: int, parent_of: Callable[[int], int | None]) -> int | None:
+    try:
+        parent = parent_of(pid)
+    except Exception:  # noqa: BLE001 - unreadable
+        return None
+    return parent if type(parent) is int else None
+
+
+def _ancestry_to_launchd(pid: int, parent_of: Callable[[int], int | None]) -> list[int] | None:
+    """The parents of *pid*, nearest first, up to launchd (pid 1, never included), or ``None``
+    when the chain cannot be read that far: a parent no reader gives, a read that raises, a
+    pid 0 or a negative one, a process its own parent, a loop, or more than 64 links (the
+    wave-5 second reading, F6). A chain that stops early would say "the helper hosts the
+    session, the editor above it does not", and the editor would be offered for Quit."""
+    out: list[int] = []
+    current = pid
+    for _ in range(64):
+        parent = _parent_or_none(current, parent_of)
+        if parent == 1:
+            return out
+        if parent is None or parent <= 0 or parent == current or parent in out or parent == pid:
+            return None
+        out.append(parent)
+        current = parent
+    return None
 
 
 def table_parent_of(table: Any) -> Callable[[int], int | None] | None:
@@ -981,7 +1104,8 @@ def _memory(offer: Any) -> str:
         return "Its memory was not read."
     procs = getattr(offer, "procs", 0)
     over = f" over {procs} processes" if type(procs) is int and procs > 1 else ""
-    return f"It holds {fmt_size(footprint)}{over}."
+    note = str(getattr(offer, "figure_note", "") or "")
+    return f"It holds {fmt_size(footprint)}{over}." + (f" {note}" if note else "")
 
 
 def _what_stops(offer: Any) -> str:

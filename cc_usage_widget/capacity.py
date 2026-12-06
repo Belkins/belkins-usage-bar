@@ -48,7 +48,9 @@ from .procs import (
     ProcTable,
     ProcUsage,
     default_table,
+    launchd_job_pids,
     reads_live_processes,
+    responsible_pid,
     run_ps,
 )
 
@@ -199,8 +201,12 @@ class SessionLoad:
     """The three largest children, labels only (usually MCP servers and test runners)."""
     growth_mb_min: float | None = None
     """``None`` until there are enough samples to rate it."""
-    waiting_minutes: float | None = None
-    """How long it has been waiting for an answer, when the fleet knows. Phase 1."""
+    kids: tuple[tuple[str, int | None, float | None, bool], ...] = ()
+    """Every direct child of the root as ``(label, footprint, started_after, has_tty)``
+    (SPEC-CAPACITY 19.1): the label by :func:`label_for`, the footprint of the child with its
+    own subtree (``None`` when a member's usage could not be read), the seconds after the
+    root's start it began (``None`` when either start is unread). Filled in the pass the engine
+    already makes; :mod:`cc_usage_widget.mcp` reads its servers from here."""
 
 
 @dataclass(frozen=True)
@@ -218,6 +224,12 @@ class ToolGroup:
     cpu_pct: float = 0.0
     top: ProcLine | None = None
     """Its largest member."""
+    products: tuple[str, ...] = ()
+    """The container VM group only (``container_vm``): the container products its members
+    belong to, sorted, each once (labels of :data:`VM_PRODUCTS`); ``""`` among them for a member
+    whose product could not be told. The group holds every runtime's VM (Docker Desktop,
+    OrbStack, Colima, a bare QEMU, any app's macOS VM), so its figure is one product's VM only
+    when this is one label (X9 of the wave 7 fix round). ``()`` for every other group."""
 
 
 @dataclass(frozen=True)
@@ -323,6 +335,7 @@ REFUSAL_SHARED_DAEMON = "shared_daemon"
 REFUSAL_APP_MAIN = "app_main"
 REFUSAL_HAS_PARENT = "has_parent"
 REFUSAL_NOT_DEV_TOOL = "not_dev_tool"
+REFUSAL_ORIGIN_UNREAD = "origin_unread"
 REFUSAL_IN_USE_BELOW = "in_use_below"
 REFUSALS = (
     REFUSAL_GONE,
@@ -337,6 +350,7 @@ REFUSALS = (
     REFUSAL_APP_MAIN,
     REFUSAL_HAS_PARENT,
     REFUSAL_NOT_DEV_TOOL,
+    REFUSAL_ORIGIN_UNREAD,
     REFUSAL_IN_USE_BELOW,
 )
 """Why a process may not be stopped, as stable machine codes, in the order they are checked.
@@ -346,7 +360,10 @@ REFUSALS = (
 job's label. ``terminal``: it holds a controlling terminal. ``shared_daemon``: built to outlive
 its starter and to be shared (the list in SPEC 4.5). ``app_main``: an app bundle's own
 executable. ``has_parent``: its parent is alive, so it is nobody's leftover. ``not_dev_tool``:
-not a developer runtime or build tool. ``in_use_below``: something in its tree is still in use
+not a developer runtime or build tool. ``origin_unread``: a child of launchd whose environment
+gave no answer after three reads, and launchd's own list of its jobs could not be read either,
+so nobody can say whether it is a job (SPEC 17.5); a pid that list names is ``launchd_job``,
+decided at the same step. ``in_use_below``: something in its tree is still in use
 (a live Claude Code session, a process on a terminal, a shared daemon), so the tree is not a
 leftover and a force stop, which ends the whole tree, must never reach it. The sentence a
 person reads for each belongs to :mod:`cc_usage_widget.capacity_stop`."""
@@ -432,6 +449,15 @@ class Machine:
     """Compressor segments in use; ``None`` on a Mac that lacks the counter (SPEC-CAPACITY 15.7)."""
     wall_limit: int | None = None
     """The most segments macOS allows before it ends processes; ``None`` when unread or zero."""
+    load15: float | None = None
+    """The 15-minute load average; ``None`` when unread (SPEC-CAPACITY 19.5). The host sample
+    writes 0.0 for all three averages when ``getloadavg`` fails, so three zeros read as unread:
+    a running Mac never averages exactly zero over fifteen minutes."""
+    core_kinds: tuple[tuple[str, int], ...] = ()
+    """The Mac's kinds of core, fastest first, each ``(name, logical cores)`` under the Mac's OWN
+    name (``hw.perflevelN.name`` and ``.logicalcpu``): the build Mac calls its two levels Super and
+    Performance, so no name is assumed. ``()`` when unread, when the Mac has one kind, or when any
+    level's name or count could not be read whole (SPEC-CAPACITY 19.5 as joined): never a half."""
 
 
 @dataclass(frozen=True)
@@ -491,6 +517,10 @@ class CapacitySnapshot:
     """Processes of root and of other users holding 1 GB or more, the largest first, from
     the last ``top`` call (at most one in :data:`SYSTEM_BIG_INTERVAL_SECONDS`). Empty until the
     first call, and when none holds that much."""
+    dev_counts: tuple[tuple[str, int, int], ...] = ()
+    """``(label, count, footprint)`` over this user's processes that :func:`is_dev_tool` calls
+    developer tools and whose usage this pass read, the largest footprint first, at most
+    :data:`DEV_COUNTS_MAX` labels (SPEC-CAPACITY 19.2). Labels only: the tuning counters read it."""
 
     @property
     def severity(self) -> str:
@@ -665,12 +695,23 @@ def _script_words(name: str, parts: Sequence[str]) -> list[str]:
     return words
 
 
+_VITEST_TITLE = re.compile(r"node \(vitest( [0-9]+)?\)")
+"""The title vitest writes over its own ``argv[0]`` (``process.title``): ``node (vitest)`` for the
+runner and ``node (vitest N)`` for its Nth forked worker. The title erases the rest of the argv,
+so without this both read as plain ``node`` and the test workers could not be counted
+(SPEC-CAPACITY 19.2, E3 of the wave 7 join). Matched whole: nothing else of the argv is read."""
+
+
 def label_for(argv: Sequence[str] | None, path: str | None) -> str:
     """The program, and for a runtime what it runs (``node vitest``, ``python3 -c``). Never the
     text of an argument: an argv can hold a secret, and a label goes to a menu row, a
     notification and ``--json`` (trap 2.9; ``test_a_label_never_carries_the_text_of_an_argument``)."""
     parts = [part if isinstance(part, str) else "" for part in (argv or ())]
     name = _program_name(parts[0] if parts else "", path or "")
+    if name == "node" and parts:
+        title = _VITEST_TITLE.fullmatch(parts[0])
+        if title:
+            return "node vitest worker" if title.group(1) else "node vitest"
     if name and _RUNTIMES.match(name):
         name = " ".join([name, *_script_words(name, parts)])
     return (name or "?")[:48]
@@ -694,7 +735,7 @@ def is_claude_code(argv: Sequence[str] | None, path: str | None) -> bool:
 
 _DEV_TOOLS = re.compile(
     r"^(node|bun|deno|tsx|npm|npx|pnpm|yarn|uv|uvx|[Pp]ython[0-9.]*|ruby|java|go|gopls|cargo|rustc|"
-    r"rust-analyzer|esbuild|tsc|tsserver|vitest|jest|playwright|gradle|mvn|dotnet|php|perl|clang|"
+    r"rust-analyzer|esbuild|tsc|tsgo|tsserver|vitest|jest|playwright|gradle|mvn|dotnet|php|perl|clang|"
     r"swift|swift-frontend|make|ninja|cmake)$"
 )
 
@@ -715,6 +756,20 @@ def is_dev_tool(argv: Sequence[str] | None, path: str | None) -> bool:
 # ---------------------------------------------------------------------------
 # The engine. SPEC 3.2 (states), 4.3 (attribution), 4.6 (runaways), 4.9 (self check).
 # ---------------------------------------------------------------------------
+
+DEV_COUNTS_MAX = 40
+"""How many labels :attr:`CapacitySnapshot.dev_counts` keeps: a bound on what a pass hands on,
+not a limit a working Mac reaches (it runs a dozen developer-tool labels at once)."""
+
+CORE_LEVELS_KEY = "hw.nperflevels"
+"""How many kinds of core the Mac has; each kind ``N`` is then read from ``hw.perflevelN.name`` and
+``hw.perflevelN.logicalcpu``, once per engine: the hardware does not change. Level 0 is the fastest."""
+
+CORE_LEVELS_MAX = 8
+"""More levels than this is not an answer a Mac gives: read as unread rather than asked level by level."""
+
+CORE_NAME_MAX = 24
+"""The longest name of a kind of core kept (letters only): a longer or odd one empties the field."""
 
 PANEL_KEY = "panel"
 """The group of this panel's own processes. Counted in what the Mac holds, never a tool row:
@@ -747,7 +802,7 @@ _TOOL_PATHS: tuple[tuple[str, str, str, str], ...] = (
 _TOOL_PATTERNS = tuple((key, re.compile(pattern)) for key, _label, _kind, pattern in _TOOL_PATHS)
 
 _ARGV_TOOLS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
-    ("chatgpt_codex", re.compile(r"^codex(\.js)?$")),
+    ("chatgpt_codex", re.compile(r"^codex(\.[cm]?js)?$")),
     ("gemini_cli", re.compile(r"^gemini(\.js)?$")),
 )
 """Tools that are a command rather than an app: recognised by ``argv[0]``, the executable, or
@@ -1013,20 +1068,80 @@ def _kids_of(infos: Mapping[int, ProcInfo], uid: int) -> dict[int, list[int]]:
     return kids
 
 
-def _tree(root: int, infos: Mapping[int, ProcInfo], kids: Mapping[int, list[int]]) -> list[tuple[int, int]]:
+TREE_MAX = 4096
+"""The most members a walk of one process tree takes. A walk that would take more gives no
+footprint (:meth:`CapacityEngine._direct_kids`): the sum so far is not the tree's."""
+
+
+def _tree(
+    root: int, infos: Mapping[int, ProcInfo], kids: Mapping[int, list[int]], limit: int = TREE_MAX
+) -> list[tuple[int, int]]:
     """A process and its descendants as identities, the root first and every child after its
-    parent (breadth first), at most 4,096."""
+    parent (breadth first), at most *limit*."""
     members = [(root, infos[root].start_us)]
     seen = {root}
     queue: deque[int] = deque([root])
-    while queue and len(members) < 4096:
+    while queue and len(members) < limit:
         for child in sorted(kids.get(queue.popleft(), ())):
-            if child in seen or len(members) >= 4096:
+            if child in seen or len(members) >= limit:
                 continue
             seen.add(child)
             members.append((child, infos[child].start_us))
             queue.append(child)
     return members
+
+
+def _read_core_kinds(
+    sysctl_int: "Callable[[str], int | None] | None",
+    sysctl_str: "Callable[[str], str | None] | None",
+) -> tuple[tuple[str, int], ...]:
+    """``((name, logical cores), ...)`` fastest first, or ``()`` (see :attr:`Machine.core_kinds`).
+
+    A name is kept only when it is 1 to :data:`CORE_NAME_MAX` letters, a count only when it is a
+    positive int; one level that fails either, or a reader that raises, gives ``()``."""
+    if sysctl_int is None or sysctl_str is None:
+        return ()
+    try:
+        levels = sysctl_int(CORE_LEVELS_KEY)
+        if not isinstance(levels, int) or isinstance(levels, bool) or not 2 <= levels <= CORE_LEVELS_MAX:
+            return ()
+        kinds: list[tuple[str, int]] = []
+        for level in range(levels):
+            name = sysctl_str(f"hw.perflevel{level}.name")
+            count = sysctl_int(f"hw.perflevel{level}.logicalcpu")
+            if not isinstance(name, str) or not (1 <= len(name) <= CORE_NAME_MAX and name.isalpha()):
+                return ()
+            if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+                return ()
+            kinds.append((name, count))
+    except Exception:
+        return ()
+    return tuple(kinds)
+
+
+def _load15(host: HostSample) -> float | None:
+    """The 15-minute load, or ``None`` when the host sample could not read the averages: the
+    sample writes 0.0 for all three when ``getloadavg`` fails (``procs.LibprocTable.host``), and
+    a figure that was not read is never drawn as zero."""
+    if host.load1 == 0.0 and host.load5 == 0.0 and host.load15 == 0.0:
+        return None
+    return float(host.load15)
+
+
+def _dev_counts(rows: Mapping[int, "_Row"], facts: Mapping[int, "_Facts"]) -> tuple[tuple[str, int, int], ...]:
+    """``(label, count, footprint)`` of the developer-tool processes this pass read, by the
+    engine's own rule (:func:`is_dev_tool`), the largest footprint first, at most
+    :data:`DEV_COUNTS_MAX`. Labels only (SPEC-CAPACITY 19.2)."""
+    by_label: dict[str, list[int]] = {}
+    for pid, row in rows.items():
+        fact = facts[pid]
+        if not fact.dev:
+            continue
+        cell = by_label.setdefault(fact.label, [0, 0])
+        cell[0] += 1
+        cell[1] += row.usage.footprint
+    ranked = sorted(by_label.items(), key=lambda item: (-item[1][1], item[0]))
+    return tuple((label, count, footprint) for label, (count, footprint) in ranked[:DEV_COUNTS_MAX])
 
 
 def _age_words(seconds: float) -> str:
@@ -1036,6 +1151,52 @@ def _age_words(seconds: float) -> str:
     if seconds < 100 * 3600:
         return f"{int(seconds // 3600)} h"
     return f"{int(seconds // 86400)} d"
+
+
+def age_words(seconds: float) -> str:
+    """How long something has run, in the engine's own words (:func:`_age_words`): a public
+    name so that another module draws an age as the engine does and never keeps a copy of the
+    rule (X18 of the wave 7 fix round)."""
+    return _age_words(seconds)
+
+
+def codex_work(argv: Sequence[str], path: str) -> str:
+    """What a process is to Codex by the engine's own rule (SPEC 16.5): ``"cli"`` for the Codex
+    command line (the binary, or a runtime running its script, outside an app bundle),
+    ``"engine"`` for the codex binary inside an app's bundle, ``""`` for anything that is not a
+    Codex root. The rule :meth:`CapacityEngine._agent_work` applies to a ``chatgpt_codex`` root,
+    under a public name (X18 of the wave 7 fix round): :mod:`cc_usage_widget.codex_sessions`
+    asks here rather than keep a second copy that could drift. The argv is read to decide and
+    never kept."""
+    fact = _Facts(tuple(argv), str(path or ""))
+    if fact.root_key != "chatgpt_codex":
+        return ""
+    return CapacityEngine._agent_work(fact)
+
+
+VM_PRODUCTS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("Docker Desktop", re.compile(r"/Docker\.app/")),
+    ("OrbStack", re.compile(r"/OrbStack\.app/")),
+    ("Colima / Lima", re.compile(r"(^|/)(colima|limactl)$")),
+    ("QEMU", re.compile(r"qemu-system")),
+)
+"""The container products the container VM group can hold, by the executable's path (the
+group's own patterns, :data:`_TOOL_PATHS`). Colima runs Lima's ``limactl``, so both are one
+product. A member takes the product of the outermost process above it in the group that has
+one (Lima's ``qemu-system`` is Colima's VM). macOS's own VM service runs for whichever app asked
+for it, so its product is that of the process macOS holds responsible for it
+(:func:`procs.responsible_pid`)."""
+
+VM_SERVICE = "com.apple.Virtualization.VirtualMachine"
+"""macOS's VM process, from ``/System``: its path says nothing of which app it runs for."""
+
+
+def vm_product(path: str | None) -> str:
+    """The container product whose executable *path* is (:data:`VM_PRODUCTS`), or ``""``."""
+    for label, pattern in VM_PRODUCTS:
+        if pattern.search(path or ""):
+            return label
+    return ""
 
 
 def _folder_evidence(cwd: str | None, stat: Callable[[str], Any]) -> str:
@@ -1091,10 +1252,45 @@ class CapacityEngine:
         sleep: Callable[[float], None] = time.sleep,
         foreign: "ForeignScan | None" = None,
         system_big: "SystemBigScan | None" = None,
+        launchd_jobs: "Callable[[], frozenset[int] | None] | None" = None,
+        sysctl_int: "Callable[[str], int | None] | None" = None,
+        sysctl_str: "Callable[[str], str | None] | None" = None,
+        responsible: "Callable[[int], int | None] | None" = None,
     ) -> None:
         self._table = table
+        # Which process macOS holds responsible for its VM service: the one way to tell whose
+        # VM it is (X9 of the wave 7 fix round). Beside the real table the real reader; over a
+        # fixture or a replay none unless a test gives one, and then that VM's product is not
+        # known, never guessed.
+        if responsible is None and reads_live_processes(table):
+            responsible = responsible_pid
+        self._responsible = responsible
+        self._vm_owners: dict[tuple[int, int], str] = {}
+        # The kinds of core (SPEC-CAPACITY 19.5) through the readers the live table already has
+        # for sysctl; a fixture or a replay reads none unless a test gives them, so a figure
+        # from test data never comes from this Mac.
+        if reads_live_processes(table):
+            if sysctl_int is None:
+                sysctl_int = getattr(table, "_sysctl_int", None)
+            if sysctl_str is None:
+                sysctl_str = getattr(table, "_sysctl_str", None)
+        self._sysctl_int = sysctl_int
+        self._sysctl_str = sysctl_str
+        self._core_kinds_read: tuple[tuple[str, int], ...] | None = None
         self._foreign = foreign
         self._system_big = system_big
+        # launchd's list of its jobs' pids (SPEC 17.5): asked at most once per pass or per
+        # judge, and only for a launchd-parented candidate whose origin is still unknown.
+        # Beside the real process table the real reader is the engine's own default, so the
+        # check cannot be left out by a caller: the command line's stop built its engine
+        # without one, and a process the list refused could still be stopped by its token
+        # (the wave-5 review). ``None`` stays what it was only over a fixture or a replay,
+        # where launchd is never asked unless a reader is given.
+        if launchd_jobs is None and reads_live_processes(table):
+            launchd_jobs = launchd_job_pids
+        self._launchd_jobs = launchd_jobs
+        self._launchd_answer: frozenset[int] | None = None
+        self._launchd_asked = False
         self._clock = clock
         self._self_pid = os.getpid() if self_pid is None else int(self_pid)
         self._folder_stat = folder_stat
@@ -1138,6 +1334,7 @@ class CapacityEngine:
         """
         cfg = dict(settings or {})
         now = float(self._clock())
+        self._launchd_asked = False  # launchd's list is this pass's, asked at most once in it
         host = self._table.host()
         uid = os.getuid()
         rows: dict[int, _Row] = {}
@@ -1220,6 +1417,18 @@ class CapacityEngine:
             if group:
                 members.setdefault(group, []).append(pid)
 
+        # Children by parent, built once from the table this pass read: a session's direct
+        # children below and the leftovers' trees further down both use it (SPEC-CAPACITY 19.1:
+        # no second walk of the process table).
+        kids = _kids_of(infos, uid)
+        # Children by parent of every process read, anyone's: a session's direct child is
+        # summed over its whole subtree, and a member this user cannot read makes that figure
+        # unknown rather than leaving it out (X11 of the wave 7 fix round).
+        everyone: dict[int, list[int]] = {}
+        for pid, info in infos.items():
+            if info.ppid != pid:
+                everyone.setdefault(info.ppid, []).append(pid)
+
         # Sessions, with a growth rate once there are enough samples.
         loads: list[SessionLoad] = []
         live_sessions: set[tuple[int, int]] = set()
@@ -1250,6 +1459,7 @@ class CapacityEngine:
                     procs=len(pids),
                     children=tuple(line(pid, name) for pid in children),
                     growth_mb_min=self._ring_rate(ring, now),
+                    kids=self._direct_kids(root, rows, infos, facts, kids, everyone),
                 )
             )
         self._session_rings = {k: v for k, v in self._session_rings.items() if k in live_sessions}
@@ -1276,6 +1486,7 @@ class CapacityEngine:
                 resident=sum(rows[p].usage.resident for p in pids),
                 cpu_pct=round(sum(rows[p].cpu_pct for p in pids), 1),
                 top=line(top, label),
+                products=self._vm_products(pids, rows, facts) if group == "container_vm" else (),
             )
             if kind == KIND_APP:
                 if footprint >= OTHER_APP_FLOOR:
@@ -1345,6 +1556,8 @@ class CapacityEngine:
             disk_total=host.disk_total,
             wall_used=wall_used,
             wall_limit=wall_limit,
+            load15=_load15(host),
+            core_kinds=self._core_kinds(),
         )
         share = wall_share(machine)
         states = self._step_states(now, cold, headroom, notify_left, pressure, host, growth, idle5, idle_pass, share)
@@ -1360,7 +1573,6 @@ class CapacityEngine:
         self._roots = frozenset((root, rows[root].info.start_us) for root in roots)
         self._remember_lineage(rows, infos, roots, session_names, alive, now)
         self._stopped = {ident: at for ident, at in self._stopped.items() if alive.get(ident[0]) == ident[1]}
-        kids = _kids_of(infos, uid)
         big_now: set[tuple[int, int]] = set()
         leftovers: list[Leftover] = []
         for pid, row in rows.items():
@@ -1438,7 +1650,102 @@ class CapacityEngine:
             headroom_now=headroom,
             pressure_recent=pressure_recent,
             system_big=system_big,
+            dev_counts=_dev_counts(rows, facts),
         )
+
+    def _direct_kids(
+        self,
+        root: int,
+        rows: Mapping[int, _Row],
+        infos: Mapping[int, ProcInfo],
+        facts: Mapping[int, _Facts],
+        kids: Mapping[int, list[int]],
+        everyone: Mapping[int, list[int]] | None = None,
+    ) -> tuple[tuple[str, int | None, float | None, bool], ...]:
+        """Every direct child of one session root (SPEC-CAPACITY 19.1), oldest first, from the
+        children maps this pass built, never a second walk of the table. A child whose usage
+        was not read is still listed, by a label read once for it, with its footprint ``None``:
+        an unread figure is not zero.
+
+        A child's footprint is its whole subtree's (*everyone*: every process read, anyone's),
+        and it is known only when every member that still exists was read (X11 of the wave 7
+        fix round): a member whose usage was not read while it still runs (another user's, or
+        one the read refused) makes it ``None``, and so does a subtree larger than
+        :data:`TREE_MAX`, whose sum so far is not the tree's. A member that ended between the
+        list and its read (its info gone, or another start on its pid) is simply not counted."""
+        tree_kids = kids if everyone is None else everyone
+        root_start = rows[root].info.start_us
+        out: list[tuple[str, int | None, float | None, bool]] = []
+        for child in sorted(kids.get(root, ()), key=lambda pid: (infos[pid].start_us, pid)):
+            info = infos[child]
+            fact = facts.get(child) or self._fact_for(child, info)
+            subtree = _tree(child, infos, tree_kids, limit=TREE_MAX + 1)
+            footprint: int | None = 0 if len(subtree) <= TREE_MAX else None
+            for member, start in subtree if footprint is not None else ():
+                if member in rows:
+                    footprint += rows[member].usage.footprint  # type: ignore[operator]
+                    continue
+                again = self._table.info(member)
+                if again is not None and again.start_us == start:
+                    footprint = None  # it still runs and was not read: the figure is unknown
+                    break
+            started_after = (
+                round((info.start_us - root_start) / 1e6, 1) if info.start_us > 0 and root_start > 0 else None
+            )
+            out.append((fact.label, footprint, started_after, info.has_tty))
+        return tuple(out)
+
+    def _vm_products(
+        self, pids: Sequence[int], rows: Mapping[int, _Row], facts: Mapping[int, _Facts]
+    ) -> tuple[str, ...]:
+        """The container products the container VM group's members belong to
+        (:attr:`ToolGroup.products`): each member takes the product of the outermost process
+        above it, inside the group, whose path names one; macOS's VM service takes that of the
+        process responsible for it, read once per identity. ``""`` for a member with none."""
+        group = set(pids)
+        owners: dict[tuple[int, int], str] = {}
+        found: set[str] = set()
+        for pid in pids:
+            label = ""
+            current, hops = pid, 0
+            while current in group and hops < 64:
+                fact = facts[current]
+                own = vm_product(fact.path)
+                if not own and VM_SERVICE in fact.path:
+                    ident = (current, rows[current].info.start_us)
+                    own = owners.get(ident) or self._vm_owners.get(ident) or self._vm_owner(current)
+                    if own:
+                        owners[ident] = own
+                if own:
+                    label = own  # the outermost one wins: Lima's qemu is Colima's VM
+                parent = rows[current].info.ppid
+                if parent == current:
+                    break
+                current, hops = parent, hops + 1
+            found.add(label)
+        self._vm_owners = owners
+        return tuple(sorted(found))
+
+    def _vm_owner(self, pid: int) -> str:
+        """The product of the process macOS holds responsible for VM service *pid*, or ``""``
+        when it could not be read or names no container product (another app's VM)."""
+        if self._responsible is None:
+            return ""
+        try:
+            owner = self._responsible(pid)
+        except Exception:  # noqa: BLE001 - an unread owner is an unknown product
+            return ""
+        if type(owner) is not int or owner <= 1 or owner == pid:
+            return ""
+        return vm_product(self._table.path(owner))
+
+    def _core_kinds(self) -> tuple[tuple[str, int], ...]:
+        """The Mac's kinds of core, read once (the hardware does not change); see
+        :attr:`Machine.core_kinds`. Any level not read whole empties the field: a half would be
+        drawn as if it were the whole Mac."""
+        if self._core_kinds_read is None:
+            self._core_kinds_read = _read_core_kinds(self._sysctl_int, self._sysctl_str)
+        return self._core_kinds_read
 
     # -- leftovers, and the re-read before an action (SPEC 4.5, 4.10) ----------------
 
@@ -1452,6 +1759,7 @@ class CapacityEngine:
         here. With no pass behind it (the CLI) nothing is proven, and an outer Claude Code
         process is still recognised as a session's root."""
         pid, start_us = int(pid), int(start_us)
+        self._launchd_asked = False  # the fresh check reads launchd's list again, once
         infos: dict[int, ProcInfo] = {}
         for other in self._table.pids():
             info = self._table.info(other)
@@ -1587,7 +1895,30 @@ class CapacityEngine:
             return REFUSAL_HAS_PARENT
         if not fact.dev:
             return REFUSAL_NOT_DEV_TOOL
+        if fact.origin == ORIGIN_UNKNOWN and self._launchd_jobs is not None:
+            # Three reads gave no answer (``_read_origin`` above): launchd itself is asked.
+            jobs = self._launchd_list()
+            if jobs is None:
+                return REFUSAL_ORIGIN_UNREAD  # unknown is never offered
+            if pid in jobs:
+                return REFUSAL_LAUNCHD_JOB
         return ""
+
+    def _launchd_list(self) -> frozenset[int] | None:
+        """launchd's pids of its jobs, asked at most once per pass (and once per judge): the
+        first candidate that needs it asks, the others read the same answer. ``None`` when it
+        could not be read, or the reader broke. Pids only."""
+        if not self._launchd_asked:
+            self._launchd_asked = True
+            try:
+                answer = self._launchd_jobs() if self._launchd_jobs is not None else None
+            except Exception:  # noqa: BLE001 - a broken reader is an unread list, never a crash
+                answer = None
+            if isinstance(answer, frozenset) and all(type(p) is int for p in answer):
+                self._launchd_answer = answer
+            else:
+                self._launchd_answer = None
+        return self._launchd_answer
 
     @staticmethod
     def _in_use_below(
@@ -2378,6 +2709,10 @@ class CapacityMonitor:
     is the publish-on-change rule of SPEC 4.2. A pass that fails keeps the previous figures,
     marked ``stale`` and ``ok=False`` with the failure's note (SPEC 3.3): no zeros are drawn.
     It is safe to call from more than one thread; passes run one at a time.
+
+    :meth:`latest` is the newest pass that was answered, published or not: what a reader that
+    measures (tuning, the MCP cost, the Codex rows) takes, since the display key leaves out
+    what they read (X10 of the wave 7 fix round).
     """
 
     def __init__(
@@ -2389,6 +2724,7 @@ class CapacityMonitor:
         clock: Callable[[], float] = time.time,
         foreign_runner: Callable[[Sequence[str], float], str] | None = None,
         system_big_runner: Callable[[Sequence[str], float], str] | None = None,
+        launchd_jobs: Callable[[], frozenset[int] | None] | None = None,
     ) -> None:
         self._settings = settings
         self._log = log
@@ -2404,12 +2740,17 @@ class CapacityMonitor:
         big_runner = system_big_runner if system_big_runner is not None else (
             run_ps if reads_live_processes(self._table) else None)
         system_big = SystemBigScan(big_runner) if big_runner is not None else None
+        # launchd's list of its jobs follows the same rule (SPEC 17.5): the real table asks the
+        # real launchd; a fixture asks only the reader it is given.
+        jobs = launchd_jobs if launchd_jobs is not None else (
+            launchd_job_pids if reads_live_processes(self._table) else None)
         self._engine = (
-            CapacityEngine(self._table, clock=clock, foreign=foreign, system_big=system_big)
+            CapacityEngine(self._table, clock=clock, foreign=foreign, system_big=system_big, launchd_jobs=jobs)
             if self._table is not None
             else None
         )
         self._last: CapacitySnapshot | None = None
+        self._latest: CapacitySnapshot | None = None
         self._last_published_at = 0.0
         self._lock = threading.Lock()
         self._diag: deque[str] = deque(maxlen=40)
@@ -2427,6 +2768,8 @@ class CapacityMonitor:
             started = time.perf_counter()
             snap = self._engine.sample(sessions, self._settings())
             elapsed_ms = (time.perf_counter() - started) * 1000.0
+            if snap.ok:
+                self._latest = snap
             now = float(self._clock())
             previous = self._last
             if not snap.ok and previous is not None and previous.machine is not None:
@@ -2447,6 +2790,15 @@ class CapacityMonitor:
                 return previous
             self._last, self._last_published_at = snap, now
             return snap
+
+    def latest(self) -> CapacitySnapshot | None:
+        """The newest sample a pass answered, whatever its display key; ``None`` before the
+        first. :meth:`refresh` returns the previous object while nothing a person can see has
+        changed, and the display key leaves out the developer-tool counts and each session's
+        children: a reader that measures them takes this one, or it would read a pass that is
+        minutes old (X10 of the wave 7 fix round). A failed pass does not replace it."""
+        with self._lock:
+            return self._latest
 
     def diagnostics(self) -> tuple[str, ...]:
         """The last passes, one line each: timing, the figure, the state. No argv, no folder."""
@@ -2482,6 +2834,7 @@ def collect_once(
     passes: int = 2,
     foreign_runner: Callable[[Sequence[str], float], str] | None = None,
     system_big_runner: Callable[[Sequence[str], float], str] | None = None,
+    launchd_jobs: Callable[[], frozenset[int] | None] | None = None,
 ) -> CapacitySnapshot:
     """One snapshot for a process that has no previous pass (the CLI): two passes
     ``cpu_window`` seconds apart, so CPU shares are real rather than empty.
@@ -2512,11 +2865,14 @@ def collect_once(
     runner = foreign_runner if foreign_runner is not None else (
         run_ps if reads_live_processes(source) else None)
     big = SystemBigScan(system_big_runner, first_read=1) if system_big_runner is not None and passes >= 2 else None
+    jobs = launchd_jobs if launchd_jobs is not None else (
+        launchd_job_pids if reads_live_processes(source) else None)
     engine = CapacityEngine(
         source,
         self_pid=self_pid,
         foreign=ForeignScan(runner) if runner is not None else None,
         system_big=big,
+        launchd_jobs=jobs,
     )
     first = engine.sample(sessions, settings)
     if passes < 2:

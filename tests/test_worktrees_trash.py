@@ -151,6 +151,66 @@ def test_a_process_that_starts_inside_after_the_offer_keeps_that_folder() -> Non
     _race(lambda repo, a, eng: eng._table.add(515151, str(a / "node_modules")), "in_use")
 
 
+def _drawn_work_row(repo: _Repo, rel: str) -> tuple[Path, Any, Any]:
+    """A folder holding an unsaved draft (``work``), and its row as the list drew it."""
+    folder = repo.add(rel)
+    (folder / "draft.txt").write_text("unsaved idea\n")
+    eng = repo.engine()
+    snapshot = eng.read_slice(100.0)
+    while snapshot.partial:
+        snapshot = eng.read_slice(100.0)
+    row = _item(snapshot, folder.name)
+    assert row.tier == "work" and isinstance(row.created, float), row
+    return folder, row, eng
+
+
+def test_a_folder_made_in_place_of_the_drawn_one_is_refused_as_changed() -> None:
+    """The token hashes git's admin folder, and git reuses ``worktrees/<name>`` for the next
+    worktree of that name. Removed and made again somewhere else after the list was drawn, a
+    new folder holds the same token and passes every fresh rule as work. The person agreed to
+    the folder they saw: its stamp (when it was made) no longer matches, so nothing moves."""
+    repo = _Repo()
+    drawn, row, eng = _drawn_work_row(repo, ".claude/worktrees/lane-a")
+    _git(repo.main, "worktree", "remove", "--force", str(drawn))
+    time.sleep(0.05)
+    other = repo.add(".worktrees/lane-a")
+    (other / "notes.txt").write_text("someone else's work\n")
+    eng.discover([], [str(repo.main)])
+    assert _token(other) == row.token, "the fixture must reuse the token"
+    assert eng.judge(row.token).tier == "work", "the replacement passes every fresh rule as work"
+    trasher = _Trasher(repo.trash)
+    lines: list[str] = []
+    result = trash(row.token, engine=eng, allow=("work",), trasher=trasher, log=lines.append,
+                   expect_created=row.created)
+    assert (result.outcome, result.refusal) == ("refused", "changed"), result
+    assert trasher.calls == [] and other.exists(), trasher.calls
+    assert lines == ["worktrees · orbit · lane-a · work · refused · changed"], lines
+    # The replacement's own stamp, read now, moves it: the check tells folders apart, it does
+    # not refuse every single move.
+    fresh = trash(row.token, engine=eng, allow=("work",), trasher=trasher, expect_created=eng.created_of(row.token))
+    assert fresh.outcome == "moved" and trasher.calls == [str(other)], (fresh, trasher.calls)
+
+
+def test_the_drawn_folder_moves_with_its_own_stamp_and_an_unread_stamp_refuses() -> None:
+    """The control: the folder that was drawn, unchanged, moves with its stamp. A stamp that
+    was not read (``None``), or a time the engine cannot read now, is unknown: refused as
+    changed, never taken as "the same folder"."""
+    repo = _Repo()
+    folder, row, eng = _drawn_work_row(repo, ".claude/worktrees/lane-b")
+    trasher = _Trasher(repo.trash)
+    for stamp in (None, row.created + 1.0, float("nan"), True, "1764000000"):
+        result = trash(row.token, engine=eng, allow=("work",), trasher=trasher, expect_created=stamp)
+        assert (result.outcome, result.refusal) == ("refused", "changed"), (stamp, result)
+    real = eng.created_of
+    eng.created_of = lambda token: None  # type: ignore[method-assign]
+    blind = trash(row.token, engine=eng, allow=("work",), trasher=trasher, expect_created=row.created)
+    assert (blind.outcome, blind.refusal) == ("refused", "changed"), blind
+    eng.created_of = real  # type: ignore[method-assign]
+    assert trasher.calls == [] and folder.exists()
+    moved = trash(row.token, engine=eng, allow=("work",), trasher=trasher, expect_created=row.created)
+    assert moved.outcome == "moved" and trasher.calls == [str(folder)], (moved, trasher.calls)
+
+
 def test_a_verdict_for_another_folder_is_not_trusted() -> None:
     class _Engine:
         def names_of(self, token: str) -> tuple[str, str]:
@@ -258,7 +318,7 @@ def test_put_back_refuses_what_it_did_not_move_or_the_trash_lost() -> None:
     shutil.rmtree(landed)  # the Trash was emptied
     lost = put_back(token, engine=eng, mover=os.rename)
     assert (lost.outcome, lost.refusal) == ("refused", "trash_item_gone"), lost
-    eng.discover([str(repo.main)], [])
+    eng.discover([], [str(repo.main)])
     assert eng.read_slice(100.0).trashed == (), "forgotten once the Trash no longer holds it"
 
 

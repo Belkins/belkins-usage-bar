@@ -469,6 +469,18 @@ def test_every_theme_header_is_honest() -> None:
                                      replace(snap.accounts[2], is_active=True)))
     stale = replace(snap.accounts[0], usage_age_seconds=3_600.0, stale_after_seconds=600.0)
     stale_snap = replace(snap, active=stale, accounts=(stale,) + snap.accounts[1:])
+    from cc_usage_widget.themes import belkins as belkins_theme
+
+    shown_before = belkins_theme.get_active_tab()
+    # Belkins builds only the shown tab (SPEC-CAPACITY 19.5): its active-account card is on Claude.
+    belkins_theme.set_active_tab("claude")
+    try:
+        _every_header_is_honest(actions, snap, noted_active, stale_snap)
+    finally:
+        belkins_theme.set_active_tab(shown_before)
+
+
+def _every_header_is_honest(actions: Any, snap: Any, noted_active: Any, stale_snap: Any) -> None:
     for theme, key in ACTIVE_CLAUDE_KEY.items():
         blocks = themes.build_blocks(theme, noted_active, NOW, actions)
         head = next(b for b in blocks if b.key == key)

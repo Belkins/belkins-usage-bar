@@ -185,6 +185,7 @@ class _Calls:
     def __init__(self) -> None:
         self.stops: list[tuple[Any, ...]] = []
         self.forces: list[Any] = []
+        self.ends: list[Any] = []
         self.opened = 0
         self.settings: list[tuple[str, Any]] = []
 
@@ -192,6 +193,7 @@ class _Calls:
         return themes.ThemeActions(
             capacity_stop=lambda lefts: self.stops.append(tuple(lefts)),
             capacity_force_stop=lambda left: self.forces.append(left),
+            session_end=lambda line: self.ends.append(line),
             open_activity_monitor=self._open,
             set_setting=lambda k, v: self.settings.append((k, v)),
         )
@@ -360,7 +362,10 @@ def test_every_cell_and_tooltip_is_the_models_own_in_the_models_order() -> None:
             assert block.tooltip.startswith(control.row_tip(line, at=room.built_at)), block.tooltip
         first = _texts([rows[0]])
         assert first[0] == "docs-review", first
-        assert control.sessions_heading(room) in _texts([_by_key(mac, "mac-back")])
+        # The heading is the model's words, drawn whole: the title keeps the name and count and
+        # the figures after them go on the line under it (SPEC-CAPACITY 18.1), nothing reworded.
+        head = [t for t in _texts([_by_key(mac, "mac-back")]) if t and t != "Mac"]
+        assert " · ".join(head) == control.sessions_heading(room), (head, control.sessions_heading(room))
         assert control.helpers_line(room) in _texts([_by_key(mac, "belkins-mac-helpers")])
 
 
@@ -391,7 +396,8 @@ def test_the_sentence_is_whole_in_the_tooltip_and_the_compact_line_is_never_cut(
 
 def test_no_session_row_offers_a_stop_and_every_leftover_row_keeps_its_stop() -> None:
     """A session row offers no stop in any state (one that can be ended offers End, which these
-    fixtures never allow); every other click on any page stops nothing unless it is a leftover's
+    fixtures never allow): neither its own click (a no-op that keeps the menu open, now that the
+    row is the parent of a submenu) nor any entry of its submenu stops or ends anything. Every other click on any page stops nothing unless it is a leftover's
     own Stop. In the critical state too each leftover row asks and stops, and the head's Stop all
     covers every proven one."""
     stoppers = ("belkins-mac-left", "mac-gain-left", "mac-mem-saver-")
@@ -402,13 +408,28 @@ def test_no_session_row_offers_a_stop_and_every_leftover_row_keeps_its_stop() ->
             pages = {page: _mac(blocks, page) for page in belkins_theme.MAC_PAGES}
         for page, mac in pages.items():
             for block in mac:
-                if (block.key or "").startswith(("belkins-mac-session", "belkins-mac-helpers")):
+                if block.key == "belkins-mac-sessions-more":
+                    # The +N more line is the parent of a native submenu (SPEC-CAPACITY 17.4): its
+                    # own click does nothing and keeps the menu open, like a worktree group's.
+                    assert block.action is belkins_theme._noop and block.on_click_x is None, (name, block.key)
+                elif (block.key or "").startswith("belkins-mac-helpers"):
                     assert block.action is None and block.on_click_x is None, (name, block.key)
+                elif (block.key or "").startswith("belkins-mac-session"):
+                    # A session row is the parent of a native submenu (SPEC-CAPACITY 18.5): its own
+                    # click does nothing and keeps the menu open, it has no pill to click, and its
+                    # submenu holds no Stop and, where the row may not be ended, no End.
+                    assert block.action in (None, belkins_theme._noop) and block.on_click_x is None, (name, block.key)
+                    assert block.action is None or block.keep_open is True, (name, block.key)
+                    entries = tuple(getattr(block, "submenu_rows", None) or ())
+                    assert not any(str(e[0]).startswith(("Stop", "Force", "End")) for e in entries), (name, entries)
+                    for e in entries:
+                        if e[3] is not None:
+                            e[3]()
             for block in mac:
                 if block.action is not None and not (block.key or "").startswith(stoppers):
                     block.action()
             belkins_theme.set_mac_page("overview")
-        assert calls.stops == [] and calls.forces == [], (name, calls.stops)
+        assert calls.stops == [] and calls.forces == [] and calls.ends == [], (name, calls.stops, calls.ends)
     calls = _Calls()
     with base._belkins_sandbox():
         mac = _mac(_build(_states()["critical"], calls.actions()), "sessions")

@@ -110,7 +110,8 @@ def test_the_list_names_memory_processes_and_why_not_with_no_path() -> None:
     data = json.loads(out)
     assert data["schema"] == "bswap.apps/1" and [row["name"] for row in data["apps"]] == ["Atlas", "Docker Desktop", "Quill"]
     assert data["apps"][2] == {"key": "app:Quill", "name": "Quill", "footprint": 2 * GIB, "procs": 4, "can_quit": False,
-                               "can_restart": False, "note": "A Claude Code or Codex session runs inside it."}, data
+                               "can_restart": False, "note": "A Claude Code or Codex session runs inside it.",
+                               "figure_note": ""}, data
     assert CANARY not in out and "/" not in json.dumps([row["name"] for row in data["apps"]])
 
 
@@ -227,7 +228,9 @@ def test_the_list_shows_what_each_quit_reaches() -> None:
     code, out, _err, _seen = _run(["--json"], reads=reads)
     rows = {row["name"]: row for row in json.loads(out)["apps"]}
     assert code == 0 and (rows["Atlas"]["footprint"], rows["Atlas"]["procs"]) == (3 * GIB, 2), rows["Atlas"]
-    assert rows["Docker Desktop"]["footprint"] == 4_831_838_208, "the container VM keeps its group's figure"
+    # SPEC-CAPACITY 17.7: the container VM's figure is what Docker owns, never the group's 4.5 GB;
+    # this table holds no Docker process, so Docker has no figure and is no big app to list.
+    assert "Docker Desktop" not in rows, rows.get("Docker Desktop")
 
 
 def test_the_fresh_hosts_are_read_from_the_table_and_the_rows_alone() -> None:
@@ -262,6 +265,32 @@ def test_the_fresh_hosts_are_read_from_the_table_and_the_rows_alone() -> None:
 def _tests() -> list[tuple[str, Any]]:
     items = [(name, obj) for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
     return sorted(items, key=lambda pair: pair[1].__code__.co_firstlineno)
+
+
+def test_the_list_says_when_a_figure_leaves_a_vm_out() -> None:
+    """SPEC-CAPACITY 17.7: a figure that leaves out a VM the panel could not tie to the app says
+    so in the list and in the JSON, so the number beside Quit is never read as the whole."""
+    real = apps.offers
+    seen: list[str] = []
+
+    def with_note(*args: Any, **kw: Any) -> Any:
+        got = tuple(real(*args, **kw))
+        seen[:] = [got[0].title]
+        return (replace(got[0], figure_note=apps.FIGURE_NOTE_VM_UNTOLD),) + got[1:]
+
+    apps.offers = with_note  # type: ignore[assignment]
+    try:
+        code, out, _err, _seen = _run([])
+        lines = _plain(out).splitlines()
+        at = next(i for i, line in enumerate(lines) if line.strip().startswith(seen[0]))
+        assert code == 0 and lines[at + 1].strip() == apps.FIGURE_NOTE_VM_UNTOLD, lines
+        assert _plain(out).count(apps.FIGURE_NOTE_VM_UNTOLD) == 1, "only the row it belongs to says it"
+        code, out, _err, _seen = _run(["--json"])
+        rows = {row["name"]: row for row in json.loads(out)["apps"]}
+        assert code == 0 and rows[seen[0]]["figure_note"] == apps.FIGURE_NOTE_VM_UNTOLD, rows[seen[0]]
+        assert all(row["figure_note"] == "" for name, row in rows.items() if name != seen[0]), rows
+    finally:
+        apps.offers = real  # type: ignore[assignment]
 
 
 def _uncollected_tests(collected: list[tuple[str, Any]]) -> list[str]:

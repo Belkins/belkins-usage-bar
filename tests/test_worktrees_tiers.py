@@ -126,7 +126,9 @@ class _Repo:
         kw.setdefault("codex_root", str(self.codex))
         kw.setdefault("trash_dir", str(self.trash))
         eng = WorktreeEngine(table=table if table is not None else _Table(), **kw)
-        eng.discover([str(self.main)], [])
+        # Found through a process folder, not a session: a registry session the process table does
+        # not show keeps every folder under 24 hours old (SPEC 17.6), and these rows must be offered.
+        eng.discover([], [str(self.main)])
         return eng
 
 
@@ -518,7 +520,7 @@ def test_a_commit_on_main_judges_an_offered_row_again_and_leaves_the_others() ->
     repo.commit(repo.main, "main moves")
     _git(repo.main, "update-ref", "refs/remotes/origin/main", "HEAD")
     now[0] += 60.0  # well inside both rechecks (10 minutes, 6 hours)
-    eng.discover([str(repo.main)], [])
+    eng.discover([], [str(repo.main)])
     assert dict(eng._defaults) != tip, "the control: the default branch's tip really moved"  # noqa: SLF001
     del judged[:]
     snap = eng.read_slice(1000.0)

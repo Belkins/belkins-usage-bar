@@ -17,7 +17,10 @@ What these tests hold, and why each matters:
   not say, is ``None``;
 * a flood of stray files cannot hide the real ones or be drawn as zero: past 4,096 names the
   lane is ``unavailable``, and the walk stops there instead of listing and sorting the flood;
-* the off switch is read; the key a worker compares leaves out the time of the read.
+* the off switch is read; the key a worker compares leaves out the time of the read;
+* the record of runs gives the queue's own totals for a day (runs that took a slot, waits of a
+  second or more, the longest), counts only, read from both of its files and never followed
+  through a link; one that cannot be read is unknown, never zero.
 
 Every path is a temporary folder this file makes; nothing under /private/tmp/heavy-queue or the
 home folder is read or written.
@@ -322,6 +325,230 @@ def test_the_real_paths_are_the_tools_own() -> None:
     assert HQ.HQ_PATH == os.path.expanduser("~/.local/bin/hq")
     assert HQ.OFF_PATH == os.path.expanduser("~/.claude/state/heavy-queue/OFF")
     assert HQ.LANES == ("mem", "cpu")
+    assert HQ.RUNS_PATH == os.path.expanduser("~/.claude/state/heavy-queue/runs.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# The record of runs (SPEC-CAPACITY 19.2: the queue's own totals)
+# ---------------------------------------------------------------------------
+
+# 2026-12-05T00:00:00Z and the next day's start, as epoch seconds.
+DAY_START = 1796428800.0
+DAY_END = DAY_START + 86400.0
+
+
+def _run(ts: str, how: str, waited: Any, **over: Any) -> str:
+    rec = {"ts": ts, "lane": "cpu", "label": f"vitest {CANARY}", "how": how, "slot": "slot-0", "waited_s": waited,
+           "ran_s": 12.5, "exit": 0, "cwd": f"/work/orbit/{CANARY}", "session": SID_A, "argv0": "pnpm", "pid": 4241}
+    rec.update(over)
+    return json.dumps(rec)
+
+
+def _runs_file(lines: list[str], rotated: list[str] | None = None) -> tuple[str, Path]:
+    folder = Path(tempfile.mkdtemp(prefix="hq-runs-"))
+    path = folder / "runs.jsonl"
+    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    if rotated is not None:
+        (folder / "runs.jsonl.1").write_text("".join(line + "\n" for line in rotated), encoding="utf-8")
+    return str(path), folder
+
+
+def test_run_totals_count_queued_runs_of_the_day_and_their_waits() -> None:
+    """The totals are the queue's: runs that took a slot (``slot``, ``overflow``) and ended in the
+    day. A ``lent`` run rode inside another's slot and a ``busy`` one never ran, so counting
+    them would say the queue ran checks it did not. A wait is a second or more: a free slot is
+    taken in a few hundredths and is no wait. A run of the day before is not today's."""
+    path, folder = _runs_file(
+        [
+            _run("2026-12-05T08:00:00.000Z", "slot", 0.02),
+            _run("2026-12-05T09:00:00.000Z", "slot", 0.99),
+            _run("2026-12-05T10:00:00.000Z", "slot", 1.0),
+            _run("2026-12-05T11:00:00.000Z", "overflow", 2700.5),
+            _run("2026-12-05T12:00:00.000Z", "lent", 30.0),
+            _run("2026-12-05T13:00:00.000Z", "busy", 40.0),
+            _run("2026-12-04T23:59:59.000Z", "slot", 500.0),
+            _run("2026-12-06T00:00:00.000Z", "slot", 600.0),
+            "not a record",
+            json.dumps(["a", "list"]),
+            _run("bad time", "slot", 9.0),
+        ]
+    )
+    try:
+        got = HQ.read_runs(DAY_START, DAY_END, path)
+        assert got == HQ.QueueRuns(runs=4, waits=2, longest_wait=2700.5), got
+    finally:
+        for item in folder.iterdir():
+            item.unlink()
+        folder.rmdir()
+
+
+def test_run_totals_read_the_moved_aside_file_too() -> None:
+    """``hq`` moves the record to ``runs.jsonl.1`` at 5 MB: a day whose first runs sit there
+    would lose them if only the live file were read."""
+    path, folder = _runs_file([_run("2026-12-05T20:00:00Z", "slot", 3.0)], [_run("2026-12-05T01:00:00Z", "slot", 7.0)])
+    try:
+        assert HQ.read_runs(DAY_START, DAY_END, path) == HQ.QueueRuns(2, 2, 7.0)
+    finally:
+        for item in folder.iterdir():
+            item.unlink()
+        folder.rmdir()
+
+
+def test_run_totals_are_unknown_when_the_record_cannot_be_read_and_zero_when_none_exists() -> None:
+    """No record yet means no run has ended: zero is true. A record that is there and cannot be
+    read (a link planted in its place, a folder) is unknown, never zero, and a link is never
+    followed to whatever it points at."""
+    folder = Path(tempfile.mkdtemp(prefix="hq-runs-"))
+    try:
+        missing = str(folder / "runs.jsonl")
+        assert HQ.read_runs(DAY_START, DAY_END, missing) == HQ.QueueRuns(0, 0, 0.0)
+        target = folder / "elsewhere.jsonl"
+        target.write_text(_run("2026-12-05T08:00:00Z", "slot", 5.0) + "\n", encoding="utf-8")
+        os.symlink(target, folder / "runs.jsonl")
+        assert HQ.read_runs(DAY_START, DAY_END, missing) is None
+        (folder / "runs.jsonl").unlink()
+        (folder / "runs.jsonl").mkdir()
+        assert HQ.read_runs(DAY_START, DAY_END, missing) is None
+    finally:
+        for item in sorted(folder.rglob("*"), reverse=True):
+            item.rmdir() if item.is_dir() and not item.is_symlink() else item.unlink()
+        folder.rmdir()
+
+
+def test_reading_the_record_writes_nothing_and_keeps_no_label_or_folder() -> None:
+    """The record is the tool's, beside its lock and off switch: the reader changes no byte or
+    time of it. Its totals carry counts and seconds only: the canary in ``label``, ``cwd`` and
+    ``session`` reaches no field."""
+    path, folder = _runs_file([_run("2026-12-05T08:00:00Z", "slot", 5.0)])
+    try:
+        before = _listing(folder)
+        got = HQ.read_runs(DAY_START, DAY_END, path)
+        assert _listing(folder) == before
+        assert CANARY not in repr(got) and "orbit" not in repr(got), got
+    finally:
+        for item in folder.iterdir():
+            item.unlink()
+        folder.rmdir()
+
+
+def test_a_flooded_record_is_read_from_its_end_only() -> None:
+    """A record larger than the tool ever leaves is read from its last 6 MB: a pass must not
+    parse a flood, and the newest runs (today's) are at the end."""
+    filler = _run("2026-12-04T08:00:00Z", "slot", 5.0)
+    count = (6 * 1024 * 1024) // (len(filler) + 1) + 50
+    path, folder = _runs_file([filler] * count + [_run("2026-12-05T08:00:00Z", "slot", 5.0)])
+    try:
+        assert os.path.getsize(path) > 6 * 1024 * 1024
+        assert HQ.read_runs(DAY_START, DAY_END, path) == HQ.QueueRuns(1, 1, 5.0)
+        assert HQ.read_runs(DAY_START - 86400.0, DAY_START, path).runs < count
+    finally:
+        for item in folder.iterdir():
+            item.unlink()
+        folder.rmdir()
+
+
+def test_a_run_without_its_wait_or_its_time_is_not_counted() -> None:
+    """X13 of the wave 7 fix round: a record with no numeric ``waited_s`` or ``ran_s`` is not a
+    run this reader can count. Counted, it would be a run that waited zero: a quiet queue made
+    out of a record that said nothing about waiting."""
+    path, folder = _runs_file(
+        [
+            _run("2026-12-05T08:00:00Z", "slot", 4.0),
+            json.dumps({"ts": "2026-12-05T09:00:00Z", "how": "slot", "ran_s": 3.0}),
+            _run("2026-12-05T10:00:00Z", "slot", None),
+            _run("2026-12-05T11:00:00Z", "slot", "7"),
+            _run("2026-12-05T12:00:00Z", "slot", True),
+            _run("2026-12-05T13:00:00Z", "slot", float("nan")),
+            _run("2026-12-05T14:00:00Z", "slot", 2.0, ran_s=None),
+            _run("2026-12-05T15:00:00Z", "slot", 2.0, ran_s="12"),
+            json.dumps({"ts": "2026-12-05T16:00:00Z", "how": "slot", "waited_s": 9.0}),
+        ]
+    )
+    try:
+        got = HQ.read_runs(DAY_START, DAY_END, path)
+        assert got == HQ.QueueRuns(runs=1, waits=1, longest_wait=4.0), got
+    finally:
+        _clean_folder(folder)
+
+
+def _clean_folder(folder: Path) -> None:
+    for item in folder.iterdir():
+        os.chmod(item, 0o600)
+        item.unlink()
+    folder.rmdir()
+
+
+def test_the_moved_aside_file_is_not_opened_when_it_ended_before_the_window() -> None:
+    """X20: ``runs.jsonl.1`` stops changing when it is moved aside, so a file last changed
+    before the window holds no run that ended in it and is not opened. Shown with a file that
+    cannot be read: older than the window it is skipped, newer it makes the totals unknown."""
+    path, folder = _runs_file([_run("2026-12-05T20:00:00Z", "slot", 3.0)], [_run("2026-12-05T01:00:00Z", "slot", 7.0)])
+    rotated = folder / "runs.jsonl.1"
+    try:
+        os.chmod(rotated, 0)
+        os.utime(rotated, (DAY_START - 60.0, DAY_START - 60.0))
+        assert HQ.read_runs(DAY_START, DAY_END, path) == HQ.QueueRuns(1, 1, 3.0)
+        os.utime(rotated, (DAY_START + 60.0, DAY_START + 60.0))
+        assert HQ.read_runs(DAY_START, DAY_END, path) is None, "control: a file of the window is opened"
+    finally:
+        _clean_folder(folder)
+
+
+class _CountingJson:
+    """``json`` with ``loads`` counted, so a test can see which lines were parsed."""
+
+    def __init__(self) -> None:
+        self.parsed: list[str] = []
+
+    def loads(self, text: Any) -> Any:
+        self.parsed.append(text if isinstance(text, str) else text.decode("utf-8", "replace"))
+        return json.loads(text)
+
+
+def test_a_line_of_another_day_is_not_parsed() -> None:
+    """X20: a minute's read of a 5 MB record parsed every line though almost all are earlier
+    days. A line is parsed only when its ``ts`` can fall in the window, told from its leading
+    bytes (``hq`` writes ``ts`` first, measured on 5 December 2026: 902 of 902 lines); a line
+    with ``ts`` elsewhere is told by the day's text anywhere in it. The window's runs are all
+    still counted."""
+    old = [_run(f"2026-11-{day:02d}T08:00:00Z", "slot", 5.0) for day in range(1, 29)]
+    moved = json.dumps({"how": "slot", "waited_s": 2.0, "ran_s": 1.0, "ts": "2026-12-05T09:00:00Z"})
+    moved_old = json.dumps({"how": "slot", "waited_s": 2.0, "ran_s": 1.0, "ts": "2026-11-30T09:00:00Z"})
+    compact = '{"ts":"2026-12-05T10:00:00Z","how":"slot","waited_s":6.0,"ran_s":1.0}'
+    path, folder = _runs_file(old + [moved_old, _run("2026-12-05T08:00:00Z", "slot", 4.0), moved, compact])
+    counting = _CountingJson()
+    saved = HQ.json
+    try:
+        HQ.json = counting  # type: ignore[assignment]
+        got = HQ.read_runs(DAY_START, DAY_END, path)
+        assert got == HQ.QueueRuns(3, 3, 6.0), got
+        assert len(counting.parsed) == 3, [line[:30] for line in counting.parsed]
+    finally:
+        HQ.json = saved  # type: ignore[assignment]
+        _clean_folder(folder)
+
+
+def test_a_read_holds_less_than_one_files_bytes() -> None:
+    """X20: the live and the moved-aside file are each up to 5 MB; read whole, one after the
+    other, with every line split out, a minute's read peaked at about 16 MB on the worker
+    (measured on a synthetic pair of 5 MB files). Read in pieces, the peak stays under one
+    file's size."""
+    import tracemalloc
+
+    filler = _run("2026-12-05T08:00:00Z", "lent", 5.0)
+    count = (5 * 1024 * 1024) // (len(filler) + 1)
+    path, folder = _runs_file([filler] * count + [_run("2026-12-05T09:00:00Z", "slot", 2.0)], [filler] * count)
+    try:
+        tracemalloc.start()
+        try:
+            got = HQ.read_runs(DAY_START, DAY_END, path)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert got == HQ.QueueRuns(1, 1, 2.0), got
+        assert peak < 5 * 1024 * 1024, f"peak {peak / 1e6:.1f} MB"
+    finally:
+        _clean_folder(folder)
 
 
 # ---------------------------------------------------------------------------

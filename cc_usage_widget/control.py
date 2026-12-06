@@ -47,7 +47,7 @@ from .capacity import (
     fmt_size,
     place_for,
 )
-from .contracts import format_pct, local_day_key
+from .contracts import SETTINGS_BOUNDS, SETTINGS_DEFAULTS, format_pct, format_tokens, local_day_key
 
 SESSION_STATES = ("credits", "limit", "waiting", "working", "background", "shell", "idle", "")
 SPEND_NOTES = ("", "helper", "off", "none_yet")
@@ -65,6 +65,7 @@ REASONS = (
     "cpu",
     "quota_switch",
     "quota_unknown",
+    "quota_stale",
     "machine_unknown",
     "machine_stale",
     "capacity_off",
@@ -74,6 +75,15 @@ BACKGROUND_AFTER_SECONDS = 300.0
 session ``busy`` for hours (measured 4 December)."""
 STALE_INTERVALS = 3
 """A Capacity reading older than this many intervals is not shown as current."""
+QUOTA_STALE_FLOOR_SECONDS = 900.0
+"""The youngest age at which an account's usage counts as old for an answer (the quota half,
+and whether a stopped session can go on). The panel triggers no usage read of its own: the
+account runtime reads about every five minutes, so in ordinary running a figure is up to six
+minutes old. Three of the panel's own one-minute passes (17.3 as first built) called that old
+for part of every cycle, and the answer flapped between yes and unknown every few minutes
+(the live log of 5 December 2026, 21:52 to 22:58 UTC: 15 turns to ``quota_stale`` in 66
+minutes, none before the rule was installed). Fifteen
+minutes is three of the runtime's own periods, and the floor its own menu uses."""
 MEMORY_HOLD = 50 * 1024 * 1024
 """A row keeps the memory figure it drew until a fresh reading is this far from it or
 further; rows are ordered by exactly that drawn figure, and :func:`display_key` reads it
@@ -102,6 +112,9 @@ time) may differ for the two to describe the same process."""
 DISPLAY_SPEND_STEP = 0.10
 DISPLAY_CPU_STEP = 10.0
 
+CHILDREN_SHOWN = 3
+"""How many of a session's largest children its facts list."""
+
 JSON_SCHEMA = "bswap.control/1"
 START_SCHEMA = "bswap.start/1"
 
@@ -116,6 +129,7 @@ person may be reading the last answer and about to type."""
 
 END_NOTES: Mapping[str, str] = {
     "helper": "a helper session",
+    "asking": "asks for an account",
     "credits": "out of credits",
     "limit": "at a limit",
     "waiting": "waiting for you",
@@ -160,6 +174,15 @@ class SessionSpend:
     unpriced_tokens: int = 0
     """Tokens of a model with no price: the dollar figure is a lower bound (``$X+``)."""
     workflow_runs: int = 0
+    top_model: str = ""
+    """The menu's name for the model that took most of the session's tokens today, ``""``
+    when not known (SPEC-CAPACITY 18.1)."""
+    workflow_usd: Any = None
+    """Today's notional dollars of its workflow runs (a float), ``None`` when it ran none or
+    none of their tokens has a price."""
+    workflow_unpriced: int = 0
+    """Tokens of its workflow runs on a model with no price: :attr:`workflow_usd` is then a
+    lower bound (``$X+``), as :attr:`unpriced_tokens` makes the row's spend one (review O6)."""
 
 
 @dataclass(frozen=True)
@@ -186,6 +209,11 @@ class QuotaGate:
     pct: float | None = None
     next_reset: str = ""
     """The soonest reset among the full accounts, verbatim (``00:00``), or ``""``."""
+    usage_age: float | None = None
+    """Seconds since the default login's usage was read, ``None`` when not known. Older than
+    :data:`STALE_INTERVALS` of the accounts' refresh interval (:func:`accounts_interval`) and
+    than :data:`QUOTA_STALE_FLOOR_SECONDS`, the quota half is ``unknown`` (``quota_stale``):
+    a stale yes is not a yes (SPEC 17.3)."""
 
 
 @dataclass(frozen=True)
@@ -225,6 +253,34 @@ class SessionLine:
     offer: :func:`cc_usage_widget.session_end.end` reads everything again before it acts."""
     end_note: str = ""
     """Why it may not be ended, one of :data:`END_NOTES`' words; ``""`` when it may."""
+    model: str = ""
+    """The model that took most of its tokens today (:attr:`SessionSpend.top_model`), ``""``
+    when not known (SPEC-CAPACITY 18.1)."""
+    context_tokens: int | None = None
+    """The fleet row's ``context_tokens``: the context it carries now; ``None`` when not read."""
+    growth: int | None = None
+    """Bytes a minute its memory grows: the matched Capacity session's own rate
+    (``growth_mb_min``, measured over up to its last five minutes), never projected over a
+    window it was not measured on (review O3); negative when it shrinks, ``None`` when not
+    read."""
+    children: tuple[tuple[str, int], ...] = ()
+    """Up to three ``(label, bytes)`` of its largest child processes, labelled by
+    :func:`capacity.label_for`: never an argv, never a path."""
+    workflow_usd: Any = None
+    """Today's notional spend of its workflow runs, ``None`` when there is none."""
+    parent: str = ""
+    """The name of the session it was copied from, found among the rows of the same room;
+    ``""`` when it was not copied or that session is not there."""
+    facts: tuple[tuple[str, str], ...] = ()
+    """``(label, value)`` text pairs, the whole list a surface prints, in the order of
+    SPEC-CAPACITY 18.1 and only the ones that were read (:func:`session_facts`)."""
+    workflow_unpriced: int = 0
+    """:attr:`SessionSpend.workflow_unpriced`: above zero, :attr:`workflow_usd` is a lower
+    bound and its fact says so with a plus (review O6)."""
+    spend_with: str = ""
+    """With :attr:`spend_note` ``shared``: the safe name (:func:`safe_name`) of the row of the
+    same session id whose process started last, which carries the session's spend, tokens,
+    model and workflow figures; ``""`` otherwise (Y17 of the wave 7 fix round)."""
 
 
 @dataclass(frozen=True)
@@ -345,6 +401,7 @@ def end_check(
     pid: Any,
     start_us: Any,
     proc_start: Any,
+    asking: bool = False,
 ) -> tuple[bool, str]:
     """``(can_end, end_note)`` for one session (SPEC 15.6): the first reason for no that
     holds, in the words of :data:`END_NOTES`, else ``(True, "")``.
@@ -359,10 +416,15 @@ def end_check(
     match: ``procStart`` is whole seconds and the table's start is microseconds, so a start
     rebuilt from the registry would be refused as another process (review S2). That case
     is ``its process not read``. A state or a stamp that could not be read is ``not read``,
-    never a yes. :func:`cc_usage_widget.session_end.end` asks the same question again, at
+    never a yes. A session that asks which account to use (*asking*, the fleet row's
+    ``awaiting_account_choice``) waits for the person exactly as a waiting one does, whatever
+    its status word says, so it is ``asks for an account`` and never offered (SPEC 17.1 rule
+    1: asking wins). :func:`cc_usage_widget.session_end.end` asks the same question again, at
     the moment it would act."""
     if helper:
         return False, END_NOTES["helper"]
+    if asking:
+        return False, END_NOTES["asking"]
     note = {
         "credits": "credits",
         "limit": "limit",
@@ -444,6 +506,29 @@ def _account(account_of: Callable[[int | None], str], slot: Any) -> str:
         return ""
 
 
+def safe_name(name: Any, place: str) -> str:
+    """The name a surface may show for a session (SPEC-CAPACITY 19.6): Claude Code's own name
+    for it, unless that name holds a path separator or starts with ``~``, when the session's
+    *place* is shown instead. A session's name comes from Claude Code and can be anything, a
+    folder path included, and a path may reach no row, tooltip, sentence, JSON or log line. An
+    empty name is the place too. Any other name is kept as it is, character for character."""
+    text = "" if name is None else str(name)
+    if not text.strip() or "/" in text or "\\" in text or text.lstrip().startswith("~"):
+        return str(place or "")
+    return text
+
+
+PARENT_UNNAMED = "another session"
+"""What a copy's parent is called when its name is a path and no place of it is at hand."""
+
+
+def safe_parent(parent: Any) -> str:
+    """A copy's parent as a surface may show it (SPEC-CAPACITY 19.6): the join gives it the
+    parent's safe name already; a parent that is a path anyway (a line made elsewhere) is
+    :data:`PARENT_UNNAMED`, never the path."""
+    return safe_name(parent, PARENT_UNNAMED) if str(parent or "").strip() else ""
+
+
 def _line_for(
     row: Any,
     load: Any,
@@ -472,7 +557,7 @@ def _line_for(
     else:
         start_us = 0
     place = place_for(str(getattr(row, "cwd", "") or "") or None)
-    name = str(getattr(row, "name", "") or "") or place
+    name = safe_name(getattr(row, "name", ""), place)
     pid = int(getattr(row, "pid", 0) or 0)
     # Only a start read from the process table for this pid may be offered for an end: the
     # one rebuilt above from the registry's whole seconds would never match end()'s reading.
@@ -484,6 +569,7 @@ def _line_for(
         pid=pid,
         start_us=start_us if load is not None else 0,
         proc_start=proc_start,
+        asking=bool(getattr(row, "awaiting_account_choice", False)),
     )
     return SessionLine(
         pid=pid,
@@ -514,7 +600,67 @@ def _line_for(
         org_shifted=bool(getattr(row, "org_shifted", False)),
         can_end=can_end,
         end_note=end_note,
+        model="" if entry is None else _clean(getattr(entry, "top_model", "")),
+        context_tokens=_count_or_none(getattr(row, "context_tokens", None)),
+        growth=_growth_of(load),
+        children=_children_of(load),
+        workflow_usd=None if entry is None else _usd_or_none(getattr(entry, "workflow_usd", None)),
+        workflow_unpriced=0 if entry is None else int(getattr(entry, "workflow_unpriced", 0) or 0),
     )
+
+
+def _clean(value: Any, limit: int = 48) -> str:
+    """A short text for a fact: one line, at most *limit* characters."""
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _count_or_none(value: Any) -> int | None:
+    """A positive whole count that was read, else ``None`` (never a ``0`` for "not read")."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return int(value)
+
+
+def _usd_or_none(value: Any) -> float | None:
+    number = _finite(value)
+    return None if number is None or number < 0 else number
+
+
+def _growth_of(load: Any) -> int | None:
+    """Bytes a minute from the load's MB-a-minute rate, as measured, or ``None`` when there
+    is no load or Capacity has not rated it yet. Not multiplied by any window: three samples
+    over one minute say nothing of five (review O3)."""
+    if load is None:
+        return None
+    rate = _finite(getattr(load, "growth_mb_min", None))
+    if rate is None:
+        return None
+    return int(round(rate * _MIB))
+
+
+def _child_label(value: Any) -> str:
+    """A child's label as Capacity gives it, and never a path: a label is a program name
+    (:func:`capacity.label_for`), so anything after a slash is cut to its last part."""
+    words = []
+    for word in _clean(value).split(" "):
+        words.append(word.rstrip("/").rsplit("/", 1)[-1] if "/" in word else word)
+    return " ".join(word for word in words if word)[:48]
+
+
+def _children_of(load: Any) -> tuple[tuple[str, int], ...]:
+    """Up to :data:`CHILDREN_SHOWN` ``(label, bytes)`` of the load's largest children, the
+    largest first; a child whose size or label was not read is left out."""
+    if load is None:
+        return ()
+    out: list[tuple[str, int]] = []
+    for child in tuple(getattr(load, "children", ()) or ()):
+        size = _size(getattr(child, "footprint", None))
+        label = _child_label(getattr(child, "label", ""))
+        if size is None or not label or label == "?":
+            continue
+        out.append((label, size))
+    out.sort(key=lambda pair: -pair[1])
+    return tuple(out[:CHILDREN_SHOWN])
 
 
 def _age_key(row: Any) -> float:
@@ -575,22 +721,86 @@ def _joined(
             by_pid[int(getattr(load, "pid", 0) or 0)] = load
     # The spend store's own day key (contracts), so the join cannot drift from attribution.
     today = local_day_key(now)
-    return [
+    pairs = [
         (row, _line_for(row, _load_for(row, by_pid), spend, account_of=account_of, now=now, today=today))
         for row in rows or ()
     ]
+    return _with_parents(_spend_once(pairs))
+
+
+SPEND_SHARED = "shared"
+"""The spend note of a row whose session id another row of the same room also carries, when
+that other row holds the session's figures (:func:`_spend_once`)."""
+
+
+def _spend_once(pairs: list[tuple[Any, SessionLine]]) -> list[tuple[Any, SessionLine]]:
+    """One session id on two or more rows (a session resumed in a second terminal while the
+    first is still open: two processes, two names, one id) has ONE spend, which a reader adding
+    the rows would count once per row (Y17 of the wave 7 fix round, seen on this Mac's live
+    room). The session's spend, tokens, model and workflow figures stand on the row whose
+    process started last (ties to the higher pid; an unknown start is the earliest); every other
+    row of that id carries none of them and the note :data:`SPEND_SHARED`, naming the holder by
+    its safe name. Memory, CPU and the other per-process figures stay each row's own. When the
+    holder's spend is not counted at all (off, a helper) the others keep their own note:
+    "counted with" would claim a count nobody made."""
+    by_id: dict[str, list[int]] = {}
+    for index, (_row, line) in enumerate(pairs):
+        if line.session_id:
+            by_id.setdefault(line.session_id, []).append(index)
+    out = list(pairs)
+    for indexes in by_id.values():
+        if len(indexes) < 2:
+            continue
+        holder = max(indexes, key=lambda i: (max(int(pairs[i][1].start_us or 0), 0), int(pairs[i][1].pid)))
+        held = pairs[holder][1]
+        if held.spend_note not in ("", "none_yet"):
+            continue
+        name = _clean(safe_name(held.name, held.place))
+        for index in indexes:
+            if index == holder:
+                continue
+            row, line = pairs[index]
+            out[index] = (row, replace(line, usd=None, tokens=None, unpriced_tokens=0, workflow_runs=0,
+                                       workflow_usd=None, workflow_unpriced=0, model="",
+                                       spend_note=SPEND_SHARED, spend_with=name))
+    return out
+
+
+def shared_spend_words(line: SessionLine) -> str:
+    """``its spend is counted with orbit-7c``: where a :data:`SPEND_SHARED` row's spend is, by
+    the holder's safe name (a path-shaped one is never shown); ``""`` for any other row."""
+    if line.spend_note != SPEND_SHARED:
+        return ""
+    return f"its spend is counted with {safe_name(line.spend_with, PARENT_UNNAMED)}"
+
+
+def _with_parents(pairs: list[tuple[Any, SessionLine]]) -> list[tuple[Any, SessionLine]]:
+    """Each copied session's :attr:`SessionLine.parent`: the name of the row of THIS pass
+    whose whole session id is the fleet row's ``parent_session_id``. A parent that is not
+    among these rows (ended, in no room drawn now) is ``""``: a name kept from an earlier
+    room could belong to a session that has since gone (SPEC-CAPACITY 18.1)."""
+    names = {line.session_id: safe_name(line.name, line.place) for _row, line in pairs if line.session_id}
+    out: list[tuple[Any, SessionLine]] = []
+    for row, line in pairs:
+        wanted = str(getattr(row, "parent_session_id", "") or "").strip()
+        parent = names.get(wanted, "") if wanted and wanted != line.session_id else ""
+        out.append((row, replace(line, parent=_clean(parent)) if parent else line))
+    return out
 
 
 def _hold_and_sort(
-    pairs: Sequence[tuple[Any, SessionLine]], previous: Sequence[SessionLine] | None
+    pairs: Sequence[tuple[Any, SessionLine]], previous: Sequence[SessionLine] | None, *, now: float
 ) -> tuple[SessionLine, ...]:
     """Each line's memory held against the line drawn before for the same (pid, process
-    start), then the order of SPEC 13.3 over the drawn figures."""
+    start), then the order of SPEC 13.3 over the drawn figures. Each line's
+    :attr:`~SessionLine.facts` are written from the line as drawn, so the memory a row's
+    facts print is the figure its column shows."""
     drawn = _drawn_by_process(previous)
     held: list[tuple[Any, SessionLine]] = []
     for row, line in pairs:
         figure = _held(line.footprint, drawn.get((int(line.pid), int(line.start_us))))
-        held.append((row, line if figure == line.footprint else replace(line, footprint=figure)))
+        line = line if figure == line.footprint else replace(line, footprint=figure)
+        held.append((row, replace(line, facts=session_facts(line, at=now))))
     held.sort(key=_sort_key)
     return tuple(line for _row, line in held)
 
@@ -613,7 +823,7 @@ def join_sessions(
     *previous* is the lines drawn before (``None``: draw the fresh readings): a line's
     memory stays what it drew until the fresh reading moves :data:`MEMORY_HOLD` or more
     away. CPU and the process count are not held."""
-    return _hold_and_sort(_joined(rows, capacity, spend, account_of=account_of, now=now), previous)
+    return _hold_and_sort(_joined(rows, capacity, spend, account_of=account_of, now=now), previous, now=now)
 
 
 # ---------------------------------------------------------------------------
@@ -627,6 +837,27 @@ def _interval(settings: Mapping[str, Any] | None) -> float:
     except (TypeError, ValueError):
         value = 10.0
     return value if math.isfinite(value) and value > 0 else 10.0
+
+
+def accounts_interval(settings: Mapping[str, Any] | None) -> float:
+    """The worker's accounts refresh interval (``ui_interval_seconds``, clamped to its
+    bounds): the one spelling the worker paces its accounts job with and the quota half
+    judges an old reading by."""
+    low, high = SETTINGS_BOUNDS["ui_interval_seconds"]
+    try:
+        value = int((settings or {}).get("ui_interval_seconds", SETTINGS_DEFAULTS["ui_interval_seconds"]))
+    except (TypeError, ValueError):
+        value = int(SETTINGS_DEFAULTS["ui_interval_seconds"])
+    return float(min(max(value, low), high))
+
+
+def quota_is_stale(quota: QuotaGate | None, settings: Mapping[str, Any] | None) -> bool:
+    """Whether the default login's usage is older than :data:`STALE_INTERVALS` refresh
+    intervals and than :data:`QUOTA_STALE_FLOOR_SECONDS` (the floor is why an ordinary
+    six-minute-old figure is not old). An age that is not known is not stale: the half then
+    rests on what was read."""
+    age = _finite(None if quota is None else quota.usage_age)
+    return age is not None and age > max(STALE_INTERVALS * accounts_interval(settings), QUOTA_STALE_FLOOR_SECONDS)
 
 
 def _capacity_on(settings: Mapping[str, Any] | None) -> bool:
@@ -739,9 +970,12 @@ def _pressure_high(capacity: Any) -> bool:
     return now_level in _PRESSURE_HIGH or recent in _PRESSURE_HIGH
 
 
-def _quota_half(quota: QuotaGate | None) -> tuple[str, str]:
-    """``(half, reason)``. A reason with half ``yes`` is a note (auto-switch moves on)."""
+def _quota_half(quota: QuotaGate | None, *, stale: bool = False) -> tuple[str, str]:
+    """``(half, reason)``. A reason with half ``yes`` is a note (auto-switch moves on). A
+    reading older than its refresh allows (*stale*) is ``unknown``, whatever it said."""
     gate = quota or QuotaGate()
+    if stale:
+        return "unknown", "quota_stale"
     rooms = gate.rooms
     if gate.default_has_room is None and rooms is None:
         return "unknown", "quota_unknown"
@@ -782,6 +1016,12 @@ def _wall_words(wall: int | None) -> str:
     return f"compressed memory is at {share} of what macOS allows"
 
 
+def _accounts_unknown_words(reasons: tuple[str, ...]) -> str:
+    """Why the quota half is unknown, worded like the machine's: ``accounts not read``, or
+    ``accounts reading is old`` for ``quota_stale`` (as ``machine reading is old``)."""
+    return "accounts reading is old" if "quota_stale" in reasons else "accounts not read"
+
+
 def _sentence(
     verdict: str,
     reasons: tuple[str, ...],
@@ -817,7 +1057,7 @@ def _sentence(
                 "machine_stale": "machine reading is old",
             }[machine_reason]
             if quota == "unknown":
-                body += " · accounts not read"
+                body += " · " + _accounts_unknown_words(reasons)
             elif gate.rooms is not None:
                 body += " · " + _rooms_text(gate, "accounts")
             return _PREFIX + body
@@ -826,7 +1066,7 @@ def _sentence(
         # "unknown": the verdict stays unknown, the sentence says which half it speaks for.
         tight_reason = next((r for r in reasons if r in _MACHINE_TIGHT), "")
         words = _tight_words(tight_reason, number, wall) if tight_reason else f"yes, room for {number}"
-        return _PREFIX + f"by memory alone, {words} · accounts not read"
+        return _PREFIX + f"by memory alone, {words} · {_accounts_unknown_words(reasons)}"
     if verdict == "tight":
         machine_reason = next((r for r in reasons if r in _MACHINE_TIGHT), "")
         switch = f"{_alias(gate)} is full, switch first ({_rooms_text(gate)})"
@@ -857,7 +1097,7 @@ def start_another(
     binding first: ``memory_critical``, ``quota_full``, then the machine's, then the
     quota's. The number is the machine's headroom, shown only when the machine was read."""
     machine, machine_reason, headroom = _machine_half(capacity, now=now, settings=settings, read_at=read_at)
-    quota_state, quota_reason = _quota_half(quota)
+    quota_state, quota_reason = _quota_half(quota, stale=quota_is_stale(quota, settings))
     halves = (machine, quota_state)
     if "no" in halves:
         verdict = "no"
@@ -974,7 +1214,7 @@ def build(
     before: tuple[SessionLine, ...] = ()
     if previous is not None:
         before = tuple(previous.sessions) + tuple(previous.helpers)
-    lines = _hold_and_sort(pairs, before)
+    lines = _hold_and_sort(pairs, before, now=now)
     helpers = tuple(line for line in lines if line.helper)
     # The total is held against the total drawn before, from this pass's fresh figures
     # (holding a sum of held figures would let each helper's 49 MB add up).
@@ -1106,12 +1346,22 @@ def _line_key(line: SessionLine, at: float) -> tuple[Any, ...]:
         _step(line.usd, DISPLAY_SPEND_STEP),
         line.unpriced_tokens > 0,
         line.spend_note,
+        line.spend_with,
         line.workflow_runs,
         line.hit_rate_limit,
         line.latched_credits,
         line.org_shifted,
         line.can_end,
         line.end_note,
+        # The facts (SPEC-CAPACITY 18.1), as steps where a figure moves on every pass: the
+        # context and the growth in their printed text, the children by label.
+        line.model,
+        None if line.context_tokens is None else format_tokens(int(line.context_tokens)),
+        None if line.growth is None else _growth_text(int(line.growth)),
+        tuple(label for label, _size_ in line.children),
+        _step(line.workflow_usd, DISPLAY_SPEND_STEP),
+        line.parent,
+        line.workflow_unpriced > 0,
     )
 
 
@@ -1224,7 +1474,7 @@ def to_json(room: ControlRoom | None) -> dict[str, Any]:
         },
         "sessions": [
             {
-                "name": str(line.name),
+                "name": safe_name(line.name, line.place),
                 "place": str(line.place),
                 "account": str(line.account),
                 "pinned": bool(line.pinned),
@@ -1239,6 +1489,15 @@ def to_json(room: ControlRoom | None) -> dict[str, Any]:
                 "flags": _flags(line),
                 "session_id": str(line.session_id),
                 "can_end": bool(line.can_end),
+                "pid": int(line.pid),
+                "model": str(line.model),
+                "tokens": None if line.tokens is None else int(line.tokens),
+                "context_tokens": None if line.context_tokens is None else int(line.context_tokens),
+                "growth_per_min": None if line.growth is None else int(line.growth),
+                "parent": safe_parent(line.parent) if line.parent else "",
+                # Y17 of the wave 7 fix round, LAST: with spend_note "shared", the name of the row
+                # of the same session id that carries the session's spend; "" otherwise.
+                "spend_with": safe_name(line.spend_with, PARENT_UNNAMED) if line.spend_note == SPEND_SHARED else "",
             }
             for line in room.sessions
         ],
@@ -1283,6 +1542,7 @@ SPEND_NOTE_WORDS: Mapping[str, str] = {
     "helper": "a helper session: its spend is not recorded",
     "off": NOTE_SPEND_OFF,
     "none_yet": "no spend recorded for it today yet",
+    "shared": "its spend is counted with another row of the same session",
 }
 
 
@@ -1334,7 +1594,8 @@ def _state_words(state: str, status: str, since: float | None, at: float) -> str
 def row_tip(line: SessionLine, *, at: float) -> str:
     """Everything the one-line row leaves out, one fact per line. No path: a place
     is the folder's short name, exactly as the row has it."""
-    out = [str(line.name or line.place or "session")]
+    shown = safe_name(line.name, line.place)
+    out = [shown or "session"]
     if line.account:
         out.append(f"account: {line.account} (pinned)" if line.pinned
                    else f"account: {line.account}, the default login (it follows every switch)")
@@ -1342,7 +1603,7 @@ def row_tip(line: SessionLine, *, at: float) -> str:
         out.append("account: not known")
     if line.next_account:
         out.append(f"next launch in this folder: {line.next_account}")
-    if line.place and line.place != line.name:
+    if line.place and line.place != shown:
         out.append(f"folder: {line.place}")
     if line.footprint is None:
         out.append(NOTE_MEMORY_UNKNOWN)
@@ -1362,22 +1623,103 @@ def row_tip(line: SessionLine, *, at: float) -> str:
         if line.workflow_runs:
             today += f" · {int(line.workflow_runs)} workflow run" + ("" if int(line.workflow_runs) == 1 else "s")
         out.append(today + ", with its agents")
+    elif line.spend_note == SPEND_SHARED:
+        out.append(shared_spend_words(line))
     else:
         out.append("spend: " + (SPEND_NOTE_WORDS.get(line.spend_note)
                                 or ("its tokens have no price yet" if line.unpriced_tokens > 0 else "not known")))
     out.append("state: " + state_cell(line, at=at))
     if line.hit_rate_limit:
         out.append("it stopped at a usage limit")
+        out.append(LIMIT_CONTINUE_WORDS)
     if line.latched_credits:
         out.append("it ran out of usage credits")
     if line.org_shifted:
         out.append("its transcript belongs to another organisation than its login")
+    if line.parent:
+        out.append(f"copied from {safe_parent(line.parent)}")
     return "\n".join(out)
 
 
+LIMIT_CONTINUE_WORDS = "type continue in it to resume it once its account has room"
+"""The tooltip sentence of a row stopped at a usage limit (SPEC-CAPACITY 18.1): the session
+waits for its person, and ``continue`` is the word that resumes it."""
+
+
+def _usd_text(value: Any) -> str:
+    """Dollars as :func:`spend_cell` writes them: ``$12.40``, whole dollars from ``$100``."""
+    usd = float(value)
+    return f"${usd:,.0f}" if usd >= 100 else f"${usd:.2f}"
+
+
+def _growth_text(growth: int) -> str:
+    """``+10 MB a minute``: the measured rate (:attr:`SessionLine.growth`), a falling one
+    with a minus sign."""
+    sign = "+" if growth >= 0 else "\u2212"
+    return f"{sign}{fmt_size(abs(int(growth)))} a minute"
+
+
+def session_facts(line: SessionLine, *, at: float) -> tuple[tuple[str, str], ...]:
+    """The facts of one row as ``(label, value)`` text pairs, in the order of SPEC-CAPACITY
+    18.1: process id, running for, model, context, memory with its growth, the largest
+    children, tokens today, spend today, workflow runs with their cost, copied from.
+
+    Only what was read: a fact whose figure is unknown is left out, never printed as ``0``
+    and never as a dash pair, so a surface prints the list as it is. The values use the
+    formatters the row cells use (:func:`capacity.fmt_size`, :func:`spend_cell`,
+    :func:`duration_bucket`). No path, argv, environment value or branch can reach a value:
+    each comes from a figure or from a name the row already shows. *at* is the room's
+    ``built_at``."""
+    out: list[tuple[str, str]] = []
+    if isinstance(line.pid, int) and line.pid > 0:
+        out.append(("Process ID", str(int(line.pid))))
+    if line.start_us and line.start_us > 0:
+        running = duration_bucket(at - line.start_us / 1_000_000.0)
+        if running:
+            out.append(("Running for", running))
+    if line.model:
+        out.append(("Model", line.model))
+    if line.context_tokens is not None:
+        out.append(("Context", f"{format_tokens(int(line.context_tokens))} tokens"))
+    if line.footprint is not None:
+        memory = fmt_size(int(line.footprint))
+        if line.growth is not None:
+            memory += ", " + _growth_text(int(line.growth))
+        out.append(("Memory", memory))
+    if line.children:
+        out.append(("Largest children", " · ".join(f"{label} {fmt_size(size)}" for label, size in line.children)))
+    if line.tokens is not None and line.tokens > 0:
+        out.append(("Tokens today", format_tokens(int(line.tokens))))
+    spend = spend_cell(line)
+    if spend != DASH:
+        out.append(("Spend today", spend))
+    elif line.spend_note == SPEND_SHARED:
+        out.append(("Spend", shared_spend_words(line)))
+    if line.workflow_runs > 0:
+        runs = str(int(line.workflow_runs))
+        usd = _finite(line.workflow_usd)
+        if usd is not None and usd >= 0:
+            # The priced part alone is a lower bound, marked as the row's spend marks one.
+            runs += f" · {_usd_text(usd)}" + ("+" if line.workflow_unpriced > 0 else "")
+        out.append(("Workflow runs", runs))
+    if line.parent:
+        out.append(("Copied from", safe_parent(line.parent)))
+    return tuple(out)
+
+
 def sessions_heading(room: ControlRoom | None) -> str:
-    """``Sessions · 9``; the helpers are not sessions and are not counted here."""
-    return "Sessions" if room is None else f"Sessions · {len(room.sessions)}"
+    """``Sessions · 12 · average 610 MB · largest 1.9 GB`` when every row's memory was read;
+    the count alone (``Sessions · 9``) when any was not, since an average of the rows that
+    were read would be drawn as the room's. The helpers are not sessions and are not counted."""
+    if room is None:
+        return "Sessions"
+    lines = tuple(room.sessions)
+    head = f"Sessions · {len(lines)}"
+    sizes = [line.footprint for line in lines]
+    if not sizes or any(size is None for size in sizes):
+        return head
+    known = [int(size) for size in sizes if size is not None]
+    return f"{head} · average {fmt_size(sum(known) / len(known))} · largest {fmt_size(max(known))}"
 
 
 def helpers_line(room: ControlRoom | None) -> str:
@@ -1406,5 +1748,5 @@ def more_line(hidden: Sequence[SessionLine]) -> str:
 def row_cells(line: SessionLine, *, at: float) -> tuple[str, str, str, str, str]:
     """The row as its five cells, in the order every surface draws them:
     name, account, spend today, memory, state."""
-    return (str(line.name or line.place or DASH), account_cell(line), spend_cell(line),
+    return (safe_name(line.name, line.place) or DASH, account_cell(line), spend_cell(line),
             memory_cell(line), state_cell(line, at=at))

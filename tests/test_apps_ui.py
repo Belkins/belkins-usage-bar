@@ -275,7 +275,9 @@ def test_the_snapshot_field_is_last_with_an_empty_default() -> None:
     """The theme lane reads ``getattr(snapshot, 'apps', ())``; every earlier wave added its
     field at the end with a default, so no existing constructor breaks."""
     names = [item.name for item in dataclasses.fields(app_mod.UiSnapshot)]
-    assert names[-1] == "apps" and names[-2] == "queue", names[-4:]
+    # Wave 5 (SPEC-CAPACITY 17.1, 17.2) appended needs and vendors after it, each with a default.
+    # Wave 7 (19.1 to 19.3) appended mcp, tuning and containers after those.
+    assert names[-6] == "apps" and names[-7] == "queue", names[-8:]
     assert app_mod.UiSnapshot().apps == ()
 
 

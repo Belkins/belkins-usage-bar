@@ -39,6 +39,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -572,6 +573,44 @@ def test_package_accepts_the_public_docs_layout() -> None:
         assert gone.returncode != 0 and "SPEC.md" in gone.stderr, (gone.returncode, gone.stderr)
 
 
+def _spec_copies_that_differ(repo: Path) -> list[str]:
+    """The SPECs kept both at the root and under docs/ whose two copies are not byte for byte
+    the same. A SPEC kept in one place only is not a pair and is not listed."""
+    differ: list[str] = []
+    for doc in ("SPEC.md", "SPEC-CODEX.md"):
+        root, docs = repo / doc, repo / "docs" / doc
+        if root.is_file() and docs.is_file() and root.read_bytes() != docs.read_bytes():
+            differ.append(doc)
+    return differ
+
+
+def test_the_two_copies_of_each_spec_are_the_same() -> None:
+    """SPEC-CAPACITY 19.6: SPEC.md and SPEC-CODEX.md live at the root (this repository) and under
+    docs/ (the public one). Both are read as the design record; a correction made in one copy
+    only (on 5 December 2026 docs/ said auto-start had shipped while the root copy still called
+    it out of scope) leaves a reader with two answers. So the copies must not differ.
+
+    The control: the same check over a temporary tree with one changed byte does report it,
+    so a pass here is a comparison that can fail, not a check that found no files."""
+    import shutil
+
+    repo = Path(__file__).resolve().parents[1]
+    for doc in ("SPEC.md", "SPEC-CODEX.md"):
+        assert (repo / doc).is_file() and (repo / "docs" / doc).is_file(), f"{doc} is not in both places"
+    assert _spec_copies_that_differ(repo) == [], _spec_copies_that_differ(repo)
+
+    with tempfile.TemporaryDirectory() as name:
+        tree = Path(name)
+        (tree / "docs").mkdir()
+        for doc in ("SPEC.md", "SPEC-CODEX.md"):
+            shutil.copy2(repo / doc, tree / doc)
+            shutil.copy2(repo / "docs" / doc, tree / "docs" / doc)
+        assert _spec_copies_that_differ(tree) == []
+        changed = tree / "docs" / "SPEC-CODEX.md"
+        changed.write_bytes(changed.read_bytes() + b"\n")
+        assert _spec_copies_that_differ(tree) == ["SPEC-CODEX.md"], "a changed copy went unnoticed"
+
+
 # ---------------------------------------------------------------------------
 # drift-1 - the dedup sidecar is persisted with every offsets commit
 # ---------------------------------------------------------------------------
@@ -916,12 +955,47 @@ CLAUDE_SWAP_CONTRACT: tuple[tuple[str, str], ...] = (
     ("claude_swap.switcher", "ClaudeAccountSwitcher.has_live_login"),
     ("claude_swap.switcher", "ClaudeAccountSwitcher.add_account"),
     ("claude_swap.switcher", "ClaudeAccountSwitcher._get_claude_config_path"),  # PRIVATE
+    # every other module of the package that imports claude_swap (wave 5, SPEC-CAPACITY 17.8)
+    ("claude_swap.paths", "get_backup_root"),  # updater.py, bswap_cli.py
+    ("claude_swap.spawn", "run"),  # contracts.py
+    ("claude_swap.appearance", "detect_terminal_background"),  # bswap_cli.py
+    ("claude_swap.appearance", "drain_stdin"),
+    ("claude_swap.exceptions", "ClaudeSwitchError"),
+    ("claude_swap.printer", "error"),
+    ("claude_swap.tui.app", "CswapApp"),
+    ("claude_swap.tui.dashboard", "DashboardScreen"),
+    ("claude_swap.tui.dashboard", "MenuEntries"),
+    ("claude_swap.tui.dashboard", "WatchScreen"),
+    ("claude_swap.tui.dashboard", "_BACK"),  # PRIVATE
+    ("claude_swap.tui.theme", "CSWAP_DARK"),
+    ("claude_swap.tui.theme", "CSWAP_LIGHT"),
+    ("claude_swap.tui.theme", "Palette"),
+    ("claude_swap.tui.widgets", "AccountsPanel"),
+    ("claude_swap.tui.widgets", "MenuItem"),
+    # taken through importlib.import_module, which the scan reads since the wave 5 fixes
+    ("claude_swap.claude_locks", "proper_lockfile"),  # accounts.py
+    ("claude_swap.claude_locks", "CONFIG_STALENESS_S"),
+    ("claude_swap.subscription", "plan_label"),
+    ("claude_swap.subscription", "is_expired"),
+    ("claude_swap.settings", "AUTOSWITCH_STRATEGIES"),  # accounts.py, bswap_cli.py
+    ("claude_swap.settings", "SETTING_SPECS"),
+    ("claude_swap.settings", "LOCAL_SETTINGS_FILENAME"),  # bswap_cli.py
 )
-"""24 (module, name) pairs verified against claude-swap 1.3.0 (replacing removed
+"""47 (module, name) pairs: the 24 accounts.py and fleet.py import, the 16 the other
+modules import, added in wave 5 when the scan learned to read every module, and the 7
+taken through ``importlib.import_module``, added when it learned to read those. The 24 were
+verified against claude-swap 1.3.0 (replacing removed
 private ``menubar._rolled_weekly_window`` with public ``oauth.window_reset_passed``
 plus ``settings.settings_write_path`` and ``switcher.sentinel_note``). A future
 release that drops or renames one degrades the accounts adapter silently; this
 goes red instead."""
+
+CLAUDE_SWAP_LEGACY_FALLBACKS: tuple[tuple[str, str], ...] = (
+    ("claude_swap.menubar", "_rolled_weekly_window"),  # accounts.py, only when oauth.window_reset_passed is missing
+)
+"""Names the package probes only for a claude-swap older than 1.3, where the
+current name (in :data:`CLAUDE_SWAP_CONTRACT`) is missing; 1.3 removed them, so
+the contract test does not resolve them. The coverage test counts them as listed."""
 
 PINNED_SIGNATURES: dict[tuple[str, str], list[str]] = {
     ("claude_swap.oauth", "window_reset_passed"): ["window", "now"],
@@ -955,7 +1029,9 @@ def test_claude_swap_contract() -> None:
     """Proved once by renaming ``compute_pace`` to ``compute_pacex`` in the
     table: AttributeError ... red. Needs the claude-swap venv; without the
     package (CI) it is a counted skip, never a pass (R2-CI-1)."""
-    assert len(CLAUDE_SWAP_CONTRACT) == 24
+    # 24 pairs for accounts.py and fleet.py, 16 for the rest of the package (wave 5),
+    # 7 taken through importlib.import_module (the wave 5 fixes).
+    assert len(CLAUDE_SWAP_CONTRACT) == 47
     _require_claude_swap()
     missing = []
     for module, dotted in CLAUDE_SWAP_CONTRACT:
@@ -969,33 +1045,242 @@ def test_claude_swap_contract() -> None:
         assert got == params, (module, dotted, got)
 
 
-def test_the_contract_table_covers_every_claude_swap_import() -> None:
-    """The table is only a guard if it is complete: every ``from claude_swap.X
-    import Y`` in accounts.py / fleet.py must be listed."""
+def _is_claude_swap(module: str) -> bool:
+    return module == "claude_swap" or module.startswith("claude_swap.")
+
+
+def _dynamic_import_call(node: Any) -> bool:
+    """``importlib.import_module(...)``, ``import_module(...)`` or ``__import__(...)``."""
     import ast
 
-    pkg = Path(__file__).resolve().parents[1] / "cc_usage_widget"
-    listed = {(m, n.split(".")[0]) for m, n in CLAUDE_SWAP_CONTRACT}
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr == "import_module"
+    return isinstance(func, ast.Name) and func.id in ("import_module", "__import__")
+
+
+def _scope_nodes(scope: Any) -> Iterator[Any]:
+    """Every node of *scope* that is not inside a function or class nested in it, so a
+    variable is matched to the import assigned to it in the same function only."""
+    import ast
+
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _dynamic_claude_swap_names(tree: Any) -> tuple[set[tuple[str, str]], list[int]]:
+    """``({(claude_swap module, name)}, [line of each unchecked call])`` for the
+    dynamic imports in one parsed module.
+
+    A call whose first argument is a string literal naming claude_swap or one of its
+    modules gives ``(module, "")``, and, when its result is assigned to a name, every
+    name taken from that variable in the same function (``var.name`` or
+    ``getattr(var, "name", ...)``) gives ``(module, name)``. A call whose module name
+    is not a literal cannot be checked: its line is returned, never passed over."""
+    import ast
+
     found: set[tuple[str, str]] = set()
-    for source in ("accounts.py", "fleet.py"):
-        tree = ast.parse((pkg / source).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom) or not node.module:
+    unchecked: list[int] = []
+    scopes = [tree] + [
+        n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+    ]
+    for scope in scopes:
+        nodes = list(_scope_nodes(scope))
+        var_module: dict[str, str] = {}
+        for node in nodes:
+            if not _dynamic_import_call(node):
                 continue
-            if node.module.startswith("claude_swap."):
-                found.update((node.module, alias.name) for alias in node.names)
-            elif node.module == "claude_swap":
-                # `from claude_swap import pace` - a module; its members are
-                # listed by name (compute_pace) and resolved above.
-                found.update(
-                    (f"claude_swap.{alias.name}", "") for alias in node.names
-                )
-    modules_listed = {m for m, _n in CLAUDE_SWAP_CONTRACT}
-    whole_modules = {m for m, n in found if n == ""}
-    assert whole_modules <= modules_listed, sorted(whole_modules - modules_listed)
-    named = {pair for pair in found if pair[1]}
+            first = node.args[0] if node.args else None
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                unchecked.append(node.lineno)
+                continue
+            if _is_claude_swap(first.value):
+                found.add((first.value, ""))
+        for node in nodes:
+            if (
+                isinstance(node, ast.Assign)
+                and _dynamic_import_call(node.value)
+                and node.value.args
+                and isinstance(node.value.args[0], ast.Constant)
+                and isinstance(node.value.args[0].value, str)
+                and _is_claude_swap(node.value.args[0].value)
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        var_module[target.id] = node.value.args[0].value
+        if not var_module:
+            continue
+        for node in nodes:
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in var_module:
+                found.add((var_module[node.value.id], node.attr))
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in var_module
+            ):
+                name = node.args[1]
+                if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                    found.add((var_module[node.args[0].id], name.value))
+                else:
+                    unchecked.append(node.lineno)
+    return found, sorted(set(unchecked))
+
+
+def _claude_swap_imports(pkg: Path) -> tuple[dict[str, set[tuple[str, str]]], dict[str, list[int]]]:
+    """``({module file: {(claude_swap module, name)}}, {module file: [unchecked lines]})``
+    for EVERY ``.py`` of the package that imports claude_swap, found by parsing each
+    file, never from a typed list of files: a new module that imports it is covered
+    the day it is written. A whole module (``from claude_swap import pace``,
+    ``import claude_swap.tui.app``, ``importlib.import_module("claude_swap.spawn")``)
+    is ``(module, "")``; the bare package (``import claude_swap``) is the one import
+    the table does not list, since :func:`_require_claude_swap` is its check.
+    Dynamic imports count as much as the statements (:func:`_dynamic_claude_swap_names`):
+    notify.py and __main__.py load ``claude_swap.spawn`` only that way. The second
+    dict holds the dynamic imports whose module name is not a literal."""
+    import ast
+
+    out: dict[str, set[tuple[str, str]]] = {}
+    unchecked_by_file: dict[str, list[int]] = {}
+    for source in sorted(pkg.rglob("*.py")):
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        found: set[tuple[str, str]] = set()
+        saw = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.startswith("claude_swap."):
+                    saw = True
+                    found.update((node.module, alias.name) for alias in node.names)
+                elif node.module == "claude_swap":
+                    saw = True
+                    found.update((f"claude_swap.{alias.name}", "") for alias in node.names)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("claude_swap."):
+                        saw = True
+                        found.add((alias.name, ""))
+                    elif alias.name == "claude_swap":
+                        saw = True
+        dynamic, unchecked = _dynamic_claude_swap_names(tree)
+        if dynamic:
+            saw = True
+            found.update(pair for pair in dynamic if pair[0] != "claude_swap")
+        name = source.relative_to(pkg).as_posix()
+        if saw:
+            out[name] = found
+        if unchecked:
+            unchecked_by_file[name] = unchecked
+    return out, unchecked_by_file
+
+
+UNCHECKED_DYNAMIC_IMPORTS: dict[str, int] = {
+    "accounts.py": 1,  # _load_upstream_error_notes: loops over three claude_swap module names
+    "app.py": 2,  # the widget's own modules, f"{__package__}.{name}"
+    "themes/__init__.py": 1,  # the widget's own theme modules
+}
+"""Per file, how many dynamic imports name their module with no literal, so the scan
+cannot check them. They are listed on every run, and a new one goes red until it is
+read and counted here: an import the scan cannot see is not one it passed."""
+
+
+def test_the_tested_claude_swap_range_ends_at_the_version_the_contract_passed() -> None:
+    """The panel warns at every start when claude-swap is outside the tested range, so the
+    range names what :func:`test_claude_swap_contract` has passed against: on 5 December 2026
+    it passed against the installed 1.4.0 (review O7), and on 6 December 2026 the whole suite,
+    this contract included, passed against 1.5.0 in a throwaway environment (123 modules, 0
+    failed), so 1.5 is the range's last entry. A range that ends earlier logs a false alarm at
+    each start; one that ends later claims a check nobody ran. The last entry is written here
+    as a literal on purpose."""
+    from cc_usage_widget import accounts
+
+    prefixes = accounts._TESTED_CLAUDE_SWAP_PREFIX
+    assert prefixes[-1] == "1.5.", prefixes
+    assert prefixes[-2] == "1.4.", "1.5 is added to the range, nothing taken out of it"
+    assert "1.5.0".startswith(prefixes) and "1.4.12".startswith(prefixes)
+    assert not "1.6.0".startswith(prefixes) and not "1.50.0".startswith(prefixes)
+
+
+def test_the_contract_table_covers_every_claude_swap_import() -> None:
+    """The table is only a guard if it is complete: every claude_swap import in
+    every module of the package must be listed. Until wave 5 only accounts.py and
+    fleet.py were read, from a typed list; bswap_cli.py, contracts.py and
+    updater.py imported 16 names nobody checked (SPEC-CAPACITY 17.8). The import
+    statements alone missed notify.py and __main__.py, which load
+    ``claude_swap.spawn`` through ``importlib.import_module``, and the names
+    accounts.py takes from claude_locks, subscription and menubar that way."""
+    pkg = Path(__file__).resolve().parents[1] / "cc_usage_widget"
+    by_file, unchecked = _claude_swap_imports(pkg)
+    # Controls: the two engine modules are known importers; a scan that misses
+    # them is broken, not clean. bswap_cli.py proves files beyond the old list are read,
+    # notify.py and __main__.py that dynamic imports are, with the name taken from them.
+    assert {"accounts.py", "fleet.py", "bswap_cli.py", "notify.py", "__main__.py"} <= set(by_file), sorted(by_file)
+    assert ("claude_swap.spawn", "run") in by_file["notify.py"], by_file["notify.py"]
+    assert ("claude_swap.claude_locks", "proper_lockfile") in by_file["accounts.py"]
+    listed = {(m, n.split(".")[0]) for m, n in CLAUDE_SWAP_CONTRACT + CLAUDE_SWAP_LEGACY_FALLBACKS}
+    modules_listed = {m for m, _n in CLAUDE_SWAP_CONTRACT + CLAUDE_SWAP_LEGACY_FALLBACKS}
+    missing: list[str] = []
+    for name, found in sorted(by_file.items()):
+        for module, member in sorted(found):
+            if member == "" and module not in modules_listed:
+                missing.append(f"{name}: {module}")
+            elif member and (module, member) not in listed:
+                missing.append(f"{name}: {module}.{member}")
+    named = {pair for found in by_file.values() for pair in found if pair[1]}
     assert named, "no claude_swap import found: the parse is broken"
-    assert named <= listed, sorted(named - listed)
+    assert not missing, missing
+    for name, lines in sorted(unchecked.items()):
+        print(f"  unchecked: {name} line(s) {', '.join(map(str, lines))}: dynamic import, module name not a literal")
+    counts = {name: len(lines) for name, lines in unchecked.items()}
+    assert counts == UNCHECKED_DYNAMIC_IMPORTS, counts
+
+
+def test_the_dynamic_import_scan_sees_each_form_it_must() -> None:
+    """Each form of dynamic import is found, with the names taken from it; one with
+    no literal module name is listed, never passed; a variable in another function
+    is not mixed up with this one's."""
+    import ast
+
+    src = (
+        "import importlib\n"
+        "from importlib import import_module\n"
+        "def a():\n"
+        "    m = importlib.import_module('claude_swap.orbit')\n"
+        "    return m.alpha, getattr(m, 'beta', None)\n"
+        "def b():\n"
+        "    m = import_module('claude_swap.ember')\n"
+        "    return getattr(m, 'gamma')\n"
+        "def c():\n"
+        "    m = __import__('claude_swap.pat', fromlist=['x'])\n"
+        "    return m.delta\n"
+        "def d(name):\n"
+        "    importlib.import_module(name)\n"
+        "    importlib.import_module('claude_swap.bare')\n"
+        "    importlib.import_module('json').loads\n"
+        "def e():\n"
+        "    m = importlib.import_module('claude_swap.orbit')\n"
+        "    key = 'eps'\n"
+        "    return getattr(m, key)\n"
+    )
+    found, unchecked = _dynamic_claude_swap_names(ast.parse(src))
+    assert found == {
+        ("claude_swap.orbit", ""),
+        ("claude_swap.orbit", "alpha"),
+        ("claude_swap.orbit", "beta"),
+        ("claude_swap.ember", ""),
+        ("claude_swap.ember", "gamma"),
+        ("claude_swap.pat", ""),
+        ("claude_swap.pat", "delta"),
+        ("claude_swap.bare", ""),
+    }, found
+    assert unchecked == [13, 19], unchecked
 
 
 # ---------------------------------------------------------------------------

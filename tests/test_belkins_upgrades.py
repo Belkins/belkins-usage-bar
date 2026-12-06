@@ -991,6 +991,13 @@ def test_belkins_theme_slim_hero_best_pill_chevron_and_org_shifted_session() -> 
                 sessions=(shifted_sess,),
             )
             blocks_claude = belkins_theme.build(snap_claude, now_ts, actions)
+            # SPEC-CAPACITY 19.5: a tab is built when it is shown. Show each once, so the list
+            # below holds every tab's blocks, as it did when build() made them all.
+            shown_before = belkins_theme.get_active_tab()
+            for tab_id, _label in belkins_theme.ALL_TABS:
+                belkins_theme.set_active_tab(tab_id)
+                list(blocks_claude)
+            belkins_theme.set_active_tab(shown_before)
             rec = _RecMeasure()
             for b in blocks_claude:
                 if b.paint is not None:

@@ -91,7 +91,9 @@ SIZES_SAVE_SECONDS = 60.0
 SIZES_SCHEMA = "cc-usage.worktree-sizes/1"
 SIZES_FILE = "worktree_sizes.json"
 """The size cache in the data home (SPEC 15.5): per token a hashed key, bytes, entries and the
-time. No path, no repository or folder name, no branch."""
+time; and one row per ``.ccd-trash`` folder with a finished figure (SPEC 18.2), named
+``aside:<mark>`` in the same shape, its mark a hash of the folder's own device, inode and
+modification time. No path, no repository or folder name, no branch."""
 _SIZES_MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -117,6 +119,11 @@ class TrashAsk:
 
     tokens: tuple[str, ...]
     allow: tuple[str, ...] | None = ("safe",)
+    expect_created: Any = worktrees_trash.NO_STAMP
+    """The stamp of the row that was drawn, for an ask of exactly one token: its
+    :attr:`worktrees.Worktree.created` (``None`` when that was not read, which refuses the move).
+    The move refuses ``changed`` when the folder now registered under the token was made at
+    another time (``worktrees_trash.trash``). :data:`worktrees_trash.NO_STAMP` for a group's move."""
 
 
 def trash_ask(payload: Any) -> TrashAsk | None:
@@ -125,10 +132,13 @@ def trash_ask(payload: Any) -> TrashAsk | None:
     only while it is still offered, never on its tier alone (a ``safe`` folder need not be
     merged). Only an explicit :class:`TrashAsk` carries tiers. Tokens are strings, each kept
     once in order; ``allow`` is put in the order of ``WORKTREE_TIERS``; ``work`` is dropped from
-    an ask of more than one token, and an ask left with no tier is not one. The worker and the
+    an ask of more than one token, and an ask left with no tier is not one. A stamp
+    (``expect_created``) belongs to an ask of one token: on an ask of several, or of another
+    shape than :func:`worktrees_trash.stamp_ok` takes, the ask is not one. The worker and the
     job read a payload with this one function, so they cannot read one two ways."""
+    stamp = worktrees_trash.NO_STAMP
     if isinstance(payload, TrashAsk):
-        tokens, allow = payload.tokens, payload.allow
+        tokens, allow, stamp = payload.tokens, payload.allow, payload.expect_created
     elif isinstance(payload, tuple):
         tokens, allow = payload, None
     else:
@@ -136,8 +146,10 @@ def trash_ask(payload: Any) -> TrashAsk | None:
     if not isinstance(tokens, tuple) or not tokens or not all(isinstance(t, str) and t for t in tokens):
         return None
     tokens = tuple(dict.fromkeys(tokens))
+    if not worktrees_trash.stamp_ok(stamp) or (stamp is not worktrees_trash.NO_STAMP and len(tokens) != 1):
+        return None
     if allow is None:
-        return TrashAsk(tokens, None)
+        return TrashAsk(tokens, None, stamp)
     tiers = worktrees_trash.allowed_tiers(allow)
     if tiers is None:
         return None
@@ -145,7 +157,7 @@ def trash_ask(payload: Any) -> TrashAsk | None:
         tiers = tuple(t for t in tiers if t != "work")
     if not tiers:
         return None
-    return TrashAsk(tokens, tiers)
+    return TrashAsk(tokens, tiers, stamp)
 
 
 def load_sizes(engine: Any, path: str, log: Callable[[str], None] | None = None) -> bool:
@@ -240,7 +252,9 @@ def _size_key(snapshot: Any) -> tuple[Any, ...]:
     per_row = tuple((w.token, _drawn_size(w.size_min), bool(w.size_partial)) for w in rows)
     offered = _drawn_total(w for w in rows if w.offered)
     tiers = tuple(_drawn_total(w for w in rows if getattr(w, "tier", "") == tier) for tier in WORKTREE_TIERS)
-    return per_row, offered, tiers, int(getattr(snapshot, "sizes_left", 0) or 0) > 0
+    aside = getattr(snapshot, "aside", None)
+    aside_drawn = None if aside is None else (_drawn_size(aside.size_min), bool(aside.partial))
+    return per_row, offered, tiers, int(getattr(snapshot, "sizes_left", 0) or 0) > 0, aside_drawn
 
 
 def _main_key(snapshot: Any) -> tuple[Any, ...]:
@@ -255,7 +269,19 @@ def _main_key(snapshot: Any) -> tuple[Any, ...]:
             tuple(getattr(snapshot, "sources", ()) or ()), bool(getattr(snapshot, "partial", False)),
             tuple(getattr(snapshot, "notes", ()) or ()), items, trashed, getattr(snapshot, "moving", None),
             getattr(snapshot, "moving_tier", ""), tuple(getattr(snapshot, "last_batch", ()) or ()),
-            getattr(snapshot, "last_batch_tier", ""))
+            getattr(snapshot, "last_batch_tier", ""), _aside_count(snapshot))
+
+
+def _aside_count(snapshot: Any) -> int | None:
+    """How many folders the ``.ccd-trash`` line counts (SPEC 18.2), ``None`` with no line."""
+    aside = getattr(snapshot, "aside", None)
+    return None if aside is None else int(aside.count)
+
+
+def _sizes_due(snapshot: Any) -> bool:
+    """Whether a size walk has more to do: rows left, or a ``.ccd-trash`` figure still moving."""
+    aside = getattr(snapshot, "aside", None)
+    return int(getattr(snapshot, "sizes_left", 0) or 0) > 0 or bool(aside is not None and aside.partial)
 
 
 def display_key(snapshot: Any) -> tuple[Any, ...] | None:
@@ -297,6 +323,16 @@ def note_line(result: Any, where: str) -> str:
     label = " · ".join(part for part in (result.repo, result.name) if part) or "a worktree"
     message = result.message or worktrees_trash.refusal_sentence(result.refusal)
     return f"{NOTE_MARKER} {label[:64]} {where}: {message}"
+
+
+def _session_item(item: Any) -> Any:
+    """*item* as the engine takes a session (a non-empty folder, or a ``(folder, start)`` pair
+    whose folder is a non-empty string), or ``None``."""
+    if isinstance(item, str):
+        return item or None
+    if isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[0], str) and item[0]:
+        return (item[0], item[1])
+    return None
 
 
 class WorktreeJob:
@@ -344,7 +380,7 @@ class WorktreeJob:
         self._clock = clock
         self._budget = float(slice_budget)
         self._engine: Any = None
-        self._sessions: tuple[str, ...] = ()
+        self._sessions: tuple[Any, ...] = ()
         self._requests: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -399,9 +435,12 @@ class WorktreeJob:
         return thread is not None and thread.is_alive() and not self._stop.is_set()
 
     def set_sessions(self, dirs: Iterable[Any]) -> None:
-        """The live sessions' folders, for the next discovery. One tuple assignment: the job
-        reads whichever tuple is there when it discovers."""
-        self._sessions = tuple(d for d in dirs if isinstance(d, str) and d)
+        """The live sessions, for the next discovery, slice and move: ``(folder, start)`` pairs
+        from the session registry (SPEC 17.6 reads the start: whether the session predates a
+        worktree), or bare folders, which the engine reads as sessions of unknown start. Handed
+        on as given; an item with no folder is dropped. One tuple assignment: the job reads
+        whichever tuple is there when it discovers."""
+        self._sessions = tuple(item for item in map(_session_item, dirs) if item is not None)
 
     def request(self, name: str, payload: Any) -> None:
         """Queue ``trash`` (a :class:`TrashAsk`, or a tuple of tokens: the rule of 14.5),
@@ -453,7 +492,7 @@ class WorktreeJob:
                 snapshot = engine.read_slice(self._budget)
                 self._pace(snapshot, now)
                 self._consider(snapshot, now)
-                if int(getattr(snapshot, "sizes_left", 0) or 0) > 0 and not self._held():
+                if _sizes_due(snapshot) and not self._held():
                     # Sizes still to walk: come back when the next walk may start.
                     self._next_slice = min(self._next_slice, max(now, self._next_size))
             self._recovered()
@@ -594,7 +633,7 @@ class WorktreeJob:
         if ask is None:
             self._log("worktrees: ignored a malformed trash request")
             return
-        self._do_move("trash", ask.tokens, allow=ask.allow, number=number)
+        self._do_move("trash", ask.tokens, allow=ask.allow, number=number, expect_created=ask.expect_created)
 
     def _stopped(self, number: int) -> bool:
         with self._lock:
@@ -614,11 +653,12 @@ class WorktreeJob:
         return now
 
     def _do_move(self, name: str, tokens: tuple[str, ...], *, allow: tuple[str, ...] | None = None,
-                 number: int = 0) -> None:
+                 number: int = 0, expect_created: Any = worktrees_trash.NO_STAMP) -> None:
         """One folder at a time; one log line each (inside :mod:`worktrees_trash`); a refusal or
         a failure after the person's yes is told once; then a fresh slice, so the row moves.
         A batch of two or more hands over its progress, and ends after the folder in hand when
-        ``trash_stop`` asks it to."""
+        ``trash_stop`` asks it to. *expect_created* is a single folder's stamp
+        (:attr:`TrashAsk.expect_created`), handed to the move as it came."""
         engine = self._ensure_engine()
         self._ensure_discovered(engine)
         told: list[str] = []
@@ -636,7 +676,7 @@ class WorktreeJob:
             engine.set_session_dirs(self._sessions)  # rule 8 at the click reads the sessions of now
             if name == "trash":
                 result = worktrees_trash.trash(token, engine=engine, allow=allow, trasher=self._trasher,
-                                               log=self._log)
+                                               log=self._log, expect_created=expect_created)
                 where = "to the Trash"
                 if done + 1 < total:
                     last = self._progress(done + 1, total, last, tier=tier)

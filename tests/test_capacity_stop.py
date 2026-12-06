@@ -125,7 +125,7 @@ def test_every_refusal_signals_nothing_and_says_why() -> None:
     """SPEC 12.3: the fresh verdict is the only permission. Each code of the never row, taken
     at the moment of the action, refuses it with that code and the sentence a person reads for
     it, and nothing is signalled, by Stop or by Force stop."""
-    assert len(capacity.REFUSALS) == 13
+    assert len(capacity.REFUSALS) == 14  # 17.5 added origin_unread
     for code in capacity.REFUSALS:
         no = Verdict(700, 9, refusal=code, label="node vitest", members=((700, 9), (701, 9)))
         killer = _Killer()
@@ -316,6 +316,72 @@ def test_a_verdict_for_another_identity_is_not_trusted() -> None:
     killer = _Killer()
     assert capacity_stop.stop(700, 9, judge=lambda _p, _s: None, killer=killer).outcome == "failed"  # type: ignore[arg-type,return-value]
     assert killer.sent == []
+
+
+def test_stop_reads_the_root_again_right_before_its_signal() -> None:
+    """The wave-5 second reading (F2): the judge checks the start time and then asks launchd for
+    its jobs, which can take up to two seconds, so the pid can pass to another process inside
+    the verdict. Stop now reads the root's start through *identity* after the verdict and
+    immediately before SIGTERM, with no other call between the two, and refuses as ``changed``
+    (another start, or a bool where a number belongs), ``gone`` (no process), or ``failed``
+    (the read raised). The verdict alone never sends."""
+    trace: list[tuple[str, int]] = []
+
+    def judge(p: int, s: int) -> Verdict:
+        trace.append(("judge", p))
+        return _yes(p, s)
+
+    def reading(answer: Any) -> Callable[[int], Any]:
+        def identity(p: int) -> Any:
+            trace.append(("identity", p))
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        return identity
+
+    killer = _Killer(trace)
+    sent = capacity_stop.stop(700, 9, judge=judge, identity=reading(9), killer=killer)
+    assert sent.ok and killer.sent == [(700, TERM)], sent
+    assert trace == [("judge", 700), ("identity", 700), ("kill", 700)], trace
+    for answer, outcome, code in ((10, "refused", "changed"), (True, "refused", "changed"),
+                                  (None, "refused", "gone"), (OSError("x"), "failed", "")):
+        del trace[:]
+        killer = _Killer(trace)
+        result = _no_raise(repr(answer), lambda a=answer, k=killer: capacity_stop.stop(
+            700, 9, judge=judge, identity=reading(a), killer=k))
+        assert (result.outcome, result.refusal, killer.sent) == (outcome, code, []), (answer, result)
+        assert ("kill", 700) not in trace, (answer, trace)
+    assert capacity_stop.stop(700, 9, judge=judge, identity=reading(10), killer=_Killer()).message == (
+        "That process number now belongs to another process, so nothing was stopped.")
+    # True equals 1 in Python: a start of 1 answered with a bool is still no start time.
+    killer = _Killer()
+    result = capacity_stop.stop(700, 1, judge=judge, identity=reading(True), killer=killer)
+    assert (result.outcome, result.refusal, killer.sent) == ("refused", "changed", []), result
+
+
+def test_a_pid_reused_while_the_engine_judged_is_never_sent_a_stop() -> None:
+    """The second reader's case on the real engine: a launchd-parented ``node`` whose origin
+    could not be read, so the judge asks launchd; while it does, the pid passes to another
+    process (start 111 becomes 222). Through the engine's own bound judge, with no identity
+    handed over (how the panel and ``bswap capacity stop`` call it), and with the engine's
+    ``identity`` handed over, Stop refuses as ``changed`` and the recorder sees no signal."""
+    for hand_over in (False, True):
+        table = StaticTable({700: _p(1, 300, ("node", "/work/orbit/server.js"), start_us=111, env=None)}, _host())
+
+        def jobs(t: StaticTable = table) -> frozenset[int]:
+            t._procs[700]["start_us"] = 222  # noqa: SLF001 - the pid passes to another process
+            return frozenset()
+
+        engine = capacity.CapacityEngine(table, clock=lambda: START / 1e6 + 7200, self_pid=99999,
+                                         folder_stat=lambda _p: None, sleep=lambda _s: None, launchd_jobs=jobs)
+        assert engine.judge(700, 111).stoppable, "the verdict itself passes: the start changed after its check"
+        table._procs[700]["start_us"] = 111  # noqa: SLF001
+        seen: list[tuple[int, int]] = []
+        killer = _Killer(on_kill=lambda p, t=table: seen.append((p, int(t._procs[p]["start_us"]))))  # noqa: SLF001
+        extra = {"identity": engine.identity} if hand_over else {}
+        result = capacity_stop.stop(700, 111, judge=engine.judge, killer=killer, **extra)
+        assert (result.outcome, result.refusal, killer.sent, seen) == ("refused", "changed", [], []), (
+            hand_over, result, seen)
 
 
 # ---------------------------------------------------------------------------

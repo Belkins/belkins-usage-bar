@@ -377,7 +377,9 @@ Uses `NSApplicationActivationPolicyAccessory` so there is no Dock icon or Cmd-Ta
 **Location note:** this lives under `~/.claude/`, deliberately **not** under `~/Desktop/`.
 A launchd agent running a script from Desktop hits macOS TCC and dies with exit 126.
 
-Auto-start at login is a follow-up (LaunchAgent plist) and is out of scope for v1.
+Auto-start at login was a follow-up (LaunchAgent plist) and out of scope for v1. It has since shipped:
+`./install.sh --launch-agent` writes `~/Library/LaunchAgents/com.cc-usage-widget.plist` with `RunAtLoad`
+(see the README's quickstart and `bswap bar`).
 
 ---
 

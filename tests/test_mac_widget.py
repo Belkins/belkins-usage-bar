@@ -302,7 +302,19 @@ def test_end_is_offered_only_where_can_end_and_asks_with_that_line() -> None:
             block.on_click_x(B.X1 - 10.0)
             assert rec.ends[-1] == line.pid and block.keep_open is False
         else:
-            assert block.action is None and block.on_click_x is None, line.name
+            # The row is the parent of a native submenu (SPEC-CAPACITY 18.5): its own click is a
+            # no-op that keeps the menu open, it has no pill, and nothing in its submenu ends it.
+            assert block.action in (None, B._noop) and block.on_click_x is None, line.name
+            assert block.action is None or block.keep_open is True, line.name
+            entries = tuple(getattr(block, "submenu_rows", None) or ())
+            assert "End…" not in [e[0] for e in entries], (line.name, entries)
+            before = list(rec.ends)
+            if block.action is not None:
+                block.action()
+            for e in entries:
+                if e[3] is not None:
+                    e[3]()
+            assert rec.ends == before, (line.name, "a row that may not be ended ended something")
             assert f"Not offered to end: {line.end_note}" in block.tooltip, block.tooltip
     assert rec.ends == [800, 801], rec.ends
     idle = [b for b in _page(snap, "overview") if (b.key or "").startswith("mac-gain-idle-")]

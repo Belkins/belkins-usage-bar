@@ -103,7 +103,7 @@ bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refres
 Check your installed **Belkins Usage Panel** and runtime versions anytime:
 
 ```bash
-bswap version          # e.g. Belkins Usage Panel v1.5.0 (runtime v1.3.0)
+bswap version          # e.g. Belkins Usage Panel v1.6.0 (runtime v1.5.0)
 bswap --version        # or: bswap -V
 bswap version --json   # structured JSON (never prints update notices on stderr)
 ```
@@ -119,7 +119,7 @@ bswap update --force        # reset git checkout or download release archive if 
 When a newer release is available, **Belkins Usage Panel** surfaces a single unified update prompt everywhere:
 - **Menu bar (`Hub`, `Settings` & secondary themes)**: a sleek `36pt` **Update Ready · Belkins Usage Panel vX.Y.Z** banner at the top of `Hub` (across all 4 Hub views) with a clickable **`Update ▸`** pill (click text to open release notes), a compact **Version & Update Row** (`Check` / `Update ▸`) and dynamic **`Update vX.Y.Z`** button in `Settings`, plus an `Update ready` footer row across Cards / Apple / Dense / Glance / Classic themes.
 - **CLI & TUI**: a concise Belkins Usage Panel update notice on `stderr` for normal commands (suppressed on `--json`/`-j`/`--raw`/`-h`/`--help`), friendly typo suggestions for mistyped commands (exit `2`, e.g. `bswap upgrage` → ``Did you mean `bswap upgrade` or `bswap update`?``), an update badge in the interactive `bswap` TUI HUD, and **🔄 Update Belkins Usage Panel (app + runtime + restart)** inside the TUI menu.
-- **Preview & opt-out**: preview the update banner and CLI notice locally with zero network or disk I/O via `BELKINS_MOCK_UPDATE_VERSION=1.5.0 bswap version`, or disable automatic update checks via `"update_check_enabled": false` in `settings.json`, **Settings → Engine & Updates**, or `BELKINS_UPDATE_CHECK=0`.
+- **Preview & opt-out**: preview the update banner and CLI notice locally with zero network or disk I/O via `BELKINS_MOCK_UPDATE_VERSION=1.7.0 bswap version`, or disable automatic update checks via `"update_check_enabled": false` in `settings.json`, **Settings → Engine & Updates**, or `BELKINS_UPDATE_CHECK=0`.
 
 - **Start manually in foreground:** `./run.sh`
 - **Remove panel (preserving credentials, `history.sqlite` & backups):** `bswap uninstall` (or `./uninstall.sh`)
@@ -143,7 +143,7 @@ The bar draws five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`. `Evo` and `V
   - **Single-Line `30pt` Standby Rows, Perishable-Quota Harvester & `claude-swap v1.2/v1.3` Badges**: Click **any** standby Claude or Codex account row to switch immediately, click **`[⚡ Best]`** to pick the optimal seat (prioritizing same-organization affinity to preserve thinking blocks and harvesting capacity from seats whose weekly reset is < 48 hours away), or click `⏸` / `▶ Enable` to pause/resume a slot. Claude rows also surface `P<tier>` priority badges (`bswap priority`), `LAPSED` subscription pills, and `re-login in Xd/Xh` (`<= 7d`) expiry hints (including across secondary Cards, Apple, and Dense themes).
   - **Per-Slot Clickable Attention Parity & Non-Disruptive `v1.3` Login**: Dedicated `Claude` and `Codex` tabs render per-slot / per-account clickable attention rows (kept compact on `Hub`): clicking a Claude attention row launches non-disruptive scratch-profile **`bswap login <slot>`** via a `0o700` self-deleting launcher when `claude-swap v1.3+` (`claude_swap.signin`) is installed (falling back to `claude login && bswap add` on `< 1.3`), while clicking a Codex attention row triggers a Codex browser login & auto-adopt flow (`codex_new_login`).
   - **Active Sessions Card & Turn-Boundary Guard (`Claude` tab)**: Displays running Claude Code CLI processes (verified against PID reuse) grouped by workspace name, flags **`⚠ ORG SHIFTED`** sessions (high-contrast AA critical badge) with one-click **`[Restore #N]`** and **`[Pin #N]`** remedies, and pairs **`[🛡️ Guard ON]`** with automatic **idle turn-boundary handoff** — holding mid-turn switches while sessions are busy (up to `90s` hold cap, `91.5%`/`88%` proactive buffer) and executing the queued switch as soon as all sessions go idle.
-- **`Mac` Tab (how full this Mac is)**: an overview with the answer to "can I start another session", the memory you can get back (idle sessions to end, leftovers to stop) and the disk you can get back (worktrees), then a `Sessions`, a `Worktrees` and a `Memory` page. See [Capacity](#capacity-how-full-this-mac-is) and [Worktrees](#worktrees-what-could-be-lost-and-what-may-go).
+- **`Mac` Tab (how full this Mac is)**: an overview with the answer to "can I start another session", the line that says which sessions need you, the memory you can get back (idle sessions to end, leftovers to stop) and the disk you can get back (worktrees), then a `Sessions`, a `Worktrees` and a `Memory` page. The tab's label carries the number of sessions that need you now (`Mac 3`, `99+` past 99, nothing at zero); the `Claude` and `Codex` tabs carry no count. Only the tab you are looking at is built; the others are built when you open them, and the count in the bar comes from the panel's data either way. See [Capacity](#capacity-how-full-this-mac-is) and [Worktrees](#worktrees-what-could-be-lost-and-what-may-go).
 - **`AGY` Tab (Antigravity & Gemini Models Availability)**:
   - **Surfaces, Activity & GCP Health**: Fixed-height status strip showing installed Antigravity App/IDE/CLI versions, 24h local activity, live GCP Gemini operational health, plan tier (`Auto` / `Free` / `Pro` / `Ultra` / `Enterprise`), and probe mode (`Catalog`, `Live API`, `Live API+CLI`, `CLI Live`, or `StatusLine`).
   - **Quota Buckets & Date-Aware Model Matrix**: Renders live CLI `statusLine` quota gauges when hooked (`bswap agy hook`), a compact model availability table with **`Gemini`** and **`All + Partner`** sub-tabs plus date-aware sunset/retirement pills (`Sunsetting today`, `Retired Nov 30`), and quick actions (`Open App`, `Refresh`, `Copy Key Cmd`, `Copy Hook Cmd`).
@@ -157,11 +157,11 @@ The bar draws five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`. `Evo` and `V
   - **`🎨 Skins & Bots`**: `Solar Forge Pad`, `Emerald Grove Pad`, `Void Nebula Pad`, `Cyber Halo Aura`, `Mini-Drone Sidekick`, and `Cyber Arcade UI Skin` (reskins all menu cards into a Gold Arcade Console!).
 - **`Settings` Tab (Compact 2-Sub-Tab Control Center: `Display` | `Engine & Updates`)**:
   - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`) + `Slim Hero` toggle (`belkins_slim_hero`), **`THEME`** 5-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller default, `Bolt`, `Crown`, `Flame`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
-  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.5.0` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
+  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.6.0` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
 
 ### `bswap` / `belkins` Interactive TUI & CLI Reference
 
-A `bswap` command that changes what the panel shows delivers a race-free `SIGUSR1` live wake (`.widget_wake.json` + `flock`-verified `widget.lock`) so the running menu bar repaints in **< 250 ms** without polling or restarting. `bswap shim on|off` sends none.
+A `bswap` command that changes what the panel shows delivers a race-free `SIGUSR1` live wake (`.widget_wake.json` + `flock`-verified `widget.lock`) so the running menu bar repaints in **< 250 ms** without polling or restarting. `bswap shim on|off` wakes it too, and the panel then reads the ownership probe again, so the Shim switch is right on its next publish. With `NO_COLOR` set (any value), or when stdout is not a terminal, no command prints colour codes.
 
 ```bash
 bswap                       # Launch interactive Mission Control TUI (Fleet, Panel & Policy, Vault, Boss Raid; hotkeys c/a/d/p)
@@ -207,9 +207,14 @@ bswap capacity [sessions|tools|why] [--json]
                             # How full this Mac is, who holds the memory & how many more Claude Code sessions fit (aliases: cap, machine)
 bswap capacity orphans [--json]
                             # Developer processes nobody is waiting for any more, each with its token (alias: leftovers)
-bswap worktrees [--json] [--wait SECONDS] [--all]
+bswap capacity mcp [--json] # What each kind of MCP server holds, in how many sessions, and its calls since yesterday
+bswap capacity tuning [--json] [--compare DAYS]
+                            # Which of three habits fills this Mac, from daily counters (a finding needs three days)
+bswap capacity containers [--json]
+                            # One read of the containers inside the VM: memory, limit, and advice
+bswap worktrees [--json] [--wait SECONDS] [--all] [--group safe|yours|local|work|kept]
                             # Git worktrees by what could be lost first, then which may go to the Trash
-bswap worktrees why <token> # Every rule for the Trash with its outcome for one folder, read now
+bswap worktrees why <token> # Every rule for the Trash with its outcome for one folder, and its size measured now
 bswap worktrees trash <token>
                             # Move one folder to the Trash: says what it holds and why it may go, asks [y/N], no --yes
 bswap worktrees trash --tier safe|yours|local
@@ -217,7 +222,7 @@ bswap worktrees trash --tier safe|yours|local
 bswap capacity stop <token> [--force] [--yes]
                             # Stop one leftover by its token: says what it is and why, asks [y/N], wakes the panel
 bswap capacity end <name>   # End one idle session by the name `bswap capacity sessions` prints: asks [y/N], no --yes
-bswap room [--json] [--wait SECONDS] [--max-age SECONDS]
+bswap room [--json] [--wait SECONDS] [--max-age SECONDS] [--for session|heavy|fanout:N]
                             # Whether this Mac has room for one more agent (exit 0 yes, 2 tight, 3 no, 4 unknown)
 bswap apps [--json]         # The apps holding the most memory, and whether Quit and Restart are offered
 bswap apps quit|restart <name>
@@ -227,6 +232,7 @@ bswap claude [--no-share-history] [slot] [args]
                             # Launch Claude Code pinned to its owning Fable-safe slot (`--share-history` default; opt out with `--no-share-history`)
 bswap unpin [dir]           # Remove directory-to-slot workspace pin for [dir] (default: cwd)
 bswap sessions              # Inspect active Claude Code sessions, org owners & Preserved-Thinking health
+                            #   (a dash for a status the session did not report; "copied from <name>" under a copy of a listed session)
 bswap fix-thinking          # Auto-align active account to session org owners, pin workspaces & tune thresholds
 bswap completions [zsh|bash|fish]
                             # Emit shell completions (e.g. `eval "$(bswap completions zsh)"`)
@@ -247,7 +253,7 @@ Starting with Claude Code `2.1.333+`, each transcript records its owning account
 2. **Pin & hand off cleanly (recommended)**:
    - Run `bswap shim on` so every new `claude` terminal starts pinned to an admissible slot.
    - Run `bswap hooks on` to install lightweight pure-POSIX `PreCompact` & `SessionStart` (`compact`) hooks in `~/.claude/settings.json` (backed up first; `bswap hooks off` restores byte-identical original bytes).
-   - Optionally install the `/handoff` skill with `bswap handoff --install-skill`, then run `bswap handoff <session>` to launch a fresh pinned successor from the handoff note. For latched/spent sessions that cannot call the model, `bswap handoff` and `bswap sessions` print both exact recovery paths (owner resume after reset, or explicit `--cross-account` continuation with its reread/thinking cost).
+   - Optionally install the `/handoff` skill with `bswap handoff --install-skill`, then run `bswap handoff <session>` to launch a fresh pinned successor from the handoff note. It takes the session's own note from the repository's git folder, then the session's own note from `~/.claude/handoffs/`, then the newest note in the git folder named by time alone, and never a note named for another session. For latched/spent sessions that cannot call the model, `bswap handoff` and `bswap sessions` print both exact recovery paths (owner resume after reset, or explicit `--cross-account` continuation with its reread/thinking cost).
 3. **Opt into `account_dialog_off` (Claude Code `>= 2.1.337`)**:
    - Run `bswap account-dialog on` to export `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` on `bswap claude` / `bswap shim` launches.
    - **Caveat:** Continuing a session under another account shares its history with that account and does **not** prevent cross-org thinking drops. Check status anytime with `bswap doctor`.
@@ -294,6 +300,18 @@ Codex account you are on is capped and holds a usable reset credit, its
 `↺<time>` countdown becomes a green `↺now` (**Reset-credit marker**,
 `title_show_reset_credit`, on). The title text is otherwise unchanged; each
 part is now coloured by its severity.
+
+The title's attention badge also counts [Capacity](#capacity-how-full-this-mac-is),
+only while Capacity is on and its reading is current: one for critical memory
+pressure, one when a runaway is listed, and one when the panel's own footprint is
+over its cap. With **Merge alerts into ⚠N** on, that count is added to N; with it
+off, it raises the bare `⚠`. On a calm Mac it adds nothing.
+
+Glance, Classic and the `Mac` submenu of the Apple, Dense and Cards layouts print
+one line above the session rows that says which sessions need you (for example
+`3 need you: 1 asks for an account, 2 waiting`), and nothing when no session has
+an item (with only blocked ones it reads `Nothing needs you now · …`). The
+[Capacity](#capacity-how-full-this-mac-is) section says what each part means.
 
 ## Reading the Accounts block
 
@@ -514,6 +532,8 @@ It notifies on:
 | a Codex **reset credit** becoming usable | `Codex reset available · vlad: 1 reset credit usable now — weekly 87%` |
 | **all accounts exhausted** or an **unmanaged login** blocking auto-switch | standing alert verdict (`all accounts exhausted · soonest …` / `… isn't in the pool`) |
 | **Use-It-Or-Lose-It** (`expiring_quota_alert_enabled`, off by default) | a weekly window resetting within 12 h with ≥ 40 % unused capacity |
+| a live Claude Code session **asks which account to use** (`notify_session_asking`, on), once per ask | `… · session asks for an account`: `Session <folder> is waiting for you to pick an account — answer it in that session` |
+| a live session **lost its thinking** to an account change (`notify_thinking_dropped`, on), once per drop | `… · session lost its thinking`: `Session <folder> cannot use its thinking from another organization and goes on without it` |
 | **Belkins Usage Panel update ready** (`update_check_enabled`, once per release; skipped for `BELKINS_MOCK_UPDATE_VERSION` previews) | `Belkins Usage Panel vX.Y.Z ready · New version available · Run bswap update or click Update in Belkins Usage Panel` |
 
 Once per transition, not once per tick: a standing condition notifies once and
@@ -669,20 +689,26 @@ CTO's "Claude Code capacity" SwiftBar plugin; the design record is
 `SPEC-CAPACITY.md` in the repository.
 
 ```bash
-bswap capacity            # "Start another: ...", headline, machine, sessions, sessions by footprint, AI tools,
-                          #   other heavy apps, busiest, runaways
-bswap capacity sessions   # one row per live session (name, account, spend today, memory, state), then every
-                          #   session by the footprint of its whole process tree
+bswap capacity            # "Start another: ...", what needs you, headline, machine, sessions, sessions by footprint,
+                          #   AI tools, other heavy apps, busiest, runaways
+bswap capacity sessions   # one row per live session (name, account, spend today, memory, state), then what
+                          #   needs you, item by item, and the other AI tools' lines, then every session by the
+                          #   footprint of its whole process tree
 bswap capacity tools      # AI tools (Claude desktop app, ChatGPT / Codex, Antigravity, Cursor, local models,
                           #   the container VM) and any other app whose tree holds 1 GB or more
 bswap capacity why        # the headroom figure taken apart, line by line, so you can redo the sum
 bswap capacity --json     # the same as JSON with stable keys (listed in `bswap capacity --help`); sizes in bytes;
-                          #   the last key, "control", is the start-another answer and the session rows
+                          #   "control" is the start-another answer and the session rows, then "needs",
+                          #   "vendors" and "mcp"
 bswap capacity orphans    # every leftover developer process with its token (alias: leftovers; --json too)
+bswap capacity mcp        # the MCP servers your sessions started: memory, sessions, calls since yesterday (--json too)
+bswap capacity tuning     # which of three habits fills this Mac, from daily counters (--json, --compare DAYS)
+bswap capacity containers # one read of the containers inside the VM, with their memory and limits (--json too)
 bswap capacity stop <token> [--force] [--yes]
                           # stop one leftover by its token, after it says what and why and asks
 bswap capacity end <name> # end one idle session by the name `bswap capacity sessions` prints; asks, no --yes
-bswap room                # the panel's last answer for one more agent, from room.json (exit 0/2/3/4)
+bswap room                # the panel's last answer for one more agent, from room.json (exit 0/2/3/4);
+                          #   --for heavy or --for fanout:N asks about a heavy check or N agents at once
 bswap apps                # the apps holding the most memory; `bswap apps quit|restart <name>` acts on one
 ```
 
@@ -727,7 +753,11 @@ gives one answer, in one sentence that every surface prints the same way:
   for one more, or no account has room (with the time the next one opens).
 * **unknown**: the machine was not read (Capacity off, a failed reading, or a
   reading older than three of its intervals) or nothing is known about the
-  accounts. Unknown is never shown as yes.
+  accounts. Unknown is never shown as yes. The accounts' half is also unknown
+  when the default login's usage reading is old: older than three of the account
+  refresh intervals and older than fifteen minutes. The sentence then ends in
+  ` · accounts reading is old`. A refresh that fails keeps the time of the last
+  good read, so the reading stays old through any number of failures.
 
 A session row shows five things: the name (or its folder's name), the account it
 is on (`#2`), what it spent today with its agents, the memory of its whole process
@@ -741,8 +771,103 @@ the store is off), a state when the session reported none. A dash is never a zer
 Sessions stopped at a limit or out of credits sort first, then the waiting ones
 (longest first), then the largest. Helper sessions that another tool
 starts are not rows: they are one line with their count and memory, and their spend
-is not recorded. The one action a session row offers is **End…**, for an idle
-session (below).
+is not recorded. A session row offers **End…** for an idle session (below), and
+in the default Belkins layout also **Open folder** (below).
+
+A session's name comes from Claude Code and can be anything, a path included. A
+name that holds a `/` or starts with `~` is replaced by the session's place (its
+folder's own name) on every row, tooltip, sheet, notification, log line and JSON,
+in the panel and in `bswap`; the name of a session it was copied from reads
+`another session` when it is a path. Two processes can share one session id (a
+session resumed in a second terminal while the first is open): the session's
+spend, tokens and model stand on the row whose process started last, and the
+other row says `shared` and that its spend is counted with that one (JSON
+`spend_with`).
+
+**What needs you.** One line answers "which session needs me": `3 need you: 1
+asks for an account, 2 waiting`. It counts, in this order, sessions that ask
+which account to use, sessions waiting for you, sessions stopped at a limit
+whose account can serve them again now (`can continue`), and sessions out of
+credits. A session stopped at a limit whose account cannot serve it yet is
+*blocked*, and the line says so after a dot with the soonest clock it knows:
+` · 1 blocked until 23:00`, or ` · 2 blocked` when no clock is known. With only
+blocked ones it reads `Nothing needs you now · 1 blocked until 23:00`; with none,
+there is no line. The account a stopped session is about is the account that
+owns it, else the one it runs on, and "can serve it now" is the same admission
+rule `bswap claude` uses (the settings' ceiling and the Fable Guard included), so
+`can continue` means that typing continue in that session works. Unknown is never
+*can continue*: an owner that is not known, an account whose usage was not read
+or was read before the session stopped, or an account with a note makes the
+session blocked. A session that asks for an account is never offered End. The
+default Belkins layout draws the line under the answer card (a click opens the
+Sessions page) and puts the count on the Mac tab (`Mac 3`); each such row draws
+its short words in its right cell (`account?`, the wait's length such as `15m+`,
+`can go on`, `no credits`, `till 23:00` or `blocked`) and a whole sentence in its
+tooltip. The command line reads no account usage, so in `bswap capacity
+sessions` a session stopped at a limit is always blocked, with its usage unread.
+One known difference: the panel knows how fast the Fable quota burns for the
+active account only, so an owner on another account can read *can continue* in
+the panel while `bswap handoff` calls it spent.
+
+**The facts of a session.** In the default Belkins layout each session row is
+the parent of a submenu: its facts, `Open folder`, the pin choices, and `End…`
+when it may be ended. The facts are only the ones that were read, in this order
+(this example is from the tests):
+
+```
+Process ID          4242
+Running for         3h
+Model               Opus 5.5
+Context             184.0K tokens
+Memory              600 MB, +8 MB a minute
+Largest children    node vitest 412 MB · python3 120 MB · rg 50 MB
+Tokens today        3.2M
+Spend today         $12.40
+Workflow runs       2 · $3.75
+Copied from         atlas-2b
+```
+
+`Memory` gives the growth as the rate it was measured at. A workflow cost ends in
+a plus when some of its runs' tokens have no price. `Copied from` names the
+session this one was copied from with Claude Code's "copy to ... and continue":
+it is read from the copied transcript's first 32 KiB, so a transcript whose link
+lies further in shows none. The Sessions heading reads `Sessions · 12 · average
+610 MB · largest 1.9 GB` when every row's memory was read, and the count alone
+otherwise. A row stopped at a limit says in its tooltip that typing `continue` in
+it resumes it once its account has room. `bswap capacity --json` gives each
+session `pid`, `model`, `tokens`, `context_tokens`, `growth_per_min` (bytes a
+minute) and `parent`.
+
+**Open folder** shows the session's folder in Finder. At the click the panel
+reads the session registry again and reveals the folder only when the record for
+that process has the same session id and the same start as the row you clicked;
+otherwise it reveals nothing and says once in the menu `Could not show the folder
+of <name>:` with the reason (the session has ended; its process is another
+session now; its folder is not known; the sessions could not be read again). The
+path is never drawn, logged or written to JSON.
+
+**The other AI tools.** Under the helpers line, the Sessions page has one line
+for each other AI tool while it is in use: `ChatGPT / Codex` (the processes of
+its Capacity group, which holds the ChatGPT app as well, their memory and today's
+spend) and `Antigravity` (its own count of the conversations it runs). An example
+from the tests: `ChatGPT / Codex · 4 processes · 2.0 GB · — today`. A count of
+processes is never called sessions, and a part that was not read is a dash, never
+a zero. `bswap capacity sessions` prints the same lines; the command reads no
+cost index and no Antigravity store, so there the spend and Antigravity's count
+are dashes.
+
+**Live Codex sessions that can be proven.** A Codex process is shown as a
+session only when it can be proven: exactly one of its open files is a session
+(rollout) file under its own `CODEX_HOME`. Such sessions are the submenu of the
+`ChatGPT / Codex` line, one row each with the folder's name, the account's alias
+(a dash when the panel's Codex registry does not name that home), 13 characters
+of the thread id, the memory and the age; for example, from the tests, `orbit-7c
+· pat · thread 019aec3b-7d21 · 320 MB · 2 h`. A session on the default Codex home
+is named by account only when the default login has not changed since the
+session started. A process that cannot be proven is not a row; it stays in the
+line's count of processes, and when some are proven the line's tooltip says how
+many of them are. No path, no thread title and no prompt is shown, and a Codex row
+offers no action. The rows are in the panel only.
 
 The default Belkins layout has a **Mac** tab, fourth in the bar (Hub, Claude,
 Codex, Mac, AGY). It opens on an overview:
@@ -750,7 +875,9 @@ Codex, Mac, AGY). It opens on an overview:
 * **The answer card**: the figure in the state's colour (`+4`, `No`, or `-` when
   unknown) beside the words (`Room for N more`, `Tight, room for N`, `Full`,
   `Not now`) and at most two reasons; a memory bar of measured parts against the
-  RAM; and the compressed-memory line from 80%.
+  RAM; and the compressed-memory line from 80%. Under the card, the line that says
+  which sessions need you, in the warning colour while some do and quiet when only
+  blocked ones are left.
 * **Memory you can get back**: the idle sessions that can be ended, each with
   `End…`, what was left behind with `Stop…`, and the app holding the most.
 * **Disk you can get back**: the size of the worktrees that can go, with the one
@@ -758,11 +885,22 @@ Codex, Mac, AGY). It opens on an overview:
   line while the Mac has no room.
 * **The pages**: `Sessions N`, `Worktrees N` and `Memory`, each with a back pill.
   Sessions lists the rows grouped by what you can do, with the Left behind card
-  below. Worktrees lists the groups (see [Worktrees](#worktrees-what-could-be-lost-and-what-may-go)).
+  below; a session that needs you is drawn under `Waiting for you` with its short
+  words. Worktrees lists the groups (see [Worktrees](#worktrees-what-could-be-lost-and-what-may-go)).
   Memory shows the memory bar, swap, the compressed-memory bar marked at 80% and
   90%, the holders (system processes in plain words, with no action), the
-  savers that act, the heavy-check queue, the notification switch and Activity
-  Monitor.
+  savers that act, the MCP servers' line with its kinds as a submenu, the
+  container row with its submenu, the tuning findings under `Ways to free memory
+  here` when there are any, the heavy-check queue, the notification switch and
+  Activity Monitor.
+
+Every row stays reachable at any number of sessions, and no page grows past 760
+pt. Rows fold quiet first, then background, then working; then the rows that can
+be ended (the smallest first), then the rows that wait (blocked ones first, an
+ask for an account last, the shortest wait first), so the rows still drawn on a
+crowded page are the longest waits. The `+N more` line opens a submenu that
+lists every folded row by name and words, and a folded row that can be ended
+keeps its `End…` there.
 
 Glance, Classic and the `Mac` submenu of the Apple, Dense and Cards layouts list
 the same rows under the same sentence.
@@ -791,11 +929,15 @@ shortening a long title never cuts or drops it.
 From a terminal, `bswap capacity` opens with the same sentence and `bswap capacity
 sessions` prints the rows in columns. The command reads the machine and today's
 spend itself, but not the accounts' quota (only the running panel keeps that
-current), so it answers for the machine alone and says so: `by memory alone, yes, room for N ·
-accounts not read`. The verdict in its JSON stays `unknown`, with the two halves beside it
-(`machine`, `quota`). `bswap capacity --json` gains one key at the end, `control`
-(schema `bswap.control/1`): the verdict, the number, the reasons and the sentence,
-and one entry per session; every key it had before is unchanged. In `bswap doctor
+current). It takes the accounts' half from the panel's `room.json` while that
+answer is under a minute old, so its verdict can be yes, tight or no; without a
+fresh answer it speaks for the machine alone and says so: `by memory alone, yes,
+room for N · accounts not read`, and the verdict in its JSON stays `unknown`, with
+the two halves beside it (`machine`, `quota`). `bswap capacity --json` has a key
+`control` (schema `bswap.control/1`): the verdict, the number, the reasons and the
+sentence, and one entry per session; then `needs` (schema `bswap.needs/1`: the
+count, the blocked count, the sentence and the items) and `vendors` (schema
+`bswap.vendors/1`), then `mcp` (below). In `bswap doctor
 --json` a session that reported no status now has an empty status instead of
 `idle`.
 
@@ -835,7 +977,14 @@ shared helper): a Force stop ends the whole tree, so such a tree is not offered
 at all. The codex or gemini binary inside an app bundle counts as a session only
 while it runs a process of its own. A fact that could not be read (a folder the panel may not look into, an
 origin with no answer) counts as unknown, and unknown is never evidence for
-stopping anything.
+stopping anything. When a launchd-parented process's origin is still unknown,
+the panel asks launchd itself which processes are its jobs (read-only
+`launchctl print` for your two domains and the system's, with `launchctl list`
+standing in for one, at most once a pass and within 2 s, process numbers only): a
+listed process is refused as a launchd job, and when the list could not be read
+the process is refused too (`Its origin could not be read: it may be a background
+job the system keeps running, so it is not offered.`). Plain Stop also reads
+the process's start time again right before its signal and refuses if it changed.
 
 **Stop** asks the process to quit (`SIGTERM` to that one process) and forces
 nothing; a runtime closes its own children. If it is still running five seconds
@@ -862,8 +1011,11 @@ leftover came from a session that has ended, so the command never calls one
 the panel's own footprint (or "not running"), and how many leftovers there are
 with their total size. It adds a doctor issue for three things a single sample
 can show: critical memory pressure, a panel above `capacity_self_cap_mb` (1,024 MB
-by default), and a leftover whose tree holds 1 GB or more (smaller ones are only
-counted on the line). The softer states (few left,
+by default) or, below that, above its budget `capacity_self_budget_mb` (150 MB by
+default, 32 to 8192), and a leftover whose tree holds 1 GB or more (smaller ones
+are only counted on the line). The section also prints one budget line (`Panel
+budget: … of 150 MB (capacity_self_budget_mb)`) and, when there is one, the MCP
+finding (see *What the MCP servers cost* below). The softer states (few left,
 swapping, running hot, CPU saturated) are shown, never counted as issues: a busy
 Mac lives in them for hours. A runaway is not something one sample can see (it
 takes minutes of history), so the running panel is what watches for one and
@@ -871,7 +1023,8 @@ notifies; `bswap capacity` says so in its Runaways section and prints
 `"runaways": null` in JSON, never "none". The Mission Control TUI has a
 **`[M] Capacity · this Mac…`** entry built from the same kind of pass, with a
 refresh action and the leftovers with their tokens (to read: stopping is
-`bswap capacity stop`), and its Doctor submenu counts the same issues.
+`bswap capacity stop`), and its Doctor submenu counts the same issues. While it
+is open, the Capacity screen refreshes itself every 10 s.
 
 **In the menu.** The default Belkins layout gains one strip on the Hub:
 `Mac +4 · <the two largest holders>` and the state in a pill, with every other
@@ -927,23 +1080,27 @@ hours shows a problem line instead and restarts when the six hours are up.
 process, through `libproc` and `sysctl` (two passes about half a second apart, so
 CPU shares are measured), plus one `ps` call for the heavy processes of other users,
 which `libproc` cannot read; no call to the running
-panel; the one file it reads is the panel's own `attribution.json`, for today's
-spend per session. For each of your processes it reads the parent, the start time,
+panel; it reads the panel's own `attribution.json`, for today's spend per
+session and the MCP tool calls, and its `room.json`, for the accounts' half of
+the answer while that is fresh. For each of your processes it reads the parent, the start time,
 the footprint and CPU time, the executable path and the argument list (to
 recognise the tool), and the working directory (to name a session by its
 folder). What it prints is a *label* (the runtime and the script it runs, such as
 `node vitest`; inline code shows as `python3 -c`, and the value of an option is
 never shown) and a *place* (the folder's own name). No argument list, no full
 path and no environment value is printed, logged, written to JSON or stored.
-The CLI writes no file but the wake file; the panel writes one, `room.json` (below), with counts
-and words only. The commands that act are `bswap capacity stop`, `bswap capacity
+The CLI writes no file but the wake file; the panel writes `room.json` (below) and
+`tuning.json`, with counts and words only. The commands that act are `bswap capacity stop`, `bswap capacity
 end` and `bswap apps quit|restart`: each acts only on what you confirmed, then
 wakes the panel through its usual wake file. Nothing else can
 make the panel signal a process or quit an app: the wake file carries no stop,
 and the menu's Stop, End, Quit and Restart reach the worker only after their
-sheet was answered yes. The one environment value read is a launchd-parented process's
-`XPC_SERVICE_NAME`, to tell a launchd job (and which tool owns it) from a process
-that a session started.
+sheet was answered yes. Two environment values are read: a launchd-parented
+process's `XPC_SERVICE_NAME`, to tell a launchd job (and which tool owns it) from
+a process that a session started, and, in the panel, a Codex process's
+`CODEX_HOME`, to prove its session (above). The panel also reads the paths of a
+Codex process's open files, in memory, to find its one session file; none of
+them is shown or kept.
 
 **The memory wall.** macOS keeps compressed memory in segments and ends
 processes when they run out. Each pass reads how many are in use against the
@@ -956,11 +1113,99 @@ claimed: the overview draws no compressed-memory line and the Memory page says
 bounded `top` call at most every 300 s, names only, and shown as holders with no
 action.
 
+**The Machine rows.** The native menus' Machine rows show the load over 1, 5 and
+15 minutes (`load 6.0 / 7.0 / 8.0 on 18 cores`; the one-minute load alone when the
+15-minute one was not read), and the CPU row's tooltip names the kinds of core in
+the Mac's own words, fastest first (`The processor has 6 Super and 12 Performance
+cores.`, on a Mac that names its kinds so; nothing on a Mac with one kind). The
+Swap row adds how much swap grew in the last ten minutes (`… more in 10 min`),
+and a `Compressor` row shows how much RAM the memory compressor occupies and how
+much it holds there (`2.0 GB of RAM holding 6.0 GB`); it is drawn only when that
+was read. A row too wide for the menu continues on a second line, its label kept
+whole and the whole figure in its tooltip. `bswap capacity` prints the same
+figures (`load 6.0 / 7.0 / 8.0 (1, 5 and 15 min) on 18 cores: 6 Super, 12
+Performance`). These examples are made from the code's own formats. There is no
+per-session compressed figure: the engine reads none per process.
+
+**What the MCP servers cost.** Every Claude Code session starts its own MCP
+servers, and they hold memory whether or not the session calls them. The panel
+counts as an MCP server a direct child process of a live session that is not a
+shell, not Claude Code and not `caffeinate`, `git` or `rg`, and that either
+carries `mcp` in its label or was started within 30 s of the session and still
+runs. The Memory page draws one line, for example (from the tests) `MCP servers:
+5 in 3 sessions hold 408 MB`, with one row per kind of server in its submenu: the
+kind's label, in how many sessions it runs, what those processes hold with their
+children and, where it can tell, its calls since yesterday (`railway · 3 sessions
+· 24 MB · called in 1 since yesterday`). Calls are counted from the names of the
+tool calls in today's and yesterday's transcripts (`mcp__<server>__<tool>`), a
+subagent's toward its session, and nothing else of the call is read or kept. A
+kind is tied to its calls only when the server's name is a whole word of its
+label; most local servers run under a runtime's label (`Python server.py`), so
+most kinds have no call figure and their row says only what was measured. What
+needs no tie is per session: how many of the sessions that run servers made no
+MCP call at all since yesterday, and what their servers hold. That figure is
+unknown until today and yesterday were both counted whole, so it says nothing for
+the first two days after an upgrade, a rebuild of the cost index or the cost
+tracking being switched off and on, and it has not been drawn from real data yet.
+`bswap doctor` gives it as a finding, never an issue and never an action: when at
+least three sessions run servers and at least half of them called none since
+yesterday (`MCP servers: 7 of the 10 sessions that run them called none since
+yesterday; those hold about 308 MB. A server can be switched off per project in
+Claude Code's own settings.`, from the tests), or when a kind tied to its calls
+runs in three or more sessions and was called in fewer than half. The panel
+never edits Claude Code's configuration, and reads no file of it. `bswap
+capacity mcp` prints the kinds, the sessions' figure and the finding; `--json`
+prints the `bswap.mcp/1` document.
+
+**Which tuning would help.** Three habits fill a Mac: test runners that fork a
+worker per core, full typechecks run again and again, and heavy runs that go
+around the heavy-check queue. The panel counts them each local day from the
+passes it already makes and from the queue's own record of runs (read-only): the
+most test workers at once and their memory, how many typecheck runs started and
+how many started while another ran, how many heavy processes ran outside the
+queue while it was on, and the queue's totals. A finding needs counters from at
+least three days and says its numbers, for example (from the tests) `Test
+workers: up to 8 at once, 9.6 GB (seen on 2 of 3 days)`; the floors are four
+workers at once and three overlapping typecheck starts. No finding has been
+drawn from real data yet. The findings appear
+on the Memory page under `Ways to free memory here`, one line each, only when
+there are any. The words name what was measured, never what to edit: nothing
+here changes a repository or a setting. `bswap capacity tuning` prints the
+findings (`Not three days of counters yet: N days so far.` before that), and
+`--compare N` (1 to 35) puts the last N calendar days beside the N before them,
+in the words `better`, `worse`, `no change` or `too few days`: nothing is called
+better until the later span has three days. Counters that could not be read are
+said so, with exit 1.
+
+**The containers inside the VM.** The Memory page's container row has a
+submenu of the containers running in the VM, read with one call of the container
+tool's own command line (`docker stats --no-stream`, at most 4 s, no shell). It is
+read only when you open the Memory page (or open the menu with that page
+showing), at most once a minute and never while memory is critical, and never on
+a timer, since a read can wake a VM the app had put to sleep. The answer fills
+the open submenu in place, about a second later. Its lines are `Containers not
+read yet` before the first read, each container with its memory and limit,
+advice when the containers use less than half of what the VM holds (`The VM holds
+4.5 GB and its containers use 1.1 GB: its memory limit can be lowered in the
+app's own settings`, the spec's example), `read HH:MM`, and `Open <app>`, which
+opens the container app while it runs. The advice is given only when the VM's
+figure belongs to exactly one of Docker Desktop, OrbStack, and Colima or Lima.
+The panel never changes the VM. `bswap capacity containers` reads once and
+prints the same list; it reads nothing while this Mac's memory is critical (exit
+1).
+
 **Quit and Restart for the big apps.** On the Memory page, each holder of 1 GiB
 or more that is a running macOS app gets a quiet `Quit…` and `Restart…` and a
 line of its memory over the last six hours (one point a minute, kept in memory
 only). The figure an offer quotes is what its quit reaches: the app's own process
-tree, or for the container VM's app (Docker Desktop or OrbStack) the VM's figure.
+tree, and for a container app (Docker Desktop or OrbStack) what that app owns: its
+own tree and the VM it runs, tied to it through the process macOS holds
+responsible for the VM. Another runtime's VM (colima, lima, a bare qemu) is not in
+it. When the panel cannot tell which app runs the VM, the figure is the app's own
+tree and the row's tooltip, the sheet and `bswap apps` say `Its VM is not counted:
+the panel could not tell which app runs it.` Where a quit reaches less than the
+row's figure, the tooltip and the pill say what it frees (`Quit frees about 4.6 GB
+of it`).
 **Quit** asks the app to quit, as its own Quit does: it may ask to save or say no,
 and nothing is ever force quit. **Restart** sends the same quit, waits up to 60 s
 for the app to exit, then opens it again; if it is still open then, nothing is
@@ -971,7 +1216,8 @@ never offered when a live Claude Code or Codex session runs inside it, when it i
 a terminal (Terminal, iTerm2, Warp, Ghostty, kitty, Alacritty, WezTerm), when it
 is part of macOS (Finder, the Dock and other system processes), when it is this
 panel, when it is not yours, when the panel could not read which app it is or
-which apps hold a session, or when its own tree is under 1 GiB. A row with no
+which apps hold a session (every session's chain of parents must be read up to
+launchd), or when its own tree is under 1 GiB. A row with no
 button says why in a few words (`session inside`, `a terminal`, `part of macOS`).
 Right before anything is sent the panel checks again which apps hold a session.
 From a terminal, `bswap apps` lists the apps and whether each is offered, and
@@ -996,6 +1242,19 @@ bswap room --max-age 30     # an answer older than 30 s counts as unknown (defau
 The exit status follows the machine half: `0` yes, `2` tight, `3` no, `4`
 unknown, and `1` a usage error. A missing file, or one older than `--max-age`, is
 unknown, never yes. `--wait` takes 0 to 3600 seconds and `--max-age` 1 to 86400.
+
+`--for` says what the agent is about to start. `--for session` is the answer
+above, and what you get without `--for`. `--for fanout:N` (N from 1 to 64) asks
+whether N more agents fit at once: yes when the headroom is at least N, tight
+when it is at least one, else no. `--for heavy` asks about one more heavy check
+and reads the heavy-check queue in `room.json`, an object `{running, waiting,
+free}` that is `null` when the queue is not installed or is switched off: with
+no queue it gives the session's answer; when the queue was not read, unknown
+(`the heavy-check queue was not read`); while a check waits for a lane, no (`a
+heavy check is already waiting for a lane`); while checks run, unknown (`checks
+are running and the heavy-check lanes' size is not known`), because `free`, the
+number of free lanes, is `null` on every Mac today (the queue's folders do not
+say a lane's size); and when the queue is idle, the session's answer.
 
 **The agent memory gate.** `tools/agent_memory_gate.py` is a Claude Code
 PreToolUse hook for the `Agent`, `Task` and `Workflow` tools. While the Mac's
@@ -1032,9 +1291,46 @@ Switch it off with an empty file at `~/.claude/state/agent-memory-gate/OFF`, or
 `AMG_OFF=1` in the environment; remove the entry to uninstall it. Each wait
 writes one line to `~/.claude/state/agent-memory-gate/log.jsonl` (mode 0600): the
 time, the seconds waited, the outcome and the reason code, never a prompt or a
-tool's input. `AMG_ROOM` points it at another answer file.
+tool's input. `AMG_ROOM` points it at another answer file. No read of the answer
+starts once the bound has passed, so a Mac that frees during the last read
+before the bound reads `still full after N s`.
 
-**Switching it off.** Set `"capacity_enabled": false` in `settings.json`. The
+**The gate for Codex.** The same script has a second entry point for Codex's
+own PreToolUse hooks: `agent_memory_gate.py --codex`. It holds Codex's `Bash`
+and `spawn_agent` calls under the same rules (it never denies, gives no
+permission decision, is silent on any error, and uses the same off switch and
+log, whose lines add `"client": "codex"`), with one more: Codex has no agent-only
+tool the gate could be sure of, so it holds shell commands too, and after a wait that ran to
+its bound the same Codex session goes on at once for `AMG_CODEX_COOLDOWN_S`
+seconds (default 600, 0 to 3600). The cooldown is a small file per session,
+named by a hash of the session id, in the gate's state folder (mode 0600, swept
+after a day). **The panel installs no Codex hook.** To use it, add this entry to
+`~/.codex/hooks.json` under `hooks.PreToolUse` yourself, after a backup of the
+file (this is the entry the script's own docstring proposes):
+
+```json
+{
+  "matcher": "Bash|spawn_agent",
+  "hooks": [
+    {
+      "type": "command",
+      "command": "test -f ~/.claude/cc-usage-widget/tools/agent_memory_gate.py || exit 0; python3 -I ~/.claude/cc-usage-widget/tools/agent_memory_gate.py --codex",
+      "timeout": 120,
+      "statusMessage": "Waiting for memory (usage bar)..."
+    }
+  ]
+}
+```
+
+Codex keeps a trust record per hook, so it may ask you to trust a new or changed
+entry before it runs (read from Codex's binary, not seen). This entry point was tested with payloads of the shape
+Codex 0.173's hooks send; it has not run under a live Codex turn. Whether Codex
+sends a PreToolUse for `spawn_agent` under that name has not been seen in a real
+turn; if it does not, nothing is held for it. The `OFF` file or `AMG_OFF=1` stops
+both entry points at once; remove the entry to uninstall it.
+
+**Switching it off.** Turn `Capacity` off in the Belkins Settings tab's Mac row,
+or set `"capacity_enabled": false` in `settings.json`. The
 panel stops sampling and the doctor's Machine section says "Switched off";
 `bswap capacity` still samples once when you run it, and notes that the setting
 is off.
@@ -1052,7 +1348,9 @@ bswap worktrees               # every worktree found: what could be lost first, 
 bswap worktrees --all         # read to the end, with a progress line on stderr (it can take minutes)
 bswap worktrees --wait SECONDS  # read for that long, then print what it has
 bswap worktrees --json        # schema bswap.worktrees/1: counts by state and one row per worktree
-bswap worktrees why <token>   # every rule for the Trash with its outcome for that folder, read now
+bswap worktrees --group safe|yours|local|work|kept  # only that group, rows and counts alike
+bswap worktrees why <token>   # every rule for the Trash with its outcome for that folder, read now,
+                              #   then its size measured now beside the last walk's figure
 bswap worktrees trash <token> # move that one folder, in any group but kept, after saying what it holds and asking
 bswap worktrees trash --tier safe|yours|local  # move one whole group after one question; never work
 ```
@@ -1060,7 +1358,10 @@ bswap worktrees trash --tier safe|yours|local  # move one whole group after one 
 **Where it looks.** In the folders of live sessions and of every process of
 yours (each leads to its repository), in Codex's `~/.codex/worktrees/`, and in one
 folder you may name with the `worktree_root` setting (walked four levels deep, at
-most once an hour). It also reads the Claude desktop app's own list of worktrees,
+most once an hour). In the Belkins layout you choose that folder in the Settings
+tab's Mac row, with the system's folder picker; the row shows the folder's name,
+never its path. The setting is stored exactly as the picker gave it, and only a
+value you write by hand that starts with `~` is read as your home folder. It also reads the Claude desktop app's own list of worktrees,
 for the folders the app keeps. With no `worktree_root` it sees only what a live
 session, a running process or Codex's folder leads to: on the Mac this was built
 on, 147 worktrees of the 301 that a root at the Desktop found. Worktrees are found from git's own files, not from one app's
@@ -1133,8 +1434,24 @@ decide its group (below).
 9. Nothing in it, or in git's record of it, changed in the last 120 minutes.
 10. It is on the same disk as the Trash it would go to.
 
+One more rule keeps a folder that an agent of a running session may still need.
+An agent makes a worktree with no lock and often works in it with no process of
+its own inside, so after 120 quiet minutes rule 9 alone would let it go. A
+worktree made less than 24 hours ago is kept, with the words `made in a live
+session of this repository` (`made in a live session` on the quiet line), when a
+live Claude Code session of the same repository (its main checkout or any of its
+worktrees) started before the worktree was made, or its start is not known. The
+panel looks in two places: the session registry, and Claude Code processes whose
+folder lies in the repository. A process, a folder or a scan that cannot be read
+counts as such a session, so the rule fails closed. It decides only where no
+other rule keeps the folder, and after 24 hours the other rules decide alone.
+
 `bswap worktrees why <token>` prints each rule with its outcome for one folder:
-held, did not hold, or could not be read.
+held, did not hold, or could not be read. It then measures the folder's size now
+(`du` of that one folder, at most 10 s) and prints it beside the last walk's
+figure, for example `Size: measured 1.4 GB now · at least 1.2 GB by the last
+walk` (made from the command's own format); a measure that does not finish reads
+`not measured`. The menu keeps no such figure.
 
 **The groups.** Each folder's group comes from one fresh verdict, the first line
 that holds:
@@ -1152,6 +1469,11 @@ or a branch or remote ref holds it, and the move never touches a branch. A folde
 the desktop app lists is kept by rule 3 before any of this. At the move every rule
 is read again, and the folder moves only when its fresh group is the one you
 agreed to; one that changed group in the meantime is refused (`tier_changed`).
+A single folder's Move also carries the time the row you saw was made (when its
+own git folder was created): if the folder registered under that token now was
+made at another time, or either time cannot be read, the move is refused as
+`changed`, so a new folder made in place of the one you saw is never moved. A
+group's move carries no such stamp and keeps its own rule.
 
 **What the move does, and does not do.** One folder at a time goes to the Trash
 of its own disk. Nothing is deleted, no branch is touched, and git's record of the
@@ -1176,11 +1498,26 @@ groups `Can go`, `Made by you or Codex`, `Hold local files`, `Hold work` and
 `Stay`, each with its count, size and a plain line; only `Can go` has a button
 there. Each group has its own page, its rows largest first: `Made by you or
 Codex` and `Hold local files` have a quiet move button at the end of their page,
-and each row in `Hold work` has its own `Move…`. Every move asks first. A local or
+and each row in `Hold work` has its own `Move…`, in the group's `Show N more`
+submenu too. Every move asks first. A local or
 work row says what it keeps (`keeps .env, media and 2 more`). While a group
 moves, its button turns into progress and Stop (which ends the batch after the
 folder in hand), and every other move is dimmed. A folder the panel moved has
-Put back. When a complete read offers nothing, it says so and why.
+Put back. When no folder may go, the overview's disk card says why in one line,
+from the engine's own counts, the commonest reason first: for example (from the
+tests) `Nothing can go: changes (12), in use (3) and 4 more`, where `4 more`
+counts folders; its tooltip lists every reason. While the read is still partial
+it says `Nothing can go so far:`.
+
+**Moved aside earlier.** Folders that an earlier tool moved aside sit in
+`.ccd-trash` folders beside the repositories. The panel looks for them in each
+main checkout, in its `.claude/worktrees` and `.worktrees` folders, and beside
+every registered worktree, and shows one line on the Worktrees page and in
+`bswap worktrees`: `Moved aside earlier: 3 folders, at least 1.2 GB` (the command
+always says `at least`; the panel only while a size is partial, and `size not
+read` when none was measured). Nothing offers to delete them and no name of
+theirs is drawn. A folder there that git still registers as a worktree is an
+ordinary row and is not counted in the line.
 
 **Sizes.** On APFS, `du` overstates what removing a worktree frees, because
 cloned files share their blocks. A size is the private size of the files that
@@ -1188,9 +1525,12 @@ folder alone holds, so it always reads `at least X`, and a group's figure is the
 sum of its rows; a walk that did not finish says `(partial)`. Every row is sized
 in the background, the groups that can go first, then the kept rows: 2 s of
 walking in any 10 s, and none while Capacity reads the Mac as critical or
-swapping. Sizes are kept in `worktree_sizes.json` in the panel's data folder,
-keyed by token (no path, no name), and walked again when a row changes or after
-24 hours.
+swapping. A walk that finished but met a listing it could not read gives no
+size, never a smaller one. Sizes are kept in `worktree_sizes.json` in the panel's
+data folder, keyed by token (no path, no name), and walked again when a row
+changes or after 24 hours. The moved-aside folders' sizes are kept there too, as
+`aside:` records keyed by a hash of the folder's device, inode and modification
+time, so a restart does not walk them again.
 
 **Privacy.** A worktree is named by its repository's folder name, its own folder
 name and a token (`wt:` and a short hash). No path, no branch name and no lock
@@ -1219,6 +1559,18 @@ Measured against a 1.4 GB Claude corpus and a 15 GB Codex corpus:
 
 Transcripts are read incrementally: each file is remembered by size and
 modification time, and only the bytes appended since last time are parsed.
+
+The panel holds itself to a budget: `bswap doctor` compares its footprint with
+`capacity_self_budget_mb` (150 MB by default, 32 to 8192) on one line, and a
+footprint above it is a doctor issue; when its footprint stays above
+`capacity_self_cap_mb` (1,024 MB by default) the panel restarts itself
+([Capacity](#capacity-how-full-this-mac-is)).
+In the default Belkins layout only the tab you are looking at is built, at each
+rebuild of the menu; another tab is built when you open it, and its items are
+inserted into the open menu. A test fails when 200 rebuilds of the whole menu
+leave more than 64 KB behind, run on the default tab, on the Mac tab's Memory and
+Sessions pages, and with a tab switched in the open menu at every rebuild. The
+design record gives no measured figure for what building one tab saves.
 
 ## Privacy
 
@@ -1262,7 +1614,16 @@ fixture and asserts it appears in none of the files the widget writes.
 
 [Capacity](#capacity-how-full-this-mac-is) reads your processes' argument lists
 and working directories in memory to recognise tools and name sessions; it shows
-only a label and a folder's own name, and writes no file.
+only a label and a folder's own name. A session name that is itself a path is
+replaced by the folder's own name everywhere it would appear. To prove a live
+Codex session it reads that process's `CODEX_HOME` and the paths of its open
+files in memory, and shows only the folder's name, the account's alias and 13
+characters of the thread id. The names of the containers inside the VM are shown
+in the container row's submenu and printed by `bswap capacity containers`, and
+are never logged or written to any file. The MCP figures keep only a server's
+label and, from the transcripts, the server part of each MCP tool call's name,
+as a count. The files Capacity writes are `room.json`, `tuning.json` and
+`worktree_sizes.json` (below), with counts, sizes and words only.
 
 State files are created `0600` in the install directory (with `logs/` and `codex-accounts/` at `0700`, and `~/Library/LaunchAgents/com.cc-usage-widget.plist` at `0600`):
 
@@ -1291,6 +1652,9 @@ State files are created `0600` in the install directory (with `logs/` and `codex
 | `antigravity_statusline.json` | *(optional CLI hook)* sanitized quota bucket snapshot written by the `bswap agy hook` statusLine command |
 | `gemini_api_key.json` | *(optional live Gemini probe)* `0o600` Gemini Developer API key written via `bswap agy key set` — sent only via `x-goog-api-key` header, never logged |
 | `update_check.json` | *(optional update checker)* `0o600` cached public release version metadata (6h TTL / 30m failure backoff) — no secrets, tokens, emails, or paths |
+| `room.json` | *(Capacity)* the panel's last answer to "is there room for one more agent": the verdict, its two halves, the reasons, the headroom, counts of sessions and helpers, and the heavy-check queue as `{running, waiting, free}` (`null` when the queue is not installed or is off) — no name, no path, no session id, no account |
+| `tuning.json` | *(Capacity)* daily counters for the tuning findings, kept 35 days: counts and sums only — no name, no path, no package label |
+| `worktree_sizes.json` | *(Worktrees)* each worktree's last measured size, keyed by token, and `aside:` records for the moved-aside folders, keyed by a hash of the folder's device, inode and modification time — no name, no path |
 | `shims/` | *(optional `bswap shim on`)* shell wrapper routing `claude` through `bswap claude` |
 | `settings.json` | your preferences (`0o600`, auto-reloaded on external CLI edits) |
 | `logs/widget.log` | *(inside `0o700` `logs/`)* only if you use `--launch-agent`; trimmed to its newest half once a day past 5 MB, and a warning that repeats within an hour is written once, then as `(repeated N times since HH:MM)` |
@@ -1469,6 +1833,31 @@ Codex section work fine without it.
 
 The first scan is still running. It shows `indexing…` rather than a partial
 number that would look like a real total. Large corpora take under a minute.
+</details>
+
+<details>
+<summary><b>What the newer <code>bswap doctor</code> lines mean</b></summary>
+
+* **The earlier SwiftBar capacity plugin is still installed.** The panel's
+  Capacity replaces it. The line names the plugin's file and says to remove it
+  from SwiftBar's plugin folder (SwiftBar's own menu opens that folder). In
+  `--json` it is `swiftbar_plugin: {installed, file}`, with no path.
+* **Sessions that moved to another account, ask for an account, or lost their
+  thinking.** One line per kind, with the count and the slot numbers, and each
+  line is an issue. Answer an asking session in that session; see
+  [Followers vs Pinned Sessions](#claude-code-21333-ownership-prompt-followers-vs-pinned-sessions)
+  for the ways forward.
+* **`Panel budget: …`** under Machine: the panel's own footprint against
+  `capacity_self_budget_mb` (150 MB by default). Above the budget it is also an
+  issue.
+* **An MCP finding** under Machine (`ℹ MCP servers: …` or `ℹ MCP server … runs
+  in …`): at least half of three or more sessions that run MCP servers called
+  none since yesterday, or one kind of server runs in three or more sessions and
+  was called in fewer than half, with what they hold. It is never an issue
+  and changes no exit code; a server is switched off per project in Claude
+  Code's own settings, which the panel never edits.
+* **`bswap hooks status`** says when the installed hook text is from an earlier
+  build (``Older hook text: run `bswap hooks on` to replace it with this build's.``).
 </details>
 
 <details>

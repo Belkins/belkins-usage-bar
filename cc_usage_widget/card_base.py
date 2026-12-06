@@ -784,13 +784,20 @@ class Pen:
 # Views
 # ---------------------------------------------------------------------------
 
-_DRAW_ERRORS: set[str] = set()
+_DRAW_ERRORS: dict[str, None] = {}
+"""The draw and action failures already logged, by ``kind:block key:exception type``, in the
+order they were first seen. At most :data:`_DRAW_ERRORS_MAX`, the oldest dropped (SPEC-CAPACITY
+19.5): block keys carry row names, so a panel up for weeks would otherwise keep every one."""
+
+_DRAW_ERRORS_MAX = 256
 
 
 def _log_once(key: str, message: str) -> None:
     if key in _DRAW_ERRORS:
         return
-    _DRAW_ERRORS.add(key)
+    _DRAW_ERRORS[key] = None
+    while len(_DRAW_ERRORS) > _DRAW_ERRORS_MAX:
+        del _DRAW_ERRORS[next(iter(_DRAW_ERRORS))]
     import sys
     import time
 
@@ -1016,11 +1023,47 @@ else:  # pragma: no cover - no AppKit
 # ---------------------------------------------------------------------------
 
 
+LAZY_SUBMENUS: Callable[[Sequence[Block], Sequence[Any]], None] | None = None
+"""Set by the app (``app._attach_block_submenus``): gives the blocks a shown tab brings into an
+open menu (:func:`_insert_shown_tabs`) their native submenus, as a rebuild gives every block."""
+
+
+def _insert_shown_tabs(menu: Any) -> bool:
+    """Put the blocks of a tab that was not built into the open *menu* once it is shown
+    (SPEC-CAPACITY 19.5). A theme that builds only the shown tab leaves a hidden anchor block
+    (one with ``lazy_tab``, ``due()`` and ``blocks()``) where each other tab's blocks go; when
+    the anchor is due, its blocks are made, from the snapshot of the menu they join, and their
+    items inserted right after it, once. Whether anything was inserted. A failure is logged
+    once by type and the menu stays as it was: the tab then shows what it can."""
+    inserted = False
+    natives = list(menu.itemArray())
+    for index in range(len(natives) - 1, -1, -1):
+        view = natives[index].view()
+        block = getattr(view, "block", None) if isinstance(view, BlockView) else None
+        if block is None or not hasattr(block, "lazy_tab") or getattr(block, "inserted", False):
+            continue
+        if not block.due():
+            continue
+        block.inserted = True
+        try:
+            made_blocks = list(block.blocks())
+            made = menu_items_for(made_blocks)
+            if LAZY_SUBMENUS is not None:
+                LAZY_SUBMENUS(made_blocks, made)
+            for offset, item in enumerate(made):
+                menu.insertItem_atIndex_(item._menuitem, index + 1 + offset)
+            inserted = inserted or bool(made)
+        except Exception as exc:
+            _log_once(f"tab:{block.lazy_tab}:{type(exc).__name__}",
+                      f"tab {block.lazy_tab} could not be built: {type(exc).__name__}")
+    return inserted
+
+
 def _sync_menu_visibility(menu: Any) -> None:
     if menu is None:
         return
     try:
-        changed_vis = False
+        changed_vis = _insert_shown_tabs(menu)
         for mi in menu.itemArray():
             v = mi.view()
             if isinstance(v, BlockView) and v.block is not None:

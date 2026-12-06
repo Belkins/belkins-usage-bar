@@ -79,7 +79,8 @@ class TrashResult:
 
 _REFUSAL_SENTENCES = {
     "gone": "Its folder or git's record of it is gone.",
-    "changed": "Git now records it at another place, so nothing was moved.",
+    "changed": ("Git now records it at another place, or another folder made since in its place, "
+                "so nothing was moved."),
     "not_a_worktree": "It is not a worktree the panel can vouch for (a link, the main checkout, or its .git points elsewhere).",
     "maker": "Only worktrees Claude Code made can go to the Trash from here.",
     "locked": "It is locked.",
@@ -90,6 +91,8 @@ _REFUSAL_SENTENCES = {
     "ignored_files": "It holds ignored files that are not caches: they could be secrets or work.",
     "nested": "Something else lives inside it (another worktree, a repository or a mounted disk).",
     "in_use": "A process works inside it.",
+    "live_session": ("It was made in a live session of this repository less than 24 hours ago, "
+                     "and that session may still need it."),
     "recent": "Something in it changed in the last 2 hours.",
     "other_volume": "It is on another disk than the Trash.",
     "panel_blind": "The panel cannot see which folders processes work in, so nothing is offered.",
@@ -192,8 +195,55 @@ def allowed_tiers(allow: Any) -> tuple[str, ...] | None:
     return tuple(tier for tier in WORKTREE_TIERS if tier in allow)
 
 
+class _NoStamp:
+    """The type of :data:`NO_STAMP`."""
+
+    _one: "_NoStamp | None" = None
+
+    def __new__(cls) -> "_NoStamp":
+        if cls._one is None:
+            cls._one = super().__new__(cls)
+        return cls._one
+
+    def __repr__(self) -> str:
+        return "NO_STAMP"
+
+
+NO_STAMP: Any = _NoStamp()
+"""*expect_created* of a move that carries no stamp: a group's move, whose folders travel with
+their own rule (SPEC 15.4). ``None`` is a stamp too, one whose time could not be read, and it
+refuses the move."""
+
+
+def stamp_ok(value: Any) -> bool:
+    """Whether *value* is what *expect_created* may hold: :data:`NO_STAMP`, ``None`` (a time not
+    read, which refuses), or a positive finite number of epoch seconds. Public: the job reads an
+    ask's stamp with this one function (``worktrees_job.trash_ask``)."""
+    if value is NO_STAMP or value is None:
+        return True
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value > 0 and value == value and value != float("inf"))
+
+
+def _stamp_holds(engine: Any, token: str, expect: Any) -> bool:
+    """Whether the folder now registered under *token* is the one whose row was drawn: made at
+    the time the row said. ``False`` when either time cannot be read: unknown is never "the
+    same folder"."""
+    if expect is NO_STAMP:
+        return True
+    if not stamp_ok(expect) or expect is None:
+        return False
+    try:
+        now = engine.created_of(token)
+    except Exception:  # noqa: BLE001 - an engine that cannot say has not vouched for the folder
+        return False
+    if not stamp_ok(now) or now is None:
+        return False
+    return float(now) == float(expect)
+
+
 def trash(token: str, *, engine: Any, allow: tuple[str, ...] | None = None, trasher: Trasher | None = None,
-          log: Log | None = None) -> TrashResult:
+          log: Log | None = None, expect_created: Any = NO_STAMP) -> TrashResult:
     """Move ONE worktree folder to the Trash, on a verdict taken now.
 
     With no *allow* the rule is the one of SPEC 14.5, unchanged: anything not offered (all ten
@@ -202,7 +252,14 @@ def trash(token: str, *, engine: Any, allow: tuple[str, ...] | None = None, tras
     with no tier is refused with the verdict's own code (why it is kept), and one now in another
     tier than the person agreed to with ``tier_changed``. An offered verdict counts as
     ``safe``, which it always is. Nothing else happens: no prune, no branch, no delete. The
-    engine remembers where the folder landed, in memory, for :func:`put_back`. Never raises."""
+    engine remembers where the folder landed, in memory, for :func:`put_back`. Never raises.
+
+    *expect_created* is the stamp a single folder's Move carries (:attr:`Worktree.created` of
+    the row that was drawn). The token is a hash of git's admin folder, which git reuses for
+    the next worktree of the same name: a folder made in its place since would pass every
+    fresh rule as itself. So with a stamp, the move is refused ``changed`` when the folder now
+    registered under the token was made at another time, or when either time cannot be read.
+    That check is the last one before the trasher. :data:`NO_STAMP` (a group's move) skips it."""
     token = str(token or "")
     try:
         repo, name = engine.names_of(token)
@@ -233,6 +290,9 @@ def trash(token: str, *, engine: Any, allow: tuple[str, ...] | None = None, tras
     if not go:
         return _emit(log, TrashResult(OUTCOME_REFUSED, token, repo, name, refusal=code,
                                       message=refusal_sentence(code), tier=shown))
+    if not _stamp_holds(engine, token, expect_created):
+        return _emit(log, TrashResult(OUTCOME_REFUSED, token, repo, name, refusal="changed",
+                                      message=refusal_sentence("changed"), tier=shown))
     use = _trasher_or_none(trasher)
     if use is None:
         return _emit(log, TrashResult(OUTCOME_SUPPRESSED, token, repo, name, message=_MSG_SUPPRESSED, tier=shown))

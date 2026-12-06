@@ -132,7 +132,7 @@ def test_a_parent_the_table_cannot_read_is_asked_of_the_fallback() -> None:
         731: dict(ppid=735, path="/bin/zsh"),
         732: dict(ppid=731, path=f"{HOME}/.local/share/claude/versions/2.1.300"),
     })
-    assert 730 not in (apps.session_hosts(table) or ()), "the table alone stops at the unreadable parent"
+    assert apps.session_hosts(table) is None, "the table alone cannot read the chain up to launchd"
     hosts = apps.session_hosts(table, fallback={735: 730}.get)
     assert hosts is not None and {731, 735, 730} <= hosts, hosts
     saved = apps._ps_parents
@@ -141,6 +141,80 @@ def test_a_parent_the_table_cannot_read_is_asked_of_the_fallback() -> None:
         apps.session_hosts(table)
     finally:
         apps._ps_parents = saved  # type: ignore[assignment]
+
+
+def test_an_ancestry_not_read_up_to_launchd_makes_the_hosts_unknown_and_quits_nothing() -> None:
+    """The wave-5 second reading (F6): a live session under a helper under an editor; the table
+    gives the session's parent (the helper) but neither the table nor the fallback gives the
+    helper's. A chain that stops there reads as "the helper hosts it, the editor does not", and
+    Quit ended the editor with the session in it. Now an ancestry that is not read all the way
+    up to launchd (pid 1) makes the hosts unknown: nothing is offered (the row says not read),
+    and the fresh check before Quit or Restart sends nothing."""
+    table = StaticTable({
+        730: dict(ppid=1, path=f"{HOME}/Applications/Quill.app/Contents/MacOS/Quill"),
+        732: dict(ppid=731, path=f"{HOME}/.local/share/claude/versions/2.1.300"),
+    })
+    no_parent = {}.get  # the helper (731) is in neither reader
+    assert apps.session_hosts(table, fallback=no_parent) is None
+    snap = _snap(_group("app:Quill", 3 * GIB))
+    offer = apps.offers(snap, apps.session_hosts(table, fallback=no_parent), (EDITOR,))[0]
+    assert (offer.can_quit, offer.can_restart, offer.note) == (
+        False, False, "The panel could not read which apps hold a session, so it offers none."), offer
+    assert apps.short_note(offer.note) == "sessions not read"
+    for verb in ("quit", "restart"):
+        terminator, opener = _Recorder(), _Recorder()
+        extra = {"opener": opener, "waiter": lambda _a, _t: True} if verb == "restart" else {}
+        result = getattr(apps, verb)(EDITOR.identity, running_apps=(EDITOR,), terminator=terminator,
+                                     hosts=lambda: apps.session_hosts(table, fallback=no_parent), **extra)
+        assert not result.ok and terminator.calls == [] and opener.calls == [], (verb, result)
+    # Every other way a link breaks before launchd is the same unknown: a parent read that
+    # raises, a loop, a process its own parent, a chain past 64 links.
+    loop = StaticTable({730: dict(ppid=1), 731: dict(ppid=733), 733: dict(ppid=731),
+                        732: dict(ppid=731, path=f"{HOME}/.local/share/claude/versions/2.1.300")})
+    assert apps.session_hosts(loop) is None, "a loop is no chain to launchd"
+    own = StaticTable({731: dict(ppid=731), 732: dict(ppid=731, path=f"{HOME}/.local/share/claude/versions/2.1.300")})
+    assert apps.session_hosts(own) is None, "a process its own parent is no chain to launchd"
+    zero = StaticTable({730: dict(ppid=0), 732: dict(ppid=730, path=f"{HOME}/.local/share/claude/versions/2.1.300")})
+    assert apps.session_hosts(zero) is None, "only launchd (pid 1) ends a chain; a parent of 0 is no answer"
+    deep = StaticTable({**{n: dict(ppid=n - 1) for n in range(1001, 1080)}, 1000: dict(ppid=1),
+                        1080: dict(ppid=1079, path=f"{HOME}/.local/share/claude/versions/2.1.300")})
+    assert apps.session_hosts(deep) is None, "79 links: past the 64 the walk reads"
+    shallow = StaticTable({**{n: dict(ppid=n - 1) for n in range(1001, 1060)}, 1000: dict(ppid=1),
+                           1060: dict(ppid=1059, path=f"{HOME}/.local/share/claude/versions/2.1.300")})
+    assert apps.session_hosts(shallow) == frozenset(range(1000, 1060)), "60 links are read whole"
+
+    class _Raising(StaticTable):
+        def info(self, pid: int) -> Any:
+            if pid == 731:
+                raise OSError("unreadable")
+            return super().info(pid)
+
+    broken = _Raising({730: dict(ppid=1), 731: dict(ppid=730),
+                       732: dict(ppid=731, path=f"{HOME}/.local/share/claude/versions/2.1.300")})
+    assert apps.session_hosts(broken) is None, "a parent read that raises is unread"
+
+
+def test_a_registry_session_that_has_ended_does_not_blind_every_app() -> None:
+    """A registry row can name a session whose process has ended since it was written: no
+    reader knows the pid at all. It hosts nothing, so it is passed over, and the hosts stay
+    known. A pid the table lists whose parent cannot be read is not that case (the test
+    above): it is running, and its chain is unknown."""
+    table = StaticTable({
+        730: dict(ppid=1, path=f"{HOME}/Applications/Quill.app/Contents/MacOS/Quill"),
+        731: dict(ppid=730, path="/bin/zsh"),
+        732: dict(ppid=731, path=f"{HOME}/.local/share/claude/versions/2.1.300"),
+    })
+    assert apps.session_hosts(table, (99001,), fallback={}.get) == frozenset({730, 731})
+    assert apps.session_hosts(table, (99001,), fallback={99001: 730}.get) == frozenset({730, 731})
+
+    class _Listed(StaticTable):
+        """Lists 99001 among its pids but cannot read it: running, and not readable."""
+
+        def info(self, pid: int) -> Any:
+            return None if pid == 99001 else super().info(pid)
+
+    listed = _Listed({730: dict(ppid=1), 99001: dict(ppid=730)})
+    assert apps.session_hosts(listed, (99001,), fallback={}.get) is None, "listed and running: unknown"
 
 
 def test_an_idle_codex_engine_inside_an_app_is_not_a_session() -> None:
@@ -506,9 +580,10 @@ def test_an_offers_figure_is_what_its_quit_reaches() -> None:
     small = apps.offers(_snap(group), frozenset(), (CHAT,), table=_chat_table((300 * MIB, 200 * MIB)))
     assert small == (), "an app holding 500 MiB of its group's 8 GiB is not a big app"
     assert apps.offers(_snap(group), frozenset(), (CHAT,))[0].footprint == 8 * GIB, "no table: the group's figure"
+    # The container VM's figure is what Docker owns (SPEC-CAPACITY 17.7, tests/test_apps_vm.py),
+    # never the group's: here Docker's own tree is 100 MiB, so there is no big app to offer.
     vm = _group("container_vm", 5 * GIB, kind=KIND_VM, label="Container VM", procs=11)
-    kept = apps.offers(_snap(vm), frozenset(), (DOCKER,), table=_chat_table((GIB, GIB)))
-    assert len(kept) == 1 and (kept[0].footprint, kept[0].procs, kept[0].can_quit) == (5 * GIB, 11, True), kept
+    assert apps.offers(_snap(vm), frozenset(), (DOCKER,), table=_chat_table((GIB, GIB))) == ()
 
 
 def test_an_app_whose_tree_cannot_be_read_is_not_offered() -> None:

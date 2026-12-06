@@ -638,8 +638,30 @@ def test_rebrand_bswap_preserves_emails_and_paths() -> None:
 # ---------------------------------------------------------------------------
 
 
+CHECKOUT = Path(__file__).resolve().parents[1]
+"""The checkout's root: ``WIDGET_HOME`` under a test, so the default home of room.json and the
+Antigravity snapshot."""
+
+
+def _checkout_files() -> set[str]:
+    """The checkout root's entries, git-ignored ones included (room.json is ignored)."""
+    return {entry.name for entry in CHECKOUT.iterdir()}
+
+
+def _off_the_machine(worker: Any, home: str) -> Any:
+    """A wired worker that reads and writes nothing of this Mac's but its update check: the
+    room it exports goes to *home*, and no Capacity or Antigravity monitor is built (a real pass
+    wrote room.json and antigravity_snapshot.json into the checkout; Y3 of the wave 7 fix round)."""
+    worker._room_path = os.path.join(home, "room.json")
+    worker._build_capacity_monitor = lambda: None
+    worker._build_antigravity_monitor = lambda: None
+    return worker
+
+
 def test_worker_update_monitor_pacing_disabled_zero_io_and_mock_env() -> None:
     assert app_mod.UiSnapshot().update_info is None
+    root_before = _checkout_files()
+    data_home = tempfile.mkdtemp(prefix="update-ui-")
 
     # A. Disabled setting -> ZERO I/O across wire, loop, refresh, and check_update
     class _SpyUpdater:
@@ -679,12 +701,12 @@ def test_worker_update_monitor_pacing_disabled_zero_io_and_mock_env() -> None:
         snap_off = app_mod.UiSnapshot(
             settings=normalize_settings({**SETTINGS_DEFAULTS, "update_check_enabled": False})
         )
-        w_off = app_mod.BackgroundWorker(
+        w_off = _off_the_machine(app_mod.BackgroundWorker(
             publish=published_off.append,
             snapshot=snap_off,
             sources=(),
             updater=spy_off,
-        )
+        ), data_home)
         assert w_off._update_check_due_at(time.monotonic()) == float("inf")
         w_off._wire_sources()
         w_off._run_update_check_job(force=False)
@@ -780,13 +802,13 @@ def test_worker_update_monitor_pacing_disabled_zero_io_and_mock_env() -> None:
         # C. BELKINS_MOCK_UPDATE_VERSION overrides even when update_check_enabled=False (zero network)
         os.environ["BELKINS_MOCK_UPDATE_VERSION"] = "1.5.0"
         pub_mock: list[app_mod.UiSnapshot] = []
-        w_mock = app_mod.BackgroundWorker(
+        w_mock = _off_the_machine(app_mod.BackgroundWorker(
             publish=pub_mock.append,
             snapshot=app_mod.UiSnapshot(
                 settings=normalize_settings({**SETTINGS_DEFAULTS, "update_check_enabled": False})
             ),
             sources=(),
-        )
+        ), data_home)
         w_mock._wire_sources()
         assert w_mock._snapshot.update_info is not None
         assert w_mock._snapshot.update_info.is_mock is True
@@ -798,6 +820,8 @@ def test_worker_update_monitor_pacing_disabled_zero_io_and_mock_env() -> None:
             os.environ.pop("BELKINS_MOCK_UPDATE_VERSION", None)
         else:
             os.environ["BELKINS_MOCK_UPDATE_VERSION"] = orig_mock_env
+    # The test leaves the tree as it found it.
+    assert _checkout_files() == root_before, f"left in the checkout: {sorted(_checkout_files() ^ root_before)}"
 
 
 # ---------------------------------------------------------------------------

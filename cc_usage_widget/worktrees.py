@@ -41,6 +41,7 @@ import re
 import stat as stat_mod
 import struct
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -57,12 +58,56 @@ WORKTREE_MAKERS = ("claude_code", "codex", "app", "unknown")
 """Who made a worktree, from where it lives and never guessed (SPEC 14.3)."""
 
 TRASH_REFUSALS = ("gone", "changed", "not_a_worktree", "maker", "locked", "leased", "status_unreadable",
-                  "changes", "not_merged", "ignored_files", "nested", "in_use", "recent", "other_volume",
-                  "panel_blind", "tier_changed")
+                  "changes", "not_merged", "ignored_files", "nested", "in_use", "live_session", "recent",
+                  "other_volume", "panel_blind", "tier_changed")
 """Why a folder is not offered, or not moved. ``status_unreadable`` covers every read that could
 not be made in full (status, ancestry, the ignored list, whether HEAD is on a branch, a walk of
-the folder past its budget): a failed read means not offered (SPEC 14.4). ``tier_changed`` is
-the move's own (SPEC 15.4): the folder is now in another tier than the person agreed to."""
+the folder past its budget): a failed read means not offered (SPEC 14.4). ``live_session``: made
+in a live session of its repository less than :data:`LEASE_SECONDS` ago (SPEC 17.6).
+``tier_changed`` is the move's own (SPEC 15.4): the folder is now in another tier than the
+person agreed to."""
+
+LEASE_SECONDS = 86400.0
+"""SPEC 17.6: a worktree made after a live Claude Code session of its repository started is kept
+for this long after it was made, while that session lives. After it the other rules decide alone."""
+
+_SessionScan = tuple[dict[str, tuple[float | None, ...]], int, int]
+"""SPEC 17.6's sessions as one walk of the process table reads them: the starts by repository
+(folded common git folder), how many processes could not be read (a Claude Code process whose
+folder is unreadable among them), and how many Claude Code processes were seen at all (a scan
+that saw none while the session registry lists one is wrong about what lives)."""
+
+_Session = tuple[str, "float | None"]
+"""A live session as the session registry names it: its folder, and its start in epoch seconds
+(``None`` when the registry had none)."""
+
+
+def _sessions_of(items: Iterable[Any]) -> tuple[_Session, ...]:
+    """The live sessions a caller hands over: a ``(folder, start)`` pair (the fleet row's
+    ``cwd`` and ``started_at``), or a bare folder, which is a session of unknown start. A start
+    that is not a positive finite number (the row's ``0.0`` when the record had none) is unknown
+    too: unknown is never "after". Items with no folder are dropped."""
+    out: list[_Session] = []
+    for item in items:
+        if isinstance(item, str):
+            folder, start = item, None
+        elif isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[0], str):
+            folder, start = item[0], item[1]
+        else:
+            continue
+        if not folder:
+            continue
+        known = (isinstance(start, (int, float)) and not isinstance(start, bool)
+                 and start > 0 and start == start and start != float("inf"))
+        out.append((folder, float(start) if known else None))
+    return tuple(out)
+
+SESSION_SCAN_SECONDS = 5.0
+"""How long one walk of the process table for SPEC 17.6's sessions is shared among the verdicts
+of one slice, by the engine's monotonic clock; past it the next verdict walks the table again."""
+
+EVIDENCE_LIVE_SESSION = "made in a live session of this repository"
+"""The reason a folder kept by SPEC 17.6 gives, in the words every surface prints."""
 
 WORKTREE_TIERS = ("safe", "yours", "local", "work")
 """Which action may move a folder (SPEC 15.2); ``""`` means kept. Read from one fresh verdict,
@@ -101,6 +146,10 @@ top of :data:`CACHE_NAMES`. Left out on purpose, because they can be work or sec
 ``.astro`` alone kept 94, 81 and 76 clean worktrees from any offer."""
 REGENERABLE_SUFFIXES = (".egg-info",)
 HUSKY_GENERATED = (".husky", "_")
+
+ASIDE_PREFIX = ".ccd-trash"
+"""Folders an earlier tool moved aside (SPEC 18.2): ``.ccd-trash`` or ``.ccd-trash-<suffix>``,
+the shape :mod:`cc_usage_widget.capacity` already reads in a process's folder."""
 """Every entry under ``.husky/_/`` is husky's generated hook files (SPEC 15.3)."""
 
 GIT_TIMEOUT_SECONDS = 10.0
@@ -213,6 +262,12 @@ class Worktree:
     local_names: tuple[str, ...] = ()
     """At most three of them, last path part only. For one folder's sheet and ``why`` only:
     never a log line, a notification or JSON."""
+    created: float | None = None
+    """When ``git worktree add`` made it: the birth time of its own admin folder, in epoch
+    seconds, or ``None`` when that could not be read. The stamp a single folder's Move carries
+    (``worktrees_trash.trash``'s ``expect_created``): the token is a hash of the admin folder's
+    path, and git reuses that path for the next worktree of the same name, so the token alone
+    cannot tell the folder that was drawn from one made in its place since."""
 
 
 @dataclass(frozen=True)
@@ -221,6 +276,21 @@ class TrashedWorktree:
     repo: str
     name: str
     moved_at: float
+
+
+@dataclass(frozen=True)
+class Aside:
+    """Folders an earlier tool moved aside into ``.ccd-trash`` folders beside the repositories
+    (SPEC 18.2): how many, at least how many bytes they hold, and whether that figure is still
+    being walked. Never a name or a path: nothing offers to delete them, and none is drawn."""
+
+    count: int
+    size_min: int | None
+    """At least this many bytes, by the walk rules of 15.5; ``None`` while no walk has read a
+    figure (not reached yet, held, or the volume cannot say): unknown, never zero."""
+    partial: bool
+    """A walk is under way, has not started or is due again: the figure is a lower bound still
+    moving."""
 
 
 @dataclass(frozen=True)
@@ -249,6 +319,13 @@ class WorktreeSnapshot:
     what moved by matching them against :attr:`trashed`."""
     last_batch_tier: str = ""
     """The group of :attr:`last_batch`, under the same rule as :attr:`moving_tier`."""
+    aside: Aside | None = None
+    """What earlier tools moved aside into ``.ccd-trash`` folders (SPEC 18.2), or ``None`` when no
+    such folder was found or the read did not get there."""
+    counts_why: tuple[tuple[str, int], ...] = ()
+    """Why the rows that may not go are kept (SPEC 18.2): ``(code, count)`` pairs, the commonest
+    first, ties by code. A code is one of :data:`TRASH_REFUSALS`. Offered rows and rows not
+    judged yet are not counted. From the verdicts in hand: no extra read."""
 
 
 def repos_phrase(snapshot: Any) -> str:
@@ -646,6 +723,12 @@ class _SizeWalk:
     """Every entry lstat'd so far."""
     key: str = ""
     """The hashed key of the row it was started for (:meth:`WorktreeEngine._size_key`)."""
+    skip: frozenset[tuple[int, int]] = frozenset()
+    """``(st_dev, st_ino)`` of folders the walk does not enter: the registered worktrees inside a
+    ``.ccd-trash`` folder, which are rows of their own (SPEC 18.2)."""
+    unread: bool = False
+    """A folder's listing raised: what it holds was not measured. A ``.ccd-trash`` folder with
+    one is not measured at all (:meth:`WorktreeEngine._walk_aside`)."""
 
     def figure(self) -> int | None:
         """At least this many bytes, or ``None`` when files were seen and none could be read
@@ -670,7 +753,7 @@ def _size_step(walk: _SizeWalk, budget_entries: int, lstat: Lstat, deadline: flo
             try:
                 walk.entries = [entry.path for entry in os.scandir(folder)]
             except OSError:
-                pass
+                walk.unread = True
             continue
         path = walk.entries.pop()
         seen += 1
@@ -682,7 +765,8 @@ def _size_step(walk: _SizeWalk, budget_entries: int, lstat: Lstat, deadline: flo
         if st.st_dev != walk.dev:
             continue
         if stat_mod.S_ISDIR(st.st_mode):
-            walk.pending.append(path)
+            if (st.st_dev, st.st_ino) not in walk.skip:
+                walk.pending.append(path)
         elif stat_mod.S_ISREG(st.st_mode):
             walk.files += 1
             if st.st_nlink != 1:
@@ -751,6 +835,73 @@ class _SizeRecord:
     """``None`` when files were seen and none could be read (not APFS): unknown, never zero."""
     entries: int
     at: float
+
+
+@dataclass
+class _AsideFolder:
+    """One ``.ccd-trash`` folder found beside a repository (SPEC 18.2). Holds its path: never
+    published or logged. Read-only: nothing here moves, renames or deletes anything of it."""
+
+    path: str
+    key: tuple[int, int, int]
+    """``(st_dev, st_ino, st_mtime_ns)`` of the folder itself: a folder moved in or out changes
+    its time, so its size is walked again."""
+    count: int
+    skip: frozenset[tuple[int, int]] = frozenset()
+    """``(st_dev, st_ino)`` of the registered worktrees inside it: rows of their own, neither
+    counted nor sized here (SPEC 18.2)."""
+    walk: _SizeWalk | None = None
+    size: int | None = None
+    """The last finished walk's figure (``None``: not measured, never zero)."""
+    size_key: str | None = None
+    """The :attr:`mark` the finished figure was walked for; ``None`` when no walk has finished."""
+    entries: int = 0
+    """Entries the finished walk lstat'd."""
+    at: float = 0.0
+
+    @property
+    def mark(self) -> str:
+        """What a figure is good for: a hash of the folder's own ``(st_dev, st_ino,
+        st_mtime_ns)`` and the registered worktrees it leaves out. Never a name or a path, so
+        ``worktree_sizes.json`` may keep it; a figure whose mark no longer matches is walked
+        again (a folder moved in or out changes the time; a registration that comes or goes
+        changes what is left out)."""
+        return hashlib.sha256(repr((self.key, sorted(self.skip))).encode("ascii")).hexdigest()[:16]
+
+
+ASIDE_RECORD_PREFIX = "aside:"
+"""The key under which ``worktree_sizes.json``'s rows keep a ``.ccd-trash`` folder's finished
+figure, followed by its :attr:`_AsideFolder.mark`. A reader that knows only worktree tokens
+drops these rows (they are not a token)."""
+
+
+def _aside_count(path: str, name: str, skip: frozenset[tuple[int, int]] = frozenset()) -> int | None:
+    """How many folders one ``.ccd-trash`` folder stands for, or ``None`` when it cannot be
+    listed. One that holds ``.git`` is a moved worktree itself (the layout the earlier capacity
+    plugin read: ``.ccd-trash-<x>`` beside the worktrees); a plain ``.ccd-trash`` is a container
+    whose folders each count once, except a registered worktree (*skip*, by ``(st_dev,
+    st_ino)``), which is a row of its own; any other ``.ccd-trash-<x>`` is one folder. Links
+    inside are never followed and never counted."""
+    try:
+        with os.scandir(path) as listing:
+            inside = list(listing)
+    except OSError:
+        return None
+    if any(entry.name == ".git" for entry in inside):
+        return 1
+    if name != ASIDE_PREFIX:
+        return 1
+    count = 0
+    for entry in inside:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) not in skip:
+            count += 1
+    return count
 
 
 @dataclass(frozen=True)
@@ -857,6 +1008,9 @@ class WorktreeEngine:
         """Finished size walks, by token (SPEC 15.5); saved by the job."""
         self._trashed: dict[str, _Trashed] = {}
         self._session_dirs: tuple[str, ...] = ()
+        self._sessions: tuple[_Session, ...] = ()
+        """The session registry's live sessions with their starts (SPEC 17.6's second source);
+        :attr:`_session_dirs` is their folders, for rules 8 and discovery."""
         self._process_dirs: tuple[str, ...] = ()
         self._in_use: dict[str, str] = {}
         self._folded: list[tuple[str, str]] = []
@@ -872,24 +1026,39 @@ class WorktreeEngine:
         self._queue: list[str] = []
         self._strikes: set[str] = set()
         self._discovered = False
+        self._session_share: tuple[int, list[tuple[float, _SessionScan | None]]] | None = None
+        """While a slice judges its rows: the judging thread and the one shared walk of the
+        process table for SPEC 17.6 (empty until the first verdict walks it, with the monotonic
+        time it was taken). ``None`` outside a slice: then every verdict walks afresh."""
+        self._aside: dict[str, _AsideFolder] = {}
+        """The ``.ccd-trash`` folders found at the last discovery, by real path (SPEC 18.2)."""
+        self._created: dict[str, float | None] = {}
+        """Each worktree's creation time (:attr:`Worktree.created`), read once per discovery: the
+        token's mapping moves only at a discovery, and a folder made in its place between two is
+        told apart by the move, which reads the time again (:meth:`created_of`)."""
+        self._aside_saved: dict[str, tuple[int | None, int, float]] = {}
+        """Finished ``.ccd-trash`` figures from ``worktree_sizes.json``, by their mark: ``(bytes,
+        entries, at)``. A folder found with that mark takes its figure instead of a new walk."""
 
     # -- discovery ---------------------------------------------------------
 
     def discover(
         self,
-        session_dirs: Iterable[str | None],
+        session_dirs: Iterable[Any],
         process_dirs: Iterable[str | None],
         *,
         app_listed: Iterable[str] = (),
         app_leased: Iterable[str] = (),
     ) -> None:
         """Find every repository the sources lead to and enumerate its worktrees from git's
-        files. *session_dirs* are live sessions' folders, *process_dirs* every process's
+        files. *session_dirs* are live sessions: ``(folder, start)`` pairs from the session
+        registry, or bare folders of unknown start (see :func:`_sessions_of`); *process_dirs* every process's
         folder; *app_listed* and *app_leased* are worktree folders a caller knows the desktop
         app lists and keeps, added to what the engine's own registry reader returns now. State
         that belongs to a worktree no longer registered is dropped here, so the engine's memory
         follows what exists."""
-        sessions = tuple(d for d in session_dirs if isinstance(d, str) and d)
+        self._sessions = _sessions_of(session_dirs)
+        sessions = tuple(folder for folder, _start in self._sessions)
         processes = tuple(d for d in process_dirs if isinstance(d, str) and d)
         self._session_dirs, self._process_dirs = sessions, processes
         notes: list[str] = []
@@ -950,6 +1119,7 @@ class WorktreeEngine:
                 entries[token] = _Entry(token, admin, path, real_common, repo, os.path.basename(path) or "?")
         self._entries = entries
         self._folded = sorted((_fold(entry.path), token) for token, entry in entries.items())
+        self._created = {token: self._created_at(entry) for token, entry in entries.items()}
         self._commons = {c: c for c in commons}
         self._defaults = {c: self._default_tip(c) for c in commons}
         live = set(entries)
@@ -966,16 +1136,19 @@ class WorktreeEngine:
                       if not os.path.lexists(rec.landed) or not os.path.isdir(rec.entry.admin)]:
             del self._trashed[token]
         self._in_use = self._in_use_map(entries)
+        self._find_aside(commons.values(), entries.values())
         self._sources = tuple(sources)
         self._notes = tuple(notes)
         self._queue = sorted(entries)
         self._discovered = True
 
-    def set_session_dirs(self, dirs: Iterable[str | None]) -> None:
-        """Replace the live sessions' folders that rule 8 reads at the judge. Discovery runs
-        every 10 minutes, the worker learns the sessions on every pass: without this a session
-        that opened in a folder since the last discovery would not keep it at the click."""
-        self._session_dirs = tuple(d for d in dirs if isinstance(d, str) and d)
+    def set_session_dirs(self, dirs: Iterable[Any]) -> None:
+        """Replace the live sessions that rule 8 and SPEC 17.6 read at the judge: ``(folder,
+        start)`` pairs or bare folders, as :meth:`discover` takes them. Discovery runs every 10
+        minutes, the worker learns the sessions on every pass: without this a session that
+        opened in a folder since the last discovery would not keep it at the click."""
+        self._sessions = _sessions_of(dirs)
+        self._session_dirs = tuple(folder for folder, _start in self._sessions)
 
     def _registry_now(self) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
         """The desktop app's registry, read now; ``None`` when it could not be read or the
@@ -1053,6 +1226,157 @@ class WorktreeEngine:
                         break
                     current = parent
         return used
+
+    def _find_aside(self, commons: Iterable[str], entries: Iterable[_Entry]) -> None:
+        """Find the ``.ccd-trash`` folders beside the repositories this discovery holds (SPEC
+        18.2): listed in each main checkout, its ``.claude/worktrees`` and ``.worktrees``, and
+        the folder each registered worktree sits in. No new search of the disk: one listing of
+        each of those known folders. A ``.ccd-trash`` that is a link is not one (never followed
+        out of its place); two names for one folder count once. A folder whose key did not move
+        keeps its walk and its figure.
+
+        A folder under ``.ccd-trash`` that git still registers as a worktree (an earlier tool
+        used ``git worktree move``) is an ordinary worktree: a row, judged and named as every
+        row is. It is not in this line as well: a ``.ccd-trash-<x>`` that is one is left out,
+        and a container neither counts nor sizes one inside it."""
+        registered = frozenset(place for place, _token in self._folded)
+        places: dict[str, None] = {}
+        for common in commons:
+            main = _main_checkout(common)
+            if main:
+                for place in (main, os.path.join(main, ".claude", "worktrees"), os.path.join(main, ".worktrees")):
+                    places.setdefault(place, None)
+        for entry in entries:
+            places.setdefault(os.path.dirname(entry.path), None)
+        found: dict[str, _AsideFolder] = {}
+        seen: set[tuple[int, int]] = set()
+        old = {(f.key[0], f.key[1]): f for f in self._aside.values()}
+        for place in places:
+            try:
+                with os.scandir(place) as listing:
+                    names = [e for e in listing if e.name.startswith(ASIDE_PREFIX)]
+            except OSError:
+                continue
+            for item in names:
+                try:
+                    if not item.is_dir(follow_symlinks=False):
+                        continue
+                    st = self._lstat(item.path)
+                except OSError:
+                    continue
+                if not stat_mod.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) in seen:
+                    continue
+                seen.add((st.st_dev, st.st_ino))
+                folded = _fold(item.path)
+                if folded in registered:
+                    continue  # a registered worktree: a row, not something moved aside
+                skip = self._idents([self._entries[token].path for spot, token in self._folded
+                                     if _inside(spot, folded)])
+                count = _aside_count(item.path, item.name, skip)
+                if count is None:
+                    continue  # the read did not get there: not in the line, never a guess
+                key = (st.st_dev, st.st_ino, st.st_mtime_ns)
+                folder = old.get((st.st_dev, st.st_ino))
+                if folder is None:
+                    folder = _AsideFolder(item.path, key, count, skip)
+                else:
+                    folder.path, folder.key, folder.count, folder.skip = item.path, key, count, skip
+                self._adopt_saved_aside(folder)
+                found[item.path] = folder
+        self._aside = found
+
+    def _idents(self, places: Iterable[str]) -> frozenset[tuple[int, int]]:
+        """``(st_dev, st_ino)`` of the registered worktree folders at *places* (as git records
+        them, never case-folded: on a case-sensitive volume a folded path is another one) that stand as
+        folders (a dangling registration has nothing there to leave out). Read only for the few
+        inside a ``.ccd-trash`` folder, so discovery reads no more of the disk otherwise."""
+        found: set[tuple[int, int]] = set()
+        for place in places:
+            try:
+                st = self._lstat(place)
+            except OSError:
+                continue
+            if stat_mod.S_ISDIR(st.st_mode):
+                found.add((st.st_dev, st.st_ino))
+        return frozenset(found)
+
+    def _adopt_saved_aside(self, folder: _AsideFolder) -> None:
+        """Give *folder* the figure ``worktree_sizes.json`` kept for its mark, unless a walk of
+        this engine already finished for that mark (its own figure stands)."""
+        mark = folder.mark
+        if folder.size_key == mark:
+            return
+        saved = self._aside_saved.get(mark)
+        if saved is not None:
+            folder.size, folder.entries, folder.at = saved
+            folder.size_key = mark
+
+    def _aside_due(self, folder: _AsideFolder, now: float) -> bool:
+        return folder.size_key != folder.mark or not 0.0 <= now - folder.at < SIZE_RECHECK_SECONDS
+
+    def _aside_now(self, now: float) -> Aside | None:
+        """What :attr:`WorktreeSnapshot.aside` holds now: the count found at discovery and the
+        figures the size walk has read. ``None`` when no ``.ccd-trash`` folder was found; one
+        that could not be listed is not in the line (the read did not get there).
+
+        A folder whose contents could not be read (a listing that raised, or a finished walk
+        that gave no figure) is not measured: it stays in the count, adds nothing to the figure
+        and makes the line partial, so it reads "at least" and never "0 MB" for it. With no
+        folder measured the figure is ``None``."""
+        if not self._aside:
+            return None
+        figures: list[int] = []
+        partial = False
+        for folder in self._aside.values():
+            walk = folder.walk
+            if walk is not None and walk.key == folder.mark:
+                # A walk that has read no file yet has no figure: "at least 0 B" would be a guess.
+                figure = walk.figure() if walk.files and not walk.unread and _getattrlist() else None
+                if figure is None and folder.size_key is not None:
+                    figure = folder.size  # the last finished walk's, until this one reads more
+                partial = True
+            elif folder.size_key is not None:
+                figure = folder.size
+                partial = partial or figure is None or self._aside_due(folder, now)
+            else:
+                figure = None
+                partial = True
+            if figure is not None:
+                figures.append(figure)
+        size = sum(figures) if figures else None
+        return Aside(sum(f.count for f in self._aside.values()), size, partial)
+
+    def _walk_aside(self, deadline: float, entries_left: int, now: float) -> tuple[int, int]:
+        """Walk the ``.ccd-trash`` folders that are due, by the rules of 15.5, inside what is left
+        of :meth:`walk_sizes`'s budget. Returns ``(still due, entries left)``. A folder that is
+        gone or is no longer a folder (a link put in its place) is walked no more."""
+        due = [(place, f) for place, f in self._aside.items() if self._aside_due(f, now)]
+        finished = 0
+        for place, folder in due:
+            if self._monotonic() >= deadline or entries_left <= 0:
+                break
+            mark = folder.mark
+            walk = folder.walk
+            if walk is None or walk.key != mark:
+                try:
+                    st = self._lstat(folder.path)
+                except OSError:
+                    st = None
+                if st is None or not stat_mod.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != folder.key[:2]:
+                    del self._aside[place]  # gone, or something else stands there: out of the line
+                    finished += 1
+                    continue
+                walk = _SizeWalk([folder.path], st.st_dev, key=mark, skip=folder.skip)
+                folder.walk = walk
+            before = walk.looked
+            _size_step(walk, entries_left, self._lstat, deadline, self._monotonic)
+            entries_left -= walk.looked - before
+            if walk.done:
+                # A listing that raised left contents unmeasured: no figure, never a zero for them.
+                folder.size = walk.figure() if not walk.unread and _getattrlist() else None
+                folder.size_key, folder.entries, folder.at, folder.walk = mark, walk.looked, now, None
+                finished += 1
+        return len(due) - finished, entries_left
 
     def _git(self, args: Sequence[str], cwd: str, timeout: float | None = None) -> tuple[int, str] | None:
         limit = self._git_timeout if timeout is None else max(0.0, min(self._git_timeout, timeout))
@@ -1169,7 +1493,8 @@ class WorktreeEngine:
 
     def _state_of(self, entry: _Entry, reading: _Reading | None, now: float) -> Worktree:
         maker = self._maker(entry)
-        base = dict(token=entry.token, repo=entry.repo, name=entry.name, maker=maker)
+        base = dict(token=entry.token, repo=entry.repo, name=entry.name, maker=maker,
+                    created=self._created.get(entry.token))
         if entry.token in self._in_use:
             return Worktree(state="in_use", evidence=self._in_use[entry.token], **base)
         if _fold(entry.path) in self._app_leased:
@@ -1303,7 +1628,8 @@ class WorktreeEngine:
         return WorktreeSnapshot(
             read_at=now, ok=True, repos=len(self._commons), sources=self._sources, items=tuple(items),
             trashed=trashed, partial=bool(unread) or bool(unjudged) or not complete, notes=tuple(notes),
-            repos_holding=len(holding), sizes_left=sizes_left,
+            repos_holding=len(holding), sizes_left=sizes_left, aside=self._aside_now(now),
+            counts_why=_counts_why(items),
         )
 
     # -- verdicts for every row that could have a tier (SPEC 15.2) ----------------
@@ -1339,17 +1665,24 @@ class WorktreeEngine:
                 aged.append((offer.at, token))
         unjudged = 0
         forced = False
-        for _group, token in sorted(missing):
-            timely = self._monotonic() < deadline
-            if timely or not forced:
-                forced = forced or not timely
+        # SPEC 17.6's sessions are read once for the slice's verdicts, not once per row (about
+        # 800 processes walked for each); the shared answer ends with the loop, an exception
+        # included, so a judge outside a slice (the move) always reads the table afresh.
+        self._session_share = (threading.get_ident(), [])
+        try:
+            for _group, token in sorted(missing):
+                timely = self._monotonic() < deadline
+                if timely or not forced:
+                    forced = forced or not timely
+                    rows[token] = _with_verdict(rows[token], self._judge_and_keep(token, keys[token]))
+                else:
+                    unjudged += 1
+            for _at, token in sorted(aged):
+                if self._monotonic() >= deadline:
+                    break
                 rows[token] = _with_verdict(rows[token], self._judge_and_keep(token, keys[token]))
-            else:
-                unjudged += 1
-        for _at, token in sorted(aged):
-            if self._monotonic() >= deadline:
-                break
-            rows[token] = _with_verdict(rows[token], self._judge_and_keep(token, keys[token]))
+        finally:
+            self._session_share = None
         return unjudged
 
     def _judge_and_keep(self, token: str, key: tuple[Any, ...]) -> WorktreeVerdict:
@@ -1399,7 +1732,8 @@ class WorktreeEngine:
                    tokens: Iterable[str] | None = None) -> int:
         """Walk sizes for *budget_seconds* at most, in the order of :meth:`_size_queue`, and
         return how many rows are still due (of *tokens* alone when given: the command line
-        sizes only the group it is about to move). A walk resumes where it stopped; one whose
+        sizes only the group it is about to move). Without *tokens*, the ``.ccd-trash`` folders
+        of SPEC 18.2 are walked after every row, inside the same budget, and count as due too. A walk resumes where it stopped; one whose
         row's key moved starts again. The job paces the calls (at most 2 s in any 10 s, none
         while the Mac's answer for memory is no); this only keeps inside the budget it is given
         and the per-call entry cap.
@@ -1439,11 +1773,23 @@ class WorktreeEngine:
             _size_step(walk, entries_left, self._lstat, deadline, self._monotonic)
             entries_left -= walk.looked - before
             if walk.done:
-                figure = walk.figure() if _getattrlist() else None
+                # A listing that raised left part of the folder unmeasured: the row's size is
+                # unknown, never a part drawn as the whole and never zero (the moved-aside
+                # line's rule, 18.2). Its group then totals as a floor.
+                figure = walk.figure() if not walk.unread and _getattrlist() else None
                 self._size_done[token] = _SizeRecord(key, figure, walk.looked, now)
                 del self._sizes[token]
                 finished += 1
-        return len(queue) - finished
+        left = len(queue) - finished
+        if only is None:
+            # The .ccd-trash folders (SPEC 18.2) after every row, inside the same budget and entry
+            # cap: the job never calls this while the Mac's answer for memory is no, so neither
+            # is walked during the hold. Not when only some rows were asked for.
+            if left == 0:
+                left, _entries = self._walk_aside(deadline, entries_left, now)
+            else:
+                left += sum(1 for folder in self._aside.values() if self._aside_due(folder, now))
+        return left
 
     def _apply_sizes(self, rows: dict[str, Worktree], now: float) -> int:
         """Put the size each row has on it and return how many are due. A finished walk for the
@@ -1473,14 +1819,25 @@ class WorktreeEngine:
 
     def export_sizes(self) -> dict[str, dict[str, Any]]:
         """The finished walks, for ``worktree_sizes.json``: per token its hashed key, bytes,
-        entries and when. No path, no name, no branch."""
-        return {token: {"key": rec.key, "bytes": rec.bytes, "entries": rec.entries, "at": rec.at}
+        entries and when. No path, no name, no branch. The ``.ccd-trash`` folders' finished
+        figures ride along (SPEC 18.2), one row each under :data:`ASIDE_RECORD_PREFIX` and its
+        mark, in the same shape: a panel restart does not walk them all again."""
+        rows = {token: {"key": rec.key, "bytes": rec.bytes, "entries": rec.entries, "at": rec.at}
                 for token, rec in sorted(self._size_done.items())}
+        for folder in sorted(self._aside.values(), key=lambda f: f.mark):
+            mark = folder.mark
+            if folder.size_key == mark:
+                rows[ASIDE_RECORD_PREFIX + mark] = {"key": mark, "bytes": folder.size, "entries": folder.entries,
+                                                    "at": folder.at}
+        return rows
 
     def import_sizes(self, rows: Any) -> int:
         """Adopt what :meth:`export_sizes` gave, from the file of an earlier run. A row that is
-        not one (a wrong type, a token or key of another shape, a negative figure) is dropped;
-        a token this engine already measured keeps its own. Returns how many were adopted.
+        not one (a wrong type, a token or key of another shape, a negative figure, an ``aside:``
+        row whose key is not the mark in its name) is dropped; a token this engine already
+        measured keeps its own, and so does a ``.ccd-trash`` folder whose walk finished here for
+        its mark. An ``aside:`` figure is given to the folder with that mark when discovery finds
+        it, never to another. Returns how many were adopted.
         Never raises: a broken file is a size not read yet."""
         adopted = 0
         try:
@@ -1489,9 +1846,12 @@ class WorktreeEngine:
             return 0
         for token, row in pairs:
             try:
-                if not (isinstance(token, str) and TOKEN_RE.fullmatch(token) and isinstance(row, Mapping)):
+                aside = isinstance(token, str) and token.startswith(ASIDE_RECORD_PREFIX)
+                if not (isinstance(token, str) and (aside or TOKEN_RE.fullmatch(token)) and isinstance(row, Mapping)):
                     continue
                 key, size, entries, at = row.get("key"), row.get("bytes"), row.get("entries"), row.get("at")
+                if aside and key != token[len(ASIDE_RECORD_PREFIX):]:
+                    continue  # a mark that is not its own row's: not one
                 if not (isinstance(key, str) and _SIZE_KEY_RE.fullmatch(key)):
                     continue
                 if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 0):
@@ -1500,6 +1860,14 @@ class WorktreeEngine:
                     continue
                 if isinstance(at, bool) or not isinstance(at, (int, float)) or not at == at or at in (
                         float("inf"), float("-inf")):
+                    continue
+                if aside:
+                    if key in self._aside_saved:
+                        continue
+                    self._aside_saved[key] = (size, entries, float(at))
+                    for folder in self._aside.values():
+                        self._adopt_saved_aside(folder)
+                    adopted += 1
                     continue
                 if token in self._size_done:
                     continue
@@ -1619,9 +1987,15 @@ class WorktreeEngine:
         panel_blind = dirs is None
         if dirs is not None:
             checks["no_process"] = not any(_inside(_fold(d), mine) for d in (*dirs, *self._session_dirs))
+        # SPEC 17.6, read here with rule 8 and again at every move (the move judges afresh): an
+        # agent of a running session makes a worktree with no lock and works in it with no process
+        # of its own inside, so quiet, clean and merged is no proof the session is done with it.
+        lease = not panel_blind and self._made_in_live_session(entry)
 
         tier, kept = _tier_of(checks, on_branch=on_branch, ignored_read=ignored_read, local_count=len(local),
                               locked=locked)
+        if lease and tier:
+            tier, kept = "", "live_session"  # it could have gone: the lease is why it stays
         refusal = ""
         if panel_blind:
             refusal = "panel_blind"
@@ -1668,6 +2042,122 @@ class WorktreeEngine:
             if tag == "S" or tag.islower():
                 return True
         return False
+
+    def _made_in_live_session(self, entry: _Entry) -> bool:
+        """SPEC 17.6: whether *entry* was made after a live Claude Code session of the same
+        repository (its main checkout or any of its worktrees) started, less than
+        :data:`LEASE_SECONDS` ago.
+
+        The worktree's creation time is the birth time of its own admin folder under the
+        repository's git folder (``<common>/worktrees/<id>``), which ``git worktree add`` makes
+        and nothing later replaces. Sessions come from two sources, and either one keeps the
+        folder (one source can miss a session the other sees: a session sits in the main
+        checkout with no process inside the worktree, and its process can be unreadable):
+
+        * the session registry, handed in by the caller (:meth:`set_session_dirs`): a session
+          whose folder lies in the repository, with the registry's start (unknown when it has
+          none, or when only a bare folder was handed in);
+        * the process table, read now: a Claude Code process whose folder lies in the
+          repository, with the process's own start from the kernel.
+
+        A time that cannot be read keeps the folder: a creation time unread while such a session
+        lives, or a session whose start is unread. A session whose repository cannot be known
+        keeps every folder: a process that cannot be read (a Claude Code process whose folder is
+        unreadable among them), and a process walk that fails, or sees no Claude Code process at
+        all while the registry lists a live session (then the walk is what is wrong)."""
+        scan = self._live_sessions()
+        mine = _fold(entry.common)
+        memo: dict[str, str | None] = {}
+        starts: list[float | None] = []
+        for folder, start in self._sessions:
+            common = self._walk_up(folder, memo)
+            if common is not None and _fold(common) == mine:
+                starts.append(start)
+        if scan is None:
+            starts.append(None)  # a walk that failed: a session of unknown repository and start
+        else:
+            by_repo, unreadable, seen = scan
+            starts.extend(by_repo.get(mine, ()))
+            # One unreadable process is a session of unknown start for every folder: it could be
+            # any repository's. So is a walk that saw no session while the registry lists one.
+            starts.extend([None] * unreadable)
+            if seen == 0 and self._sessions:
+                starts.append(None)
+        if not starts:
+            return False
+        created = self._created_at(entry)
+        if created is None:
+            return True
+        if self._clock() - created >= LEASE_SECONDS:
+            return False
+        return any(start is None or start <= created for start in starts)
+
+    def _live_sessions(self) -> _SessionScan | None:
+        """:meth:`_scan_live_sessions`, shared among one slice's verdicts on the slice's own
+        thread while it is less than :data:`SESSION_SCAN_SECONDS` old by the monotonic clock;
+        a fresh walk everywhere else (a judge outside a slice, another thread)."""
+        share = self._session_share
+        if share is None or share[0] != threading.get_ident():
+            return self._scan_live_sessions()
+        held = share[1]
+        now = self._monotonic()
+        if held and 0.0 <= now - held[0][0] < SESSION_SCAN_SECONDS:
+            return held[0][1]
+        scan = self._scan_live_sessions()
+        held[:] = [(now, scan)]
+        return scan
+
+    def _scan_live_sessions(self) -> _SessionScan | None:
+        """One walk of the process table: for each repository (its common git folder, folded)
+        the starts of the live Claude Code sessions whose folder lies in it (``None`` for a
+        start that cannot be read), how many processes could not be read (a Claude Code process
+        whose folder cannot be read is one: its repository is unknown), and how many Claude Code
+        processes were seen. ``None`` when there is no table or it cannot be listed."""
+        table = self._table
+        if table is None:
+            return None
+        try:
+            pids = tuple(table.pids())
+        except Exception:  # noqa: BLE001 - a table that fails is a panel that cannot see (rule 8)
+            return None
+        from .capacity import is_claude_code
+
+        by_repo: dict[str, list[float | None]] = {}
+        unreadable = 0
+        seen = 0
+        memo: dict[str, str | None] = {}
+        for pid in pids:
+            try:
+                path = table.path(pid) or ""
+                if not is_claude_code(table.argv(pid), path):
+                    continue
+                seen += 1
+                folder = table.cwd(pid)
+                if not folder:
+                    unreadable += 1  # a session whose folder is unread: any repository's
+                    continue
+                common = self._walk_up(folder, memo)
+                if common is None:
+                    continue
+                repo = _fold(common)  # a match keeps: folded
+            except Exception:  # noqa: BLE001 - one unreadable process: its start is unknown
+                unreadable += 1
+                continue
+            try:
+                info = table.info(pid)
+            except Exception:  # noqa: BLE001 - a session of this repository whose start is unread
+                info = None
+            start_us = getattr(info, "start_us", None)
+            by_repo.setdefault(repo, []).append(start_us / 1e6 if type(start_us) is int and start_us > 0 else None)
+        return {repo: tuple(starts) for repo, starts in by_repo.items()}, unreadable, seen
+
+    def _created_at(self, entry: _Entry) -> float | None:
+        """When ``git worktree add`` made *entry*: its admin folder's birth time, or ``None``."""
+        try:
+            born = getattr(self._lstat(entry.admin), "st_birthtime", None)
+        except OSError:
+            return None
+        return float(born) if isinstance(born, (int, float)) and not isinstance(born, bool) and born > 0 else None
 
     def _process_dirs_now(self) -> list[str] | None:
         """Every readable process folder, read now; ``None`` when the panel cannot see: it
@@ -1762,6 +2252,13 @@ class WorktreeEngine:
         """The folder of a known worktree. For the worker that moves it; never shown or logged."""
         entry = self._entries.get(str(token or ""))
         return entry.path if entry is not None else None
+
+    def created_of(self, token: str) -> float | None:
+        """When the worktree now registered under *token* was made (:attr:`Worktree.created`,
+        read now), or ``None`` for an unknown token or a time that cannot be read. The move
+        compares it with the stamp of the row that was drawn."""
+        entry = self._entries.get(str(token or ""))
+        return self._created_at(entry) if entry is not None else None
 
     def reveal_path_of(self, token: str) -> str | None:
         """The folder to show in Finder: only while it is where git has it. One this panel moved
@@ -1893,6 +2390,27 @@ def _verdict(token: str, entry: _Entry | None, checks: Mapping[str, bool | None]
         local_count=int(local_count),
         local_names=tuple(local_names),
     )
+
+
+_STATE_REASONS = {"in_use": "in_use", "leased": "leased", "locked": "locked", "recent": "recent",
+                  "gone": "gone", "unknown": "status_unreadable"}
+"""The reason a row that is never judged (its state keeps it, SPEC 14.3) may not go, as a code of
+:data:`TRASH_REFUSALS`, so a surface words every reason with one table."""
+
+
+def _counts_why(items: Iterable[Worktree]) -> tuple[tuple[str, int], ...]:
+    """:attr:`WorktreeSnapshot.counts_why`: for every row that may not go, its reason (the
+    verdict's refusal, or for a row its state keeps, that state's code), counted; the commonest
+    first, ties by code. An offered row is not counted, nor one whose verdict is not in yet (it
+    has no reason, only a wait)."""
+    counts: dict[str, int] = {}
+    for item in items:
+        if item.offered:
+            continue
+        code = item.refusal or _STATE_REASONS.get(item.state, "")
+        if code:
+            counts[code] = counts.get(code, 0) + 1
+    return tuple(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])))
 
 
 def _replace(item: Worktree, **changes: Any) -> Worktree:

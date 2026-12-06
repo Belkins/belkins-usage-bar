@@ -439,6 +439,10 @@ class AntigravityLocalActivity:
     model_provider: str = ""
     use_g1_credits: bool | None = None
     plugin_count: int = 0
+    conversations_read: bool = False
+    """Whether the conversation database was read this pass. ``False`` when it was missing or
+    could not be read: the four counts above are then zeros that were NOT read, and a surface
+    draws them as unknown (SPEC-CAPACITY 17.2: a zero is drawn only when it was read)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1341,6 +1345,7 @@ def snapshot_to_dict(snap: AntigravitySnapshot) -> dict[str, Any]:
             "model_provider": _sanitize_text(snap.activity.model_provider, max_len=32),
             "use_g1_credits": snap.activity.use_g1_credits,
             "plugin_count": int(snap.activity.plugin_count),
+            "conversations_read": bool(snap.activity.conversations_read),
         },
         "quota_buckets": [
             {
@@ -1425,6 +1430,8 @@ def snapshot_from_dict(d: Any) -> AntigravitySnapshot | None:
                 model_provider=_sanitize_text(raw_act.get("model_provider"), max_len=32),
                 use_g1_credits=bool(raw_g1) if isinstance(raw_g1, bool) else None,
                 plugin_count=max(0, _safe_int(raw_act.get("plugin_count")) or 0),
+                # An older snapshot never said: its counts were not known to be read.
+                conversations_read=raw_act.get("conversations_read") is True,
             )
         else:
             activity = AntigravityLocalActivity()
@@ -1829,15 +1836,26 @@ def _read_conversation_aggregates(
     *,
     now: float,
 ) -> tuple[int, int, int, int]:
+    """The four counts of :func:`_read_conversation_counts`, zeros when it read nothing."""
+    counts = _read_conversation_counts(db_path, now=now)
+    return (0, 0, 0, 0) if counts is None else counts
+
+
+def _read_conversation_counts(
+    db_path: Path,
+    *,
+    now: float,
+) -> tuple[int, int, int, int] | None:
     """Run strictly read-only aggregate ``COUNT(*)`` queries on
-    ``conversation_summaries.db``.
+    ``conversation_summaries.db``: ``(total, running, active_24h, active_7d)``, or ``None``
+    when the database is missing or could not be read (never zeros: a zero is a count read).
 
     Never selects ``title``, ``preview``, ``workspace_uris``, ``raw_summary``,
     or FTS content tables.
     """
     p = Path(db_path).expanduser()
     if not p.is_file():
-        return 0, 0, 0, 0
+        return None
     uri = f"file:{urllib.parse.quote(str(p))}?mode=ro"
     con: sqlite3.Connection | None = None
     try:
@@ -1873,7 +1891,7 @@ def _read_conversation_aggregates(
         )
         return max(0, total), max(0, running), max(0, active_24h), max(0, active_7d)
     except (sqlite3.Error, OSError, ValueError):
-        return 0, 0, 0, 0
+        return None
     finally:
         if con is not None:
             try:
@@ -2040,10 +2058,11 @@ def collect_antigravity_snapshot(
     cli_model, model_provider, use_g1 = _read_cli_settings(
         DEFAULT_CLI_SETTINGS_PATH if cli_settings_path is None else cli_settings_path
     )
-    total_c, running_c, active_24h, active_7d = _read_conversation_aggregates(
+    counts = _read_conversation_counts(
         DEFAULT_SUMMARIES_DB_PATH if summaries_db_path is None else summaries_db_path,
         now=moment,
     )
+    total_c, running_c, active_24h, active_7d = (0, 0, 0, 0) if counts is None else counts
 
     # 2. Optional documented `statusLine` JSON bridge.
     sl_path = Path(ANTIGRAVITY_STATUSLINE_PATH if statusline_path is None else statusline_path).expanduser()
@@ -2139,6 +2158,7 @@ def collect_antigravity_snapshot(
         model_provider=model_provider,
         use_g1_credits=use_g1,
         plugin_count=plugin_count,
+        conversations_read=counts is not None,
     )
 
     return AntigravitySnapshot(

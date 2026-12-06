@@ -360,6 +360,51 @@ def test_every_layout_shows_the_section_and_its_key_figures() -> None:
             assert fig in tip, (fig, tip)
 
 
+def test_the_native_machine_rows_say_the_swap_growth_and_the_compressor_once() -> None:
+    """The swap's growth over ten minutes and the compressor's size (SPEC-CAPACITY 18.1) come
+    from the one shared view. A second copy in the native menus drew the growth twice on the
+    Swap line and two Compressor lines; a Mac with neither figure read draws neither."""
+    grown = _snapshot(_cap(machine=_machine(swap_growth_10min=2 * GIB, compressor_occupied=3 * GIB // 2,
+                                            compressor_stored=4 * GIB)))
+    calm = _snapshot(_cap(machine=_machine(swap_growth_10min=0, compressor_occupied=0, compressor_stored=0)))
+    with _app() as app:
+        for detail in (False, True):
+            titles = _titles(app._capacity_items(grown, detail=detail))
+            text = " ".join(" ".join(t.split()) for t in titles)
+            assert len([t for t in titles if t.strip().startswith("Swap")]) == 1, (detail, titles)
+            assert len([t for t in titles if t.strip().startswith("Compressor")]) == 1, (detail, titles)
+            # A native title holds about 270 pt: the longer Swap line continues on a second
+            # line, whole. Its tail cut read ``2.0 GB in use of 3.0 GB · 2.0 GB…``.
+            assert text.count("2.0 GB in use of 3.0 GB") == 1 and text.count("2.0 GB more in 10 min") == 1, text
+            assert text.count("1.5 GB of RAM holding 4.0 GB") == 1, text
+            start = next(i for i, t in enumerate(titles) if t.strip().startswith("Memory"))
+            end = next(i for i, t in enumerate(titles) if t.strip().startswith("Pressure"))
+            assert not [t for t in titles[start:end + 1] if t.endswith("…")], titles[start:end + 1]
+            quiet = _titles(app._capacity_items(calm, detail=detail))
+            assert not [t for t in quiet if "more in 10 min" in t or t.strip().startswith("Compressor")], quiet
+            assert len([t for t in quiet if t.strip().startswith("Swap")]) == 1, quiet
+        # Figures as a loaded Mac has them: each row breaks where its words allow, the label
+        # whole (never ``Compre…``) and never a number on one line with its unit on the next.
+        big = _snapshot(_cap(machine=_machine(swap_used=11 * GIB + GIB // 5, swap_total=12 * GIB,
+                                              swap_growth_10min=int(1.4 * GIB),
+                                              compressor_occupied=int(11.5 * GIB), compressor_stored=34 * GIB)))
+        wide = [" ".join(t.split()) for t in _titles(app._capacity_items(big, detail=True))]
+        i = wide.index("Swap 11.2 GB in use of 12.0 GB")
+        assert wide[i + 1] == "1.4 GB more in 10 min", wide[i:i + 2]
+        j = next(k for k, t in enumerate(wide) if t.startswith("Compressor"))
+        assert wide[j:j + 2] == ["Compressor 11.5 GB of RAM holding", "34.0 GB"], wide[j:j + 2]
+        # SPEC-CAPACITY 19.5 as joined: three loads on 18 cores break after the separator, whole;
+        # the kinds of core are in the tooltip in the Mac's own names, never a word of ours.
+        loaded = _snapshot(_cap(machine=_machine(load1=6.1, load5=7.0, load15=8.0, ncpu=18,
+                                                 core_kinds=(("Super", 6), ("Performance", 12)))))
+        cpu_items = [it for it in app._capacity_items(loaded, detail=True)
+                     if "load 6.1" in str(it._menuitem.toolTip() or "")]
+        cpu = [" ".join(t.split()) for t in _titles(cpu_items)]
+        assert cpu == ["CPU 42% busy", "load 6.1 / 7.0 / 8.0 on 18 cores"], cpu
+        tip = str(cpu_items[0]._menuitem.toolTip())
+        assert "6 Super and 12 Performance cores" in tip and "efficiency" not in tip.lower(), tip
+
+
 def test_sections_keep_the_spec_order() -> None:
     """SPEC 3.1: headline, machine, sessions, tools, other apps, runaways, the
     panel. A reader scans top-down from "how full" to "who"."""

@@ -155,6 +155,22 @@ class SessionRow:
     :attr:`latched_credits` reports was written: the stop record's own
     ``timestamp`` (epoch seconds), ``None`` when it has none or no flag is set.
     Never the status stamp, which moves for other reasons (SPEC-CAPACITY 13.10)."""
+    context_tokens: int | None = None
+    """How much context the session carries now: the input, cache-read and
+    cache-creation tokens of the latest good main-thread assistant reply in the
+    transcript bytes this pass already read (no read of its own). ``None`` when
+    no such reply was read, never ``0`` for "not read". A switch of the default
+    login makes a follower write all of it to a cold cache again, so the
+    Thinking Guard holds longer for a warm one (SPEC-CAPACITY 17.8)."""
+    parent_session_id: str = ""
+    """The whole id of the session this one was copied from ("copy to ... and continue"):
+    the ``forkedFrom.sessionId`` Claude Code writes on the records it copied, read from the
+    transcript's first 32 KiB (:func:`_head_parent_session`, one read per file once that
+    head is whole; a younger file is read again each pass). ``""`` when it was not copied or that head was not read. Counted on
+    this Mac on 5 December 2026: of the newest 60 transcripts, 5 carried ``forkedFrom``
+    (``{sessionId, messageUuid}``, from their third or fourth record), none carried
+    ``parentSessionId``, and no registry record carried any parent field
+    (SPEC-CAPACITY 18.1)."""
 
 SessionInfo = SessionRow
 """Backwards-compatible alias for :class:`SessionRow`."""
@@ -407,12 +423,14 @@ owner lookup trusts them: the first needle with an org in the tail wins."""
 
 def _org_of_line(line: bytes) -> str | None:
     """The ``organizationUuid`` one transcript record names (its attachment's first),
-    or ``None`` when the line is not a whole record or names none."""
+    or ``None`` when the line is not a whole record, names none, or a subagent wrote
+    it: the owner this feeds can move the global login, and a subagent's record is
+    not the session's (SPEC-CAPACITY 17.8)."""
     try:
         obj = json.loads(line.decode("utf-8", errors="replace"))
     except Exception:
         return None
-    if not isinstance(obj, Mapping):
+    if not isinstance(obj, Mapping) or _is_sidechain(obj):
         return None
     att = obj.get("attachment")
     org = (att.get("organizationUuid") if isinstance(att, Mapping) else None) or obj.get("organizationUuid")
@@ -482,12 +500,13 @@ def _account_of_line(line: bytes) -> tuple[str, str] | None:
     """``(accountUuid, organizationUuid)`` one whole record names, or ``None``.
 
     The org is the record's own (``""`` when it carries none), so an account that
-    belongs to several organizations resolves to the right slot."""
+    belongs to several organizations resolves to the right slot. A record a subagent
+    wrote names no owner, as in :func:`_org_of_line`."""
     try:
         obj = json.loads(line.decode("utf-8", errors="replace"))
     except Exception:
         return None
-    if not isinstance(obj, Mapping):
+    if not isinstance(obj, Mapping) or _is_sidechain(obj):
         return None
     att = obj.get("attachment")
     src: Mapping[str, Any] = obj
@@ -566,6 +585,75 @@ def _head_owner_account(jsonl_path: Path) -> tuple[str, str] | None:
     if len(_HEAD_OWNER_CACHE) >= _HEAD_OWNER_CACHE_MAX:
         _HEAD_OWNER_CACHE.clear()
     _HEAD_OWNER_CACHE[key] = found
+    return found
+
+
+_HEAD_PARENT_CACHE: dict[tuple[str, int], str] = {}
+"""``(path, inode) -> parent session id`` (``""`` for none) from a transcript's head. A
+whole head of an append-only transcript never changes, so one read per file for the life of
+the process; an empty answer from a file still shorter than the head is not kept (review
+O5). Holds ids only, never transcript text."""
+
+_FORK_NEEDLE = b'"forkedFrom"'
+_SESSION_ID_CHARS = frozenset("0123456789abcdefABCDEF-")
+
+
+def _fork_parent_of_line(line: bytes, own: str) -> str:
+    """``forkedFrom.sessionId`` of one whole record when it names another session in the
+    shape of a session id, else ``""``. Structured fields only: a prompt that quotes the word
+    is a ``user`` record's text, not a ``forkedFrom`` key."""
+    try:
+        obj = json.loads(line.decode("utf-8", errors="replace"))
+    except Exception:
+        return ""
+    fork = obj.get("forkedFrom") if isinstance(obj, Mapping) else None
+    sid = fork.get("sessionId") if isinstance(fork, Mapping) else None
+    if not isinstance(sid, str):
+        return ""
+    sid = sid.strip()
+    if not (8 <= len(sid) <= 64) or not set(sid) <= _SESSION_ID_CHARS or sid == own:
+        return ""
+    return sid
+
+
+def _head_parent_session(jsonl_path: Path, own: str = "") -> str:
+    """The id of the session *jsonl_path*'s session was copied from, or ``""``.
+
+    Claude Code writes ``forkedFrom: {sessionId, messageUuid}`` on the records a copy carries
+    over, which sit at the top of the new transcript and never in a tail window (measured on
+    this Mac, 5 December 2026: from the third or fourth record; four of five within the first
+    32 KiB). So the same bounded head read as :func:`_head_owner_account`: at most
+    :data:`_OWNER_HEAD_BYTES`, whole lines only, cached per ``(path, inode)``. A record cut by
+    the bound is not parsed, and the answer is then ``""``, never a guess. An empty answer is
+    cached only once the file reaches the bound: a young copy's ``forkedFrom`` records can be
+    written after the first pass reads it, and a cached ``""`` would hide its parent for the
+    life of the process (review O5); a shorter file is read again on the next pass."""
+    try:
+        st = jsonl_path.stat()
+    except OSError:
+        return ""
+    key = (str(jsonl_path), int(st.st_ino))
+    if key in _HEAD_PARENT_CACHE:
+        return _HEAD_PARENT_CACHE[key]
+    try:
+        with jsonl_path.open("rb") as fh:
+            head = fh.read(_OWNER_HEAD_BYTES)
+    except OSError:
+        return ""
+    found = ""
+    if head:
+        last_nl = head.rfind(b"\n")
+        whole = head if len(head) < _OWNER_HEAD_BYTES else head[: last_nl + 1] if last_nl != -1 else b""
+        for line in whole.split(b"\n"):
+            if _FORK_NEEDLE in line:
+                found = _fork_parent_of_line(line, own)
+                if found:
+                    break
+    if not found and len(head) < _OWNER_HEAD_BYTES:
+        return found
+    if len(_HEAD_PARENT_CACHE) >= _HEAD_OWNER_CACHE_MAX:
+        _HEAD_PARENT_CACHE.clear()
+    _HEAD_PARENT_CACHE[key] = found
     return found
 
 
@@ -1176,6 +1264,79 @@ _StopState = tuple[bool, bool, "float | None"]
 _NO_STOP: _StopState = (False, False, None)
 
 
+def _is_sidechain(obj: Mapping[str, Any]) -> bool:
+    """A record a subagent wrote (``isSidechain`` true). It neither sets nor clears
+    the main session's stop latches, account ask or thinking drop: a subagent's
+    refusal is not the person's to answer, and a subagent's good reply does not
+    mean the main thread was answered (SPEC-CAPACITY 17.8). Only the literal
+    ``true`` counts; a missing or odd value is a main-thread record, as before.
+    Measured on 5 Dec 2026 over the newest 40 main transcripts on the build Mac:
+    none held such a record (Claude Code writes subagents to files of their own),
+    so this guards a format, not a daily event."""
+    return obj.get("isSidechain") is True
+
+
+def _context_of_record(obj: Mapping[str, Any]) -> int | None:
+    """The context a good main-thread assistant reply was sent with: its usage's
+    ``input_tokens`` + ``cache_read_input_tokens`` + ``cache_creation_input_tokens``.
+    ``None`` for any other record (a sidechain, an error, a synthetic, no usage),
+    so an unread context is never read as zero."""
+    if _is_sidechain(obj) or str(obj.get("type") or "").strip().lower() != "assistant":
+        return None
+    msg = obj.get("message")
+    msg_map = msg if isinstance(msg, Mapping) else {}
+    model = str(msg_map.get("model") or "").strip().lower()
+    if (
+        not model
+        or model == "<synthetic>"
+        or obj.get("isApiErrorMessage")
+        or obj.get("is_error")
+        or obj.get("error")
+        or obj.get("apiError")
+        or msg_map.get("error")
+    ):
+        return None
+    usage = msg_map.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    total = (
+        _int_or_zero(usage.get("input_tokens"))
+        + _int_or_zero(usage.get("cache_read_input_tokens"))
+        + _int_or_zero(usage.get("cache_creation_input_tokens"))
+    )
+    return total if total > 0 else None
+
+
+def _fold_context(lines: Iterable[bytes], current: int | None) -> int | None:
+    """*current* moved forward by *lines*: the latest record that names a context wins."""
+    for raw_line in lines:
+        line_bytes = raw_line.strip()
+        if not line_bytes or b'"usage"' not in line_bytes or b'"assistant"' not in line_bytes:
+            continue
+        try:
+            obj = json.loads(line_bytes.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(obj, Mapping):
+            continue
+        tokens = _context_of_record(obj)
+        if tokens is not None:
+            current = tokens
+    return current
+
+
+def _analyze_context_tail(raw_tail: bytes, *, truncated: bool) -> int | None:
+    """:func:`_fold_context` over a bounded tail (its cut first line dropped)."""
+    if not raw_tail:
+        return None
+    if truncated:
+        nl = raw_tail.find(b"\n")
+        if nl == -1:
+            return None
+        raw_tail = raw_tail[nl + 1 :]
+    return _fold_context(raw_tail.splitlines(), None)
+
+
 def _fold_records(lines: Iterable[bytes], state: _StopState) -> _StopState:
     """Apply transcript records in order to a stop state. A stop sets its flag and,
     when no stop is already held, its own time; the person's text or a good reply
@@ -1189,7 +1350,7 @@ def _fold_records(lines: Iterable[bytes], state: _StopState) -> _StopState:
             obj = json.loads(line_bytes.decode("utf-8", errors="replace"))
         except Exception:
             continue
-        if not isinstance(obj, Mapping):
+        if not isinstance(obj, Mapping) or _is_sidechain(obj):
             continue
         kind, m_latch, m_rl = _classify_record(obj, line_bytes)
         if kind == _RELEASE:
@@ -1303,7 +1464,7 @@ def _fold_ownership(lines: Iterable[bytes], state: _OwnState) -> _OwnState:
             obj = json.loads(line_bytes.decode("utf-8", errors="replace"))
         except Exception:
             continue
-        if not isinstance(obj, Mapping):
+        if not isinstance(obj, Mapping) or _is_sidechain(obj):
             continue
         sig = _ownership_signal(obj)
         if sig == _ASK:
@@ -1396,6 +1557,9 @@ class _LatchEntry:
     thinking: bool = False
     """A "can't use thinking from another organization" notice (E4) with no assistant
     reply carrying a thinking block after it."""
+    context: int | None = None
+    """The latest main-thread context this entry has read (:func:`_context_of_record`),
+    kept so an unchanged or slowly growing transcript still has one; ``None`` = not read."""
 
 
 _OWNER_ORG_MAX_CHARS = 128
@@ -1538,11 +1702,13 @@ def _latched_state(
     tail_cache: dict[Path, tuple[bytes, int]] | None,
     proc_start: Any = None,
     notices: dict[tuple[int, str], "_OwnState"] | None = None,
+    contexts: dict[tuple[int, str], int | None] | None = None,
 ) -> _StopState:
     """The stop state of one live session, reading only what its transcript grew by.
 
     Also leaves in *tail_cache* what the owner lookup needs (:func:`_owner_hint`),
-    so an unchanged transcript costs no read there either."""
+    so an unchanged transcript costs no read there either, and in *contexts* the
+    session's latest main-thread context (``None`` when none was read)."""
     path = str(cand)
     size = int(st.st_size)
     start_text = str(proc_start).strip() if proc_start else None
@@ -1560,6 +1726,8 @@ def _latched_state(
             tail_cache[cand] = _owner_hint(entry, size)
         if notices is not None:
             notices[key] = (entry.asking, entry.thinking)
+        if contexts is not None:
+            contexts[key] = entry.context
         return entry.credits, entry.rate, entry.since
     grows = entry is not None and entry.path == path and size >= entry.offset
     if grows:
@@ -1570,17 +1738,24 @@ def _latched_state(
         lost = start > entry.offset
         state: _StopState = _NO_STOP if lost else (entry.credits, entry.rate, entry.since)
         own: _OwnState = (False, False) if lost else (entry.asking, entry.thinking)
+        # Kept even when the pass lost track: a context does not shrink without a
+        # compaction, keeping it only makes a hold longer, and the next main-thread
+        # reply read replaces it (a burst of subagent records names none).
+        context: int | None = entry.context
         cut_head = lost
     else:
         start = max(0, size - _INTERRUPTION_TAIL_BYTES)
         state = _NO_STOP
         own = (False, False)
+        context = None
         cut_head = start > 0
     raw = _read_span(cand, start, size) if size > start else b""
     if raw is None:
         if grows and entry is not None:
             if notices is not None:
                 notices[key] = (entry.asking, entry.thinking)
+            if contexts is not None:
+                contexts[key] = entry.context
             return entry.credits, entry.rate, entry.since
         return _NO_STOP
     body_start = 0
@@ -1604,6 +1779,7 @@ def _latched_state(
             applied = size
     state = _fold_records(lines, state)
     own = _fold_ownership(lines, own)
+    context = _fold_context(lines, context)
     body_offset = start + body_start
     applied_body = body[: applied - body_offset]
     marks = _latest_owner_marks(
@@ -1627,12 +1803,15 @@ def _latched_state(
         account_mark=account_mark,
         asking=own[0],
         thinking=own[1],
+        context=context,
     )
     latch._put(key, fresh)
     if tail_cache is not None:
         tail_cache[cand] = _owner_hint(fresh, size)
     if notices is not None:
         notices[key] = own
+    if contexts is not None:
+        contexts[key] = context
     return state
 
 
@@ -1646,8 +1825,20 @@ def detect_session_interruptions(
     tail_cache: dict[Path, tuple[bytes, int]] | None = None,
     latch: LimitLatch | None = None,
     notices: dict[int, dict[str, Any]] | None = None,
+    contexts: dict[int, int] | None = None,
+    parents: dict[int, str] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Detect usage-credits latches and hard rate-limit hits in live sessions.
+
+    With *parents* (a dict the caller owns) each located transcript's head also gives
+    ``{pid: parent session id}`` for a session copied from another
+    (:func:`_head_parent_session`: one cached read per file); one that was not copied is
+    absent.
+
+    With *contexts* (a dict the caller owns) the same bounded reads also fill
+    ``{pid: tokens}`` with each session's latest main-thread context
+    (:attr:`SessionRow.context_tokens`); a session whose context was not read is
+    absent, never ``0``.
 
     With *notices* (a dict the caller owns) the same bounded reads also fill
     ``{pid: {"session_id", "awaiting_account_choice", "thinking_dropped"}}`` for
@@ -1700,13 +1891,20 @@ def detect_session_interruptions(
             st = cand.stat()
         except OSError:
             continue
+        if parents is not None:
+            parent = _head_parent_session(cand, sid)
+            if parent:
+                parents[pid] = parent
         own: _OwnState = (False, False)
+        context: int | None = None
         if latch is not None:
             own_out: dict[tuple[int, str], _OwnState] = {}
+            ctx_out: dict[tuple[int, str], int | None] = {}
             latched, rate_limited, since = _latched_state(
-                cand, st, (pid, sid), latch, tail_cache, record.get("procStart"), own_out
+                cand, st, (pid, sid), latch, tail_cache, record.get("procStart"), own_out, ctx_out
             )
             own = own_out.get((pid, sid), (False, False))
+            context = ctx_out.get((pid, sid))
         else:
             if max_age_s >= 0.0 and (now_ts - st.st_mtime) > max_age_s:
                 continue
@@ -1726,6 +1924,10 @@ def detect_session_interruptions(
             latched, rate_limited, since = _analyze_tail_state(raw_tail, truncated=(start > 0))
             if notices is not None:
                 own = _analyze_ownership_tail(raw_tail, truncated=(start > 0))
+            if contexts is not None:
+                context = _analyze_context_tail(raw_tail, truncated=(start > 0))
+        if contexts is not None and context is not None:
+            contexts[pid] = int(context)
         if notices is not None and (own[0] or own[1]):
             notices[pid] = {
                 "session_id": sid,
@@ -1812,6 +2014,8 @@ def _row_from_record(
     interruption: Mapping[str, Any] | None = None,
     now: float | None = None,
     notice: Mapping[str, Any] | None = None,
+    context_tokens: int | None = None,
+    parent_session_id: str | None = None,
 ) -> SessionRow:
     started = record.get("startedAt", 0)
     try:
@@ -1855,6 +2059,16 @@ def _row_from_record(
         limit_since=limit_since,
         awaiting_account_choice=asking,
         thinking_dropped=thinking,
+        context_tokens=(
+            int(context_tokens)
+            if isinstance(context_tokens, int) and not isinstance(context_tokens, bool) and context_tokens > 0
+            else None
+        ),
+        parent_session_id=(
+            str(parent_session_id).strip()
+            if isinstance(parent_session_id, str) and parent_session_id.strip() != sid
+            else ""
+        ),
     )
 
 
@@ -2220,6 +2434,8 @@ def count_session_crossings(
                 continue
             if not isinstance(obj, Mapping):
                 continue
+            if _is_sidechain(obj):
+                continue  # a subagent's record is not the session's ask or drop (SPEC 17.8)
             sig = _ownership_signal(obj)
             if sig == _ASK:
                 asks += 1
@@ -2270,10 +2486,18 @@ def collect(
     tail_cache: dict[Path, tuple[bytes, int]] = {}
     default_interruptions: dict[int, dict[str, Any]] = {}
     default_notices: dict[int, dict[str, Any]] = {}
+    default_contexts: dict[int, int] = {}
+    default_parents: dict[int, str] = {}
     if records:
         try:
             default_interruptions = detect_session_interruptions(
-                default_dir, records=records, tail_cache=tail_cache, latch=stops, notices=default_notices
+                default_dir,
+                records=records,
+                tail_cache=tail_cache,
+                latch=stops,
+                notices=default_notices,
+                contexts=default_contexts,
+                parents=default_parents,
             )
         except Exception:
             default_interruptions = {}
@@ -2284,6 +2508,8 @@ def collect(
             pinned=False,
             interruption=default_interruptions.get(int(record["pid"])),
             notice=default_notices.get(int(record["pid"])),
+            context_tokens=default_contexts.get(int(record["pid"])),
+            parent_session_id=default_parents.get(int(record["pid"])),
         )
         for record in records
     )
@@ -2315,6 +2541,8 @@ def collect(
             unreadable += profile_unreadable
             prof_interruptions: dict[int, dict[str, Any]] = {}
             prof_notices: dict[int, dict[str, Any]] = {}
+            prof_contexts: dict[int, int] = {}
+            prof_parents: dict[int, str] = {}
             if profile_records:
                 try:
                     prof_interruptions = detect_session_interruptions(
@@ -2323,6 +2551,8 @@ def collect(
                         tail_cache=tail_cache,
                         latch=stops,
                         notices=prof_notices,
+                        contexts=prof_contexts,
+                        parents=prof_parents,
                     )
                 except Exception:
                     prof_interruptions = {}
@@ -2336,6 +2566,8 @@ def collect(
                     pinned=True,
                     interruption=prof_interruptions.get(int(record["pid"])),
                     notice=prof_notices.get(int(record["pid"])),
+                    context_tokens=prof_contexts.get(int(record["pid"])),
+                    parent_session_id=prof_parents.get(int(record["pid"])),
                 )
                 for record in profile_records
             )

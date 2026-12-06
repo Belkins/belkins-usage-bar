@@ -37,6 +37,7 @@ import signal
 import sys
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 os.environ.setdefault("CC_USAGE_WIDGET_NO_REVEAL", "1")  # never open Finder, never signal from a test
@@ -44,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cc_usage_widget import control, fleet, session_end  # noqa: E402
 from cc_usage_widget.procs import StaticTable  # noqa: E402
+from cc_usage_widget.capacity import SessionLoad  # noqa: E402
 
 UID = os.getuid()
 OTHER_UID = 88 if UID != 88 else 89
@@ -131,6 +133,31 @@ def test_a_session_that_is_no_longer_idle_is_refused() -> None:
         result, killer = _end(rows=(row,))
         assert (result.outcome, result.refusal) == ("refused", "not_idle"), (why, result)
         assert killer.calls == [], (why, killer.calls)
+
+
+def test_a_session_that_asks_for_an_account_is_never_offered_nor_ended() -> None:
+    """A session asking which account to use is waiting for the person, whatever its status
+    word says: Claude Code can leave it ``idle`` with an old stamp while the account prompt is
+    on screen. Ending it would quit a session the person is about to answer, so the room does
+    not offer End (``asks for an account``) and the fresh check refuses it with that reason.
+    The same row without the question is offered and ended, so the question is what holds it."""
+    asking = _row(awaiting_account_choice=True)
+    result, killer = _end(rows=(asking,))
+    assert (result.outcome, result.refusal, killer.calls) == ("refused", "asking", []), (result, killer.calls)
+    assert result.message == "It asks for an account and waits for you to pick one, so nothing was sent."
+    assert session_end.log_line(result) == "session end: refused (asking)"
+    assert control.END_NOTES["asking"] == "asks for an account"
+    assert control.end_check("idle", NOW - 1000, now=NOW, helper=False, pid=PID, start_us=START_US,
+                             proc_start=START_S, asking=True) == (False, "asks for an account")
+    # A current Capacity reading that matched the process: the start the room offers is the table's.
+    reading = SimpleNamespace(ok=True, stale=False, sampled_at=NOW, sessions=(
+        SessionLoad(pid=PID, start_us=START_US, name="orbit-7c", footprint=600 * MIB),))
+    (line,) = control.join_sessions((asking,), reading, None, account_of=lambda _s: "", now=NOW)
+    assert (line.can_end, line.end_note) == (False, "asks for an account"), line
+    (plain,) = control.join_sessions((_row(),), reading, None, account_of=lambda _s: "", now=NOW)
+    assert (plain.can_end, plain.end_note) == (True, ""), "control: the same row without the question is offered"
+    sent, killer = _end(rows=(_row(),))
+    assert sent.outcome == "sent" and len(killer.calls) == 1, sent
 
 
 # ---------------------------------------------------------------------------

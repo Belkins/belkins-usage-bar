@@ -120,6 +120,8 @@ def test_the_tip_says_what_the_row_leaves_out_and_what_is_unknown() -> None:
         "spend: a helper session: its spend is not recorded",
         "state: —",
         "it stopped at a usage limit",
+        # SPEC-CAPACITY 18.1: a row stopped at a limit says how it goes on, where it is read.
+        "type continue in it to resume it once its account has room",
         "it ran out of usage credits",
         "its transcript belongs to another organisation than its login",
     ]
@@ -198,6 +200,73 @@ def test_the_log_line_says_the_answer_and_names_nobody() -> None:
     assert control.log_line(control.ControlRoom(built_at=AT, start=odd)) == (
         "control: start another ? (few_left) · machine ? · quota ? · 0 sessions, 0 helpers")
     assert control.log_line(None) == "control: no room"
+
+
+def test_one_session_id_on_two_rows_counts_its_spend_once_on_the_row_started_last() -> None:
+    """A session resumed in a second terminal while the first is still open is two live
+    processes with one session id: on this Mac's live room both rows read the session's 102.81,
+    and anyone adding the rows counted it twice (Y17 of the wave 7 fix round). The session's
+    spend, tokens, model and workflow figures stand on the row whose process started last;
+    the other row carries none of them and says where they are, by that row's safe name, in its
+    tooltip, its facts and its JSON. Memory stays each process's own."""
+    from types import SimpleNamespace
+
+    from cc_usage_widget.capacity import CapacitySnapshot, Machine, SessionLoad
+    from cc_usage_widget.contracts import local_day_key
+
+    sid = "5909f788-aaaa-4000-8000-000000000001"
+    gib = 1024**3
+
+    def row(pid: int, name: str, start: float, **over: Any) -> SimpleNamespace:
+        base = dict(pid=pid, cwd="/work/orbit", name=name, status="busy", started_at=start, slot=1, pinned=False,
+                    mapped_slot=None, org_shifted=False, session_id=sid, latched_credits=False,
+                    hit_rate_limit=False, status_since=AT - 60, entrypoint="cli", proc_start=start)
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    first, second = row(100, "orbit-7c", AT - 7200), row(200, "orbit-7c-resumed", AT - 600)
+    loads = tuple(SessionLoad(pid=r.pid, start_us=int(r.proc_start * 1_000_000), name=r.name,
+                              footprint=mb * MIB, cpu_pct=1.0, procs=2)
+                  for r, mb in ((first, 700), (second, 300)))
+    cap = CapacitySnapshot(sampled_at=AT - 2, machine=Machine(ram_total=48 * gib, wanted=40 * gib,
+                                                               available=7 * gib), headroom=4, sessions=loads)
+    entry = control.SessionSpend(usd=102.81, tokens=5_000_000, unpriced_tokens=0, workflow_runs=2,
+                                 top_model="Opus 5.5", workflow_usd=4.5)
+    spend = control.SpendToday(day=local_day_key(AT), by_session={sid: entry})
+    for order in ((first, second), (second, first)):
+        room = control.build(list(order), cap, spend, None, account_of=lambda _s: "main", now=AT, settings={})
+        by_pid = {line.pid: line for line in room.sessions}
+        holder, other = by_pid[200], by_pid[100]
+        assert (holder.usd, holder.tokens, holder.model, holder.workflow_runs, holder.spend_note) == (
+            102.81, 5_000_000, "Opus 5.5", 2, ""), holder
+        assert (other.usd, other.tokens, other.model, other.workflow_runs, other.workflow_usd) == (
+            None, None, "", 0, None), other
+        assert other.spend_note == "shared", other.spend_note
+        # Memory is each process's own.
+        assert (holder.footprint, other.footprint) == (300 * MIB, 700 * MIB), (holder, other)
+        tip = control.row_tip(other, at=AT)
+        assert "its spend is counted with orbit-7c-resumed" in tip, tip
+        assert "102.81" not in tip and "$102" not in tip, tip
+        assert ("Spend", "its spend is counted with orbit-7c-resumed") in other.facts, other.facts
+        assert not [f for f in other.facts if f[0] in ("Spend today", "Tokens today", "Model", "Workflow runs")]
+        doc = {s["pid"]: s for s in control.to_json(room)["sessions"]}
+        assert doc[100]["spend"] is None and doc[100]["spend_note"] == "shared", doc[100]
+        assert doc[100]["spend_with"] == "orbit-7c-resumed", doc[100]
+        assert doc[200]["spend"] == 102.81 and doc[200]["spend_with"] == "", doc[200]
+        spent = sum(s["spend"] or 0 for s in control.to_json(room)["sessions"])
+        assert spent == 102.81, f"the session's spend was counted {spent / 102.81:.0f} times"
+    # The holder's name is a path: the other row names its place instead, never the path.
+    pathy = row(200, "/work/orbit/secret-plan", AT - 600, cwd="/work/orbit-9z")
+    room = control.build([first, pathy], cap, spend, None, account_of=lambda _s: "main", now=AT, settings={})
+    other = next(line for line in room.sessions if line.pid == 100)
+    assert "its spend is counted with orbit-9z" in control.row_tip(other, at=AT), control.row_tip(other, at=AT)
+    assert "secret-plan" not in repr(control.to_json(room)), control.to_json(room)
+    # Spend not counted at all: "counted with" would claim a count nobody made.
+    room = control.build([first, second], cap, None, None, account_of=lambda _s: "main", now=AT, settings={})
+    assert [line.spend_note for line in room.sessions] == ["off", "off"], room.sessions
+    # A session id on one row only is untouched.
+    room = control.build([first], cap, spend, None, account_of=lambda _s: "main", now=AT, settings={})
+    assert (room.sessions[0].usd, room.sessions[0].spend_note) == (102.81, ""), room.sessions[0]
 
 
 def _tests() -> list[tuple[str, Any]]:

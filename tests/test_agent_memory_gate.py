@@ -9,6 +9,7 @@ What each test defends:
  4   no for the whole bound: it goes on anyway and says the Mac is full    :func:`test_a_mac_full_for_the_whole_bound_still_lets_the_call_go_on`
  5   the total wait never passes AMG_WAIT_S plus one re-read               :func:`test_the_wait_never_passes_its_bound`
  6   an answer that becomes unreadable mid-wait ends the wait              :func:`test_an_answer_that_vanishes_mid_wait_ends_the_wait`
+6b   no read starts past the bound; a read under way at the bound stands   :func:`test_no_read_starts_after_the_bound`
  7   the off file and the off variable switch it off                       :func:`test_the_off_switches_turn_it_off`
  8   only Agent, Task and Workflow are gated; garbage passes silently      :func:`test_other_tools_and_garbage_pass_silently`
  9   the log line holds codes and numbers, never the tool's input          :func:`test_the_log_line_holds_no_tool_input`
@@ -244,6 +245,78 @@ def test_an_answer_that_vanishes_mid_wait_ends_the_wait() -> None:
     assert status == 0 and clock.sleeps == [5.0], clock.sleeps
     assert "can no longer be read" in _context(out)
     assert _log(env)[-1]["outcome"] == "unread"
+
+
+class _SlowReads:
+    """Make every read of the answer file take *seconds* on the fake clock, and record when each
+    one started (seconds since *clock* was made, on its monotonic time). ``then`` runs after the
+    time has passed and before the real read, so a test can change the file while a read is
+    under way. A stand-in for a panel whose disk or file system is slow."""
+
+    def __init__(self, clock: _Clock, seconds: float, then: Any = None) -> None:
+        self.clock = clock
+        self.seconds = seconds
+        self.then = then
+        self.starts: list[float] = []
+        self._real = amg.read_room
+
+    def __enter__(self) -> "_SlowReads":
+        def slow(path: str, now: float) -> Any:
+            self.starts.append(self.clock.mono - 100.0)
+            self.clock.wall += self.seconds
+            self.clock.mono += self.seconds
+            if self.then is not None:
+                self.then(self.clock)
+            return self._real(path, self.clock.wall)
+
+        amg.read_room = slow
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        amg.read_room = self._real
+
+
+def test_no_read_starts_after_the_bound() -> None:
+    """Wave 6 review (G1): the wait loop read the answer once more after its bound, so a slow read
+    held an agent past AMG_WAIT_S by the whole read (8 s held for a bound of 5 with reads of 3 s).
+    Claude Code kills a hook at its timeout (120 s) and a person waits on every held agent, so
+    the bound must be a bound: no read starts once it has passed, and the hold passes it by at
+    most the one read already under way when it struck, whose answer stands.
+
+    The one change this makes to what the gate says: a Mac that frees in the last re-read period
+    before the bound is no longer read after it, so the call goes on saying the Mac is still
+    full (outcome ``timeout``), where before it said it waited and the Mac had room."""
+    folder, env = _case()
+    env["AMG_WAIT_S"] = "12"
+    clock = _Clock()
+    _write(env, "no", at=clock.wall)
+    clock.on_sleep = lambda c: _write(env, "no", at=c.wall)
+    with _SlowReads(clock, 3.0) as reads:
+        status, out = _run(_payload(), env, clock)
+    assert status == 0 and "still full after 12 s" in _context(out), out
+    assert reads.starts == [0.0, 8.0], reads.starts
+    assert clock.mono - 100.0 == 15.0, "end to end: the first read (3 s) and the 12 s bound, no more"
+    assert _log(env)[-1]["waited_s"] == 12.0, _log(env)
+    # The Mac frees at the very moment the bound strikes: nothing reads it, the time is up.
+    folder, env = _case()
+    env["AMG_WAIT_S"] = "5"
+    clock = _Clock()
+    _write(env, "no", at=clock.wall)
+    clock.on_sleep = lambda c: _write(env, "yes", at=c.wall)
+    status, out = _run(_payload(), env, clock)
+    assert status == 0 and clock.sleeps == [5.0], clock.sleeps
+    assert "still full after 5 s" in _context(out), out
+    assert _log(env)[-1]["outcome"] == "timeout"
+    # A read under way when the bound strikes finishes, and its answer stands.
+    folder, env = _case()
+    env["AMG_WAIT_S"] = "7"
+    clock = _Clock()
+    _write(env, "no", at=clock.wall)
+    with _SlowReads(clock, 3.0, then=lambda c: _write(env, "yes", at=c.wall) if c.mono - 100.0 > 3.0 else None):
+        status, out = _run(_payload(), env, clock)
+    text = _context(out)
+    assert status == 0 and "waited 8 s" in text and "now says the machine is yes" in text, text
+    assert _log(env)[-1]["outcome"] == "cleared" and _log(env)[-1]["waited_s"] == 8.0, _log(env)
 
 
 def test_the_off_switches_turn_it_off() -> None:

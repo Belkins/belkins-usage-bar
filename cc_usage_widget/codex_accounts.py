@@ -2155,6 +2155,51 @@ def _account_id_in(auth_path: Path) -> str | None:
     return _to_str(tokens.get("account_id")) or None
 
 
+def home_aliases(
+    registry: Registry | None = None,
+    credentials: CredentialStore | None = None,
+) -> dict[str, str]:
+    """``{CODEX_HOME path: alias}`` for every home the panel's registry names (SPEC-CAPACITY 19.4).
+
+    Read-only. A widget-owned home counts only when it proves its own name
+    (:meth:`CredentialStore.discover`: the directory's name is the account id its
+    ``auth.json`` claims), so a copied or renamed directory never lends one account's alias
+    to another's session. The default home (``~/.codex``) gets the alias of the account its
+    ``auth.json`` is logged in as, when the registry holds that account. An account with no
+    alias, or not in the registry, gives no entry: the caller draws that home as unnamed
+    rather than guess. No token is read here; nothing is written. Never raises."""
+    try:
+        reg = registry if registry is not None else Registry()
+        store = credentials if credentials is not None else CredentialStore()
+        named = {entry.account_id: entry.alias for entry in reg.entries() if entry.alias}
+        out: dict[str, str] = {}
+        for account_id, auth in store.discover().items():
+            if account_id in named:
+                out[str(auth.parent)] = named[account_id]
+        active = store.active_account_id()
+        if active is not None and active in named:
+            out[str(store.auth_path.parent)] = named[active]
+        return out
+    except Exception:  # noqa: BLE001 - a missing name is drawn as unnamed, never a crash
+        return {}
+
+
+def default_login_changed_at(credentials: CredentialStore | None = None) -> float | None:
+    """When the default home's login last changed: the modification time of ``~/.codex/auth.json``
+    (the store's :attr:`CredentialStore.auth_path`), or ``None`` when it cannot be read.
+
+    A Codex switch rewrites that file, so the alias :func:`home_aliases` gives the default home
+    is today's login, not necessarily the one a running command line started under and still
+    holds (X19 of the wave 7 fix round). A live session on the default home is named only when
+    this time is known and not after the process's own start. Read-only: one ``stat``, no
+    content read. Never raises."""
+    try:
+        store = credentials if credentials is not None else CredentialStore()
+        return float(os.stat(store.auth_path).st_mtime)
+    except Exception:  # noqa: BLE001 - an undated login names no session
+        return None
+
+
 MIRROR_READ = "read"
 MIRROR_ABSENT = "absent"
 MIRROR_NO_LOGIN = "no-login"

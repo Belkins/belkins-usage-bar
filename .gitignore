@@ -29,6 +29,8 @@ audit_state.json
 worktree_sizes.json
 # The answer for agents (SPEC-CAPACITY 16.1): rewritten after every Capacity pass.
 room.json
+# The tuning counters per day (SPEC-CAPACITY 19.2): counts only, 0600, rewritten once a minute.
+tuning.json
 # Notification credentials + the once-per-transition ledger (roadmap 7).
 # notify.json holds a Telegram bot token. Never commit.
 notify.json

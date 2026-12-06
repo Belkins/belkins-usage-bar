@@ -1078,7 +1078,7 @@ def test_belkins_party_tabs_codex_credits_and_reset_clocks() -> None:
             belkins_theme._LIVE_SETTINGS.clear()
 
             snap = _mixed_fleet_snapshot(usable_credits=1)
-            blocks = belkins_theme.build(snap, NOW, ThemeActions())
+            blocks = belkins_theme.every_tab(belkins_theme.build(snap, NOW, ThemeActions()))
 
             # Codex tab: active hero shows emerald `↺ USE 1×` pill
             codex_hero = next(b for b in blocks if b.key == "belkins-codex-active")
@@ -1104,7 +1104,7 @@ def test_belkins_party_tabs_codex_credits_and_reset_clocks() -> None:
                 )
                 + snap.quota_rows[1:],
             )
-            blocks_bo = belkins_theme.build(snap_banked_only, NOW, ThemeActions())
+            blocks_bo = belkins_theme.every_tab(belkins_theme.build(snap_banked_only, NOW, ThemeActions()))
             rec_bo = _paint_blocks([next(b for b in blocks_bo if b.key == "belkins-codex-active")])
             assert any(p[0] == "↺ 3×" and p[1] == "belkins_cmm_aqua" for p in rec_bo.pills), rec_bo.pills
 

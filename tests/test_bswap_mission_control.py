@@ -1402,7 +1402,10 @@ buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     assert bswap_cli.main(["bar", "refresh"]) == 0
     assert bswap_cli.main(["bar", "status", "--json"]) == 0
-assert json.loads(buf.getvalue().splitlines()[1] if buf.getvalue().startswith("·") else buf.getvalue().split("{{", 1)[1].replace("", "{{", 1))["brand"] == "Belkins Usage Panel"
+# The JSON starts at the first brace: `bar refresh` prints none. (A captured stdout is not a
+# terminal, so no colour code comes before it since wave 6: SPEC-CAPACITY 18.4.)
+assert "\x1b" not in buf.getvalue(), buf.getvalue()
+assert json.loads("{{" + buf.getvalue().split("{{", 1)[1])["brand"] == "Belkins Usage Panel"
 
 # 2. dashboard --no-open
 buf_d = io.StringIO()

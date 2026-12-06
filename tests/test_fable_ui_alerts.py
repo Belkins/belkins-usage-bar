@@ -432,7 +432,7 @@ def test_belkins_latched_session_pill_and_copy_resume() -> None:
                 active=rows[0],
                 sessions=(sess_with_sid, sess_empty_sid, sess_unsafe_sid),
             )
-            blocks = belkins_theme.build(snap, time.time(), acts)  # type: ignore[arg-type]
+            blocks = belkins_theme.every_tab(belkins_theme.build(snap, time.time(), acts))  # type: ignore[arg-type]
             sess_blocks = [
                 b for b in blocks if b.key.startswith("belkins-claude-session-dir-")
             ]
@@ -499,7 +499,7 @@ def test_belkins_fable_burn_eta_tooltip_and_caption() -> None:
                 fable_burn_eta_minutes=18.0,
                 fable_burn_rate_pct_per_min=1.5,
             )
-            blocks_hot = belkins_theme.build(snap_hot, now_ts, ThemeActions())
+            blocks_hot = belkins_theme.every_tab(belkins_theme.build(snap_hot, now_ts, ThemeActions()))
             claude_hero = next(b for b in blocks_hot if b.key == "belkins-claude-active")
             hub_hero = next(b for b in blocks_hot if b.key == "belkins-hub-claude-active")
             assert "~18m to wall" in claude_hero.tooltip, claude_hero.tooltip
@@ -519,7 +519,7 @@ def test_belkins_fable_burn_eta_tooltip_and_caption() -> None:
                 fable_burn_eta_minutes=120.0,
                 fable_burn_rate_pct_per_min=0.4,
             )
-            blocks_mod = belkins_theme.build(snap_mod, now_ts, ThemeActions())
+            blocks_mod = belkins_theme.every_tab(belkins_theme.build(snap_mod, now_ts, ThemeActions()))
             claude_hero_mod = next(b for b in blocks_mod if b.key == "belkins-claude-active")
             assert "~2h to wall" in claude_hero_mod.tooltip, claude_hero_mod.tooltip
             rec_mod = _RecMeasure()
@@ -529,7 +529,7 @@ def test_belkins_fable_burn_eta_tooltip_and_caption() -> None:
             # 3. Very slow burn (300m > 240m) or None: neither tooltip nor caption shows ETA
             for eta_val in (300.0, None, float("nan"), -5.0):
                 snap_cold = replace(snap_hot, fable_burn_eta_minutes=eta_val)
-                blocks_cold = belkins_theme.build(snap_cold, now_ts, ThemeActions())
+                blocks_cold = belkins_theme.every_tab(belkins_theme.build(snap_cold, now_ts, ThemeActions()))
                 hero_cold = next(b for b in blocks_cold if b.key == "belkins-claude-active")
                 assert "to wall" not in hero_cold.tooltip, (eta_val, hero_cold.tooltip)
         finally:
@@ -595,7 +595,7 @@ def test_belkins_hub_top2_standby_skips_no_fable_seats() -> None:
                 active=vlad,
                 autoswitch_models=("all",),
             )
-            blocks_guarded = belkins_theme.build(snap_guarded, now_ts, ThemeActions())
+            blocks_guarded = belkins_theme.every_tab(belkins_theme.build(snap_guarded, now_ts, ThemeActions()))
             hub_row_keys = [
                 b.key
                 for b in blocks_guarded
@@ -646,7 +646,7 @@ def test_belkins_hub_top2_standby_skips_no_fable_seats() -> None:
                     }
                 ),
             )
-            blocks_unguarded = belkins_theme.build(snap_unguarded, now_ts, ThemeActions())
+            blocks_unguarded = belkins_theme.every_tab(belkins_theme.build(snap_unguarded, now_ts, ThemeActions()))
             hub_keys_off = [
                 b.key
                 for b in blocks_unguarded

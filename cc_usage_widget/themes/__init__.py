@@ -153,6 +153,15 @@ class ThemeActions:
     true. The app builds :func:`session_end_sheet` from it and, on yes, sends its identity to
     the worker, which reads the registry and the process table again before the one SIGTERM
     (SPEC-CAPACITY 15.6)."""
+    session_open_folder: Callable[[Any], Any] = _noop
+    """Show one ``control.SessionLine``'s folder in Finder; asks nothing. The app sends only the
+    row's identity ``(pid, start_us)``: the worker reads the folder again from the registry for
+    that pid and process start, and a session that is gone or changed reveals nothing and says
+    so once in the menu. The path is never drawn, logged or put in JSON (SPEC-CAPACITY 18.1)."""
+    pick_worktree_root: Callable[[], Any] = _noop
+    """Choose the worktree search root with the system's folder picker, stored as
+    ``worktree_root`` through the settings writer; a cancelled picker changes nothing
+    (SPEC-CAPACITY 18.2)."""
     app_quit: Callable[[Any], Any] = _noop
     """Ask, then quit: one ``apps.AppOffer`` of the published snapshot whose ``can_quit`` is
     true. The app builds :func:`app_quit_sheet` from it and, on yes, sends its identity
@@ -169,6 +178,14 @@ class ThemeActions:
     quit_app: Callable[[], Any] = _noop
     render_live_title: Callable[[], str] = lambda: ""
     attention_extras: tuple[str, ...] = field(default_factory=tuple)
+    containers_read: Callable[[], Any] = _noop
+    """Ask the worker for one read of the containers inside the VM (SPEC-CAPACITY 19.3): called
+    when the person opens the Memory page. The worker reads at most once a minute and never
+    while memory is critical; the result arrives as ``snapshot.containers``."""
+    app_open: Callable[[Any], Any] = _noop
+    """Open the app of one ``apps.AppOffer`` by its bundle id (SPEC-CAPACITY 19.3: the container
+    app, whose own settings hold the VM's memory limit). Asks nothing; the worker lists the
+    running apps again and opens only an app the published offers name."""
 
 
 def build_blocks(theme: str, snapshot: Any, now: float, actions: ThemeActions) -> list[Any]:
@@ -180,8 +197,23 @@ def build_blocks(theme: str, snapshot: Any, now: float, actions: ThemeActions) -
     """
     if theme not in THEMES:
         raise ValueError(f"not a card theme: {theme!r}")
-    module = importlib.import_module(f"{__name__}.{theme}")
-    return list(module.build(snapshot, now, actions))
+    return list(_theme_module(theme).build(snapshot, now, actions))
+
+
+def _theme_module(theme: str) -> Any:
+    """``themes/<theme>.py`` for a name in :data:`THEMES` (the one import by name here)."""
+    return importlib.import_module(f"{__name__}.{theme}")
+
+
+def menu_opened(theme: str) -> None:
+    """The menu of card theme *theme* is opening: its module's ``menu_opened()``, when it has one
+    (the Belkins Memory page counts an opening, SPEC-CAPACITY 19.3). Any other name does
+    nothing; a theme's own exception propagates to the app, which logs it by type."""
+    if theme not in THEMES:
+        return
+    hook = getattr(_theme_module(theme), "menu_opened", None)
+    if callable(hook):
+        hook()
 
 
 _LEADING_TIME = re.compile(r"^(\d{1,2}:\d{2})\b")
@@ -546,6 +578,44 @@ def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'es' if word.endswith(('s', 'x', 'ch', 'sh')) else 's'}"
 
 
+def _read_load(value: Any) -> float | None:
+    """A load average the engine read, or ``None`` (``Machine.load15`` is ``None`` when unread)."""
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0.0 else None
+
+
+def _read_count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def machine_cores_words(machine: Any) -> str:
+    """``6 Super and 12 Performance cores`` from ``Machine.core_kinds`` (SPEC-CAPACITY 19.5 as
+    joined): each kind under the Mac's OWN name, fastest first, never a word of ours for a kind.
+    ``""`` when the field is empty (unread, or a Mac with one kind) or any pair is not whole: a
+    half list would read as the whole processor."""
+    kinds = getattr(machine, "core_kinds", None)
+    if not isinstance(kinds, tuple) or not kinds:
+        return ""
+    parts: list[str] = []
+    for pair in kinds:
+        try:
+            name, count = pair
+        except (TypeError, ValueError):
+            return ""
+        name_s = " ".join(str(name or "").split()) if isinstance(name, str) else ""
+        if not name_s or _read_count(count) is None:
+            return ""
+        parts.append(f"{count} {name_s}")
+    words = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return f"{words} cores"
+
+
 def capacity_view(cap: Any) -> CapacityView | None:
     """The Mac section's text for *cap*, or ``None`` when there is no snapshot.
 
@@ -592,12 +662,32 @@ def capacity_view(cap: Any) -> CapacityView | None:
         rows.append(CapacityRow("note", "machine figures were not read"))
     else:
         cores = _plural(int(m.ncpu), "core")
-        cpu = f"load {m.load1:.1f} on {cores}"
+        # SPEC-CAPACITY 19.5: the 15-minute load beside the one- and five-minute loads, only when
+        # it was read (``None`` otherwise: a load of 0.0 drawn for an unread figure would read
+        # as an idle Mac).
+        load15 = _read_load(getattr(m, "load15", None))
+        cpu = (f"load {m.load1:.1f} / {m.load5:.1f} / {load15:.1f} on {cores}" if load15 is not None
+               else f"load {m.load1:.1f} on {cores}")
+        cpu_tip = "Load over 1, 5 and 15 minutes: how many threads wanted a core, on average." \
+            if load15 is not None else ""
+        # The kinds of core go in the tip, in the Mac's own names; nothing when unread.
+        core_kinds = machine_cores_words(m)
+        if core_kinds:
+            cpu_tip = "\n".join(part for part in (cpu_tip, f"The processor has {core_kinds}.") if part)
         if m.cpu_busy_pct is not None:
             cpu = f"{m.cpu_busy_pct:.0f}% busy · {cpu}"
         swap = f"{C.fmt_size(m.swap_used)} in use"
         if m.swap_total:
             swap += f" of {C.fmt_gb(m.swap_total)}"
+        # SPEC-CAPACITY 18.1: the swap growth over ten minutes and the compressor's size, in the
+        # words ``bswap capacity`` prints. The engine keeps 0 for a figure it has not read (the
+        # growth needs ten minutes of samples; the compressor's counters come with the host
+        # read), so a zero is left out rather than drawn as a measured nothing.
+        growth = int(getattr(m, "swap_growth_10min", 0) or 0)
+        if growth > 0:
+            swap += f" · {C.fmt_size(growth)} more in 10 min"
+        occupied = int(getattr(m, "compressor_occupied", 0) or 0)
+        stored = int(getattr(m, "compressor_stored", 0) or 0)
         pressure = str(m.pressure or "unknown")
         thermal = str(m.thermal or "unknown")
         rows += [
@@ -608,13 +698,18 @@ def capacity_view(cap: Any) -> CapacityView | None:
                 tip="Footprints of your processes added up (what they have claimed), against the RAM fitted.",
             ),
             CapacityRow("machine", "Swap", swap),
+            *((CapacityRow("machine", "Compressor",
+                           f"{C.fmt_gb(occupied)} of RAM holding {C.fmt_gb(stored)}" if stored > 0
+                           else f"{C.fmt_gb(occupied)} of RAM",
+                           tip="The memory compressor: how much RAM it occupies, and how much memory it "
+                               "holds there in compressed form."),) if occupied > 0 else ()),
             CapacityRow(
                 "machine",
                 "Pressure",
                 _UNREAD if pressure == "unknown" else pressure,
                 tone={"warning": "warn", "critical": "crit"}.get(pressure, ""),
             ),
-            CapacityRow("machine", "CPU", cpu),
+            CapacityRow("machine", "CPU", cpu, tip=cpu_tip),
             CapacityRow(
                 "machine",
                 "Heat",
@@ -956,9 +1051,27 @@ def session_end_sheet(line: Any, *, at: float | None = None) -> tuple[str, str, 
     it. Built from the row alone (no path, no id, nothing read on the AppKit thread); the words
     are :func:`session_end.sheet`'s, which the CLI prints too. *at* is the room's
     ``built_at``; without it the idle time is left out rather than guessed."""
-    from .. import session_end
+    from .. import control, session_end
 
+    # The name through the one reader (SPEC-CAPACITY 19.6): a line made elsewhere may carry a
+    # name that is a path, which the sheet would print twice.
+    name = control.safe_name(getattr(line, "name", ""), str(getattr(line, "place", "") or ""))
+    if name != getattr(line, "name", None):
+        try:
+            line = replace(line, name=name)
+        except TypeError:  # not a dataclass: a stand-in with the same fields
+            line = _Named(line, name)
     return session_end.sheet(line, at=at)
+
+
+class _Named:
+    """*inner* with ``name`` replaced, for a row that is not a dataclass."""
+
+    def __init__(self, inner: Any, name: str) -> None:
+        self._inner, self.name = inner, name
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._inner, attr)
 
 
 def app_quit_sheet(offer: Any) -> tuple[str, str, str]:
@@ -1049,6 +1162,7 @@ _WT_WHY_KEPT: dict[str, str] = {
     "status_unreadable": "not read in full",
     "nested": "something nested inside",
     "in_use": "a process works inside",
+    "live_session": "made in a live session",
     "other_volume": "on another disk",
     "panel_blind": "process folders not readable",
     "locked": "locked",
@@ -1541,6 +1655,86 @@ def wt_total_line(snap: Any) -> str:
     return head if size is None else f"{head} · {wt_size_text(size, floor)}"
 
 
+WT_WHY_SHOWN = 2
+"""Reasons the one ``Nothing can go`` line names before ``and N more`` (SPEC-CAPACITY 18.2): the
+line is one line on the overview's disk card; the tooltip lists every reason."""
+
+
+def _wt_why_words(code: str) -> str:
+    """A reason code of the engine in the words the worktree rows already use, the shortest
+    first so the line stays one line: the quiet line's words (:data:`_WT_REST`, ``in use``,
+    ``recent``), else the title of what could be lost (:data:`_WT_LOST`, ``changes``), else the
+    reasons a folder is kept (:data:`_WT_WHY_KEPT`), else the code itself with its underscores as
+    spaces (a code added later is still told, never dropped)."""
+    rest = dict(_WT_REST)
+    if code in rest:
+        return rest[code]
+    lost = {key: title.lower() for key, title, _what in _WT_LOST}
+    if code in lost:
+        return lost[code]
+    if code in _WT_WHY_KEPT:
+        return _WT_WHY_KEPT[code]
+    return " ".join(code.replace("_", " ").split()) or "not judged yet"
+
+
+def wt_why_counts(snap: Any) -> tuple[tuple[str, int], ...]:
+    """``WorktreeSnapshot.counts_why`` (SPEC-CAPACITY 18.2) as ``(words, count)`` pairs, the
+    commonest first as the engine gave them; pairs that do not parse, or count nothing, are
+    left out. Empty when the snapshot has no such field (an engine before wave 6)."""
+    out: list[tuple[str, int]] = []
+    for pair in tuple(getattr(snap, "counts_why", ()) or ()):
+        try:
+            code, n = str(pair[0] or ""), int(pair[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if n > 0:
+            out.append((_wt_why_words(code), n))
+    return tuple(out)
+
+
+def wt_why_none_line(snap: Any) -> tuple[str, str]:
+    """``(line, tooltip)`` for the overview's disk card when no folder may go (SPEC-CAPACITY 18.2):
+    ``Nothing can go: changes (12), in use (3) and 4 more``, the commonest
+    reason first, at most :data:`WT_WHY_SHOWN` reasons and then the folders of the rest. The
+    tooltip names every reason with its count. ``("", "")`` when the engine gave no counts: the
+    card keeps its own words then, never a reason made up here. While the read is partial the
+    line says ``Nothing can go so far:``: a folder not judged yet may still prove safe, and the
+    counts leave such folders out, so only a complete read may say nothing can go."""
+    pairs = wt_why_counts(snap)
+    if not pairs:
+        return "", ""
+    shown = ", ".join(f"{words} ({n})" for words, n in pairs[:WT_WHY_SHOWN])
+    rest = sum(n for _w, n in pairs[WT_WHY_SHOWN:])
+    head = "Nothing can go so far" if bool(getattr(snap, "partial", False)) else "Nothing can go"
+    line = f"{head}: {shown}" + (f" and {rest} more" if rest else "")
+    tip = "Why each folder stays, as the last read judged it:\n" + "\n".join(f"{words}: {n}" for words, n in pairs)
+    return line, tip
+
+
+def wt_aside_line(snap: Any) -> str:
+    """``Moved aside earlier: 3 folders, 1.2 GB`` from ``WorktreeSnapshot.aside`` (SPEC-CAPACITY
+    18.2): the ``.ccd-trash`` folders an earlier tool left beside the repositories. Never a name
+    of theirs; ``at least`` while the walk was partial; ``size not read`` without a figure. Empty
+    when there is no aside (none found, or the read did not get there)."""
+    aside = getattr(snap, "aside", None) if snap is not None else None
+    if aside is None:
+        return ""
+    try:
+        count = int(getattr(aside, "count", 0) or 0)
+    except (TypeError, ValueError):
+        return ""
+    if count <= 0:
+        return ""
+    from .. import capacity as C
+
+    size = getattr(aside, "size_min", None)
+    if size is None:
+        size_s = "size not read"
+    else:
+        size_s = ("at least " if bool(getattr(aside, "partial", False)) else "") + C.fmt_size(int(size))
+    return f"Moved aside earlier: {count} folder{'' if count == 1 else 's'}, {size_s}"
+
+
 def _last_part(value: Any, limit: int = 32) -> str:
     """The last path part of *value*, one line, at most *limit* characters: a name the engine
     gives is a name, and anything shaped like a path is cut to its last part before drawing."""
@@ -1711,6 +1905,37 @@ def app_offer_for(holder: MemoryHolder, apps: Any) -> Any | None:
         if str(getattr(offer, "key", "") or "") == holder.key:
             return offer
     return None
+
+
+def holder_quit_reach(holder: MemoryHolder, offer: Any | None) -> int | None:
+    """The bytes a quit of *holder*'s app reaches when that is less than the row's figure, else
+    ``None``. A row is a whole Capacity group (the container VM's holds every runtime's VM), but
+    a quit reaches only what its offer measured (``AppOffer.footprint``), the figure its sheet
+    shows: a promise beside the row names that, never the group's (SPEC-CAPACITY 17.7)."""
+    if holder.system or offer is None:
+        return None
+    reach = getattr(offer, "footprint", None)
+    if isinstance(reach, bool) or not isinstance(reach, int) or reach <= 0 or reach >= holder.bytes:
+        return None
+    return int(reach)
+
+
+def holder_quit_words(holder: MemoryHolder, offer: Any | None) -> str:
+    """``Quit frees about 4.6 GB of it`` where a quit reaches less than the row's figure, else
+    ``""``: the one spelling the row's tooltip and its accessibility words use."""
+    from .. import capacity as C
+
+    reach = holder_quit_reach(holder, offer)
+    return "" if reach is None else f"Quit frees about {C.fmt_size(reach)} of it"
+
+
+def holder_tip(holder: MemoryHolder, offer: Any | None) -> str:
+    """*holder*'s tooltip sentence: its own, or, where a quit reaches less than its figure, the
+    figure and what the quit frees (:func:`holder_quit_words`), never a promise of the whole."""
+    from .. import capacity as C
+
+    words = holder_quit_words(holder, offer)
+    return f"{holder.title}: {C.fmt_size(holder.bytes)}. {words}." if words else holder.tip
 
 
 def holder_app_pills(holder: MemoryHolder, offer: Any | None) -> tuple[str, ...]:
@@ -1937,6 +2162,207 @@ def mac_answer(room: Any, cap: Any = None) -> MacAnswer:
 def mac_ends(room: Any) -> tuple[Any, ...]:
     """The sessions the widget offers to end: exactly the rows whose ``can_end`` holds."""
     return tuple(ln for ln in tuple(getattr(room, "sessions", ()) or ()) if bool(getattr(ln, "can_end", False)))
+
+
+# ---------------------------------------------------------------------------
+# What needs you, and the other tools in the room (SPEC-CAPACITY 17.1, 17.2, 17.4)
+# ---------------------------------------------------------------------------
+#
+# The words are the model's: ``needs.build`` and ``vendors.build`` make every sentence, word and
+# tip once, and a surface prints them as given. These readers only find them on a snapshot that
+# may predate them (``getattr`` with a default), match an item to its row, and say what a missing
+# or unreadable figure is: nothing drawn, never a zero that was not counted.
+
+def mac_needs(snapshot: Any) -> Any | None:
+    """The snapshot's needs-you answer (``UiSnapshot.needs``), or ``None`` when this build of the
+    app publishes none yet."""
+    return getattr(snapshot, "needs", None)
+
+
+def needs_sentence(needs: Any) -> str:
+    """The answer's own sentence, ``""`` when there is no answer or no item."""
+    return " ".join(str(getattr(needs, "sentence", "") or "").split()) if needs is not None else ""
+
+
+def needs_count(needs: Any) -> int:
+    """How many items need the person now (``needs.count``: the blocked ones are not in it); 0
+    when there is no answer or the count is not a whole number, so nothing is drawn for it."""
+    raw = getattr(needs, "count", 0) if needs is not None else 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return max(0, raw)
+
+
+def need_items_by_row(needs: Any) -> dict[tuple[int, int], Any]:
+    """Each item keyed by its session's ``(pid, start_us)``: a row matches only on both, so a
+    reused pid never carries another session's words. An item whose pid or start was not read
+    matches no row. When two items name one session the first (the model's order) is kept."""
+    out: dict[tuple[int, int], Any] = {}
+    for item in tuple(getattr(needs, "items", ()) or ()) if needs is not None else ():
+        pid, start = getattr(item, "pid", None), getattr(item, "start_us", None)
+        if isinstance(pid, bool) or isinstance(start, bool) or not isinstance(pid, int) or not isinstance(start, int):
+            continue
+        out.setdefault((pid, start), item)
+    return out
+
+
+def mac_vendors(snapshot: Any) -> tuple[Any, ...]:
+    """The vendor lines (``UiSnapshot.vendors``) that have words to draw, in the model's order."""
+    return tuple(v for v in tuple(getattr(snapshot, "vendors", ()) or ()) if str(getattr(v, "text", "") or "").strip())
+
+
+# ---- Wave 7 on the Mac tab (SPEC-CAPACITY 19.7) ---------------------------------------------------
+#
+# Every object here comes from another module (``mcp``, ``tuning``, ``containers``,
+# ``codex_sessions``) and is read with ``getattr`` and a default, so a build without it draws the
+# page of wave 6. The words are the model's own, printed as given: these functions pick and clean
+# whitespace, they never compose a sentence about a server, a habit or a session.
+
+
+def _one_line(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _names_figure(item: Any) -> tuple[str, str] | None:
+    """``(names, figure)`` of a row the engine split (SPEC-CAPACITY 19.1, 19.4 as joined): a too
+    narrow submenu cuts the names and keeps the figure. An item with no split gives its whole
+    ``text`` as names; ``None`` when it has no words at all."""
+    names, figure = _one_line(getattr(item, "names", "")), _one_line(getattr(item, "figure", ""))
+    if names:
+        return names, figure
+    text_s = _one_line(getattr(item, "text", ""))
+    return (text_s, "") if text_s else None
+
+
+def vendor_session_rows(vendor: Any) -> tuple[tuple[str, str, str], ...]:
+    """A vendor line's proven sessions (``VendorLine.rows``, SPEC-CAPACITY 19.4) as ``(names,
+    figure, tip)`` in the model's order, each with words; ``()`` for a line with none, which then
+    draws exactly as it did before the field existed (no submenu, no chevron)."""
+    out: list[tuple[str, str, str]] = []
+    for row in tuple(getattr(vendor, "rows", ()) or ()):
+        pair = _names_figure(row)
+        if pair is not None:
+            out.append((pair[0], pair[1], str(getattr(row, "tip", "") or "")))
+    return tuple(out)
+
+
+def mcp_line(snapshot: Any) -> tuple[str, tuple[tuple[str, str, str], ...]]:
+    """The Memory page's MCP line (SPEC-CAPACITY 19.1): ``McpCost.sentence`` and each kind's
+    ``(names, figure, tip)``. ``("", ())`` when there is no cost or its sentence is empty: no
+    server runs, and a line saying so would be a figure nobody needs."""
+    cost = getattr(snapshot, "mcp", None)
+    sentence = _one_line(getattr(cost, "sentence", "")) if cost is not None else ""
+    if not sentence:
+        return "", ()
+    kinds = []
+    for kind in tuple(getattr(cost, "kinds", ()) or ()):
+        pair = _names_figure(kind)
+        if pair is not None:
+            kinds.append((pair[0], pair[1], str(getattr(kind, "tip", "") or "")))
+    return sentence, tuple(kinds)
+
+
+def mcp_idle_words(snapshot: Any) -> str:
+    """``7 of the 10 sessions that run them called none since yesterday.`` from
+    ``McpCost.idle_sessions``, for the MCP line's tooltip; ``""`` when that count is unknown
+    (``None``): an unknown count is never a "called none". The calls are today's and yesterday's
+    (``AttributionStore.mcp_calls_recent``, Y8 of the wave 7 fix round), so the words say since
+    yesterday: five minutes past midnight a session that worked all evening is not idle."""
+    cost = getattr(snapshot, "mcp", None)
+    idle = _read_count(getattr(cost, "idle_sessions", None)) if cost is not None else None
+    sessions = _read_count(getattr(cost, "sessions", None)) if cost is not None else None
+    if idle is None or not sessions or idle > sessions:
+        return ""
+    return f"{idle} of the {sessions} sessions that run them called none since yesterday."
+
+
+def tuning_lines(snapshot: Any) -> tuple[tuple[str, str], ...]:
+    """The tuning findings (``TuningReport.findings``, SPEC-CAPACITY 19.2) as ``(text, tip)``, in
+    the report's order: a finding is ``(key, text, tip)``. A finding with no words, or not of
+    that shape, is skipped rather than guessed at; ``()`` when the report has none."""
+    report = getattr(snapshot, "tuning", None)
+    out: list[tuple[str, str]] = []
+    for finding in tuple(getattr(report, "findings", ()) or ()) if report is not None else ():
+        try:
+            _key, text_s, tip = finding
+        except (TypeError, ValueError):
+            continue
+        text_s = _one_line(text_s)
+        if text_s:
+            out.append((text_s, str(tip or "")))
+    return tuple(out)
+
+
+CONTAINERS_UNREAD = "Containers not read yet"
+CONTAINERS_FAILED = "Containers could not be listed"
+CONTAINERS_NONE = "No container is running"
+CONTAINERS_UNREAD_TIP = ("They are read when this page opens, at most once a minute, and never while memory is "
+                         "critical. The list fills in here when the read ends.")
+
+
+def _size_or_unknown(value: Any) -> str:
+    from .. import capacity as C
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return "unknown"
+    return C.fmt_size(value)
+
+
+def container_lines(read: Any) -> tuple[tuple[str, str, str], ...]:
+    """The container row's submenu lines (SPEC-CAPACITY 19.3) as ``(left, right, tip)``: each
+    container's own name with its memory and limit, then the read's advice as a line; when the
+    read failed, one line that says the containers could not be listed, its note in the tip.
+    A name is printed as the tool printed it (whitespace folded), never joined to anything; a
+    size that was not read is ``unknown``, never zero. A read ends with ``read HH:MM`` from its
+    own ``read_at``, so a list kept from an earlier opening never reads as now."""
+    if read is None:
+        return ((CONTAINERS_UNREAD, "", CONTAINERS_UNREAD_TIP),)
+    stamp = _container_read_stamp(read)
+    if not bool(getattr(read, "ok", False)):
+        note = _one_line(getattr(read, "note", ""))
+        return ((CONTAINERS_FAILED, "", note or CONTAINERS_FAILED),) + stamp
+    out: list[tuple[str, str, str]] = []
+    for row in tuple(getattr(read, "rows", ()) or ()):
+        try:
+            name, used, limit = row
+        except (TypeError, ValueError):
+            continue
+        name_s = _one_line(name)
+        if not name_s:
+            continue
+        used_s, limit_s = _size_or_unknown(used), _size_or_unknown(limit)
+        out.append((name_s, f"{used_s} · limit {limit_s}", f"{name_s}: {used_s} in use, limit {limit_s}"))
+    if not out:
+        out.append((CONTAINERS_NONE, "", ""))
+    advice = _one_line(getattr(read, "advice", ""))
+    if advice:
+        # A submenu title is cut at its width (about 60 characters, ``app.WORKTREE_ROW_TITLE_W``):
+        # the sentence goes on as many lines as it needs, each with the whole sentence as its tip.
+        import textwrap
+
+        out += [(part, "", advice) for part in textwrap.wrap(advice, CONTAINER_ADVICE_CHARS)]
+    return tuple(out) + stamp
+
+
+def _container_read_stamp(read: Any) -> tuple[tuple[str, str, str], ...]:
+    """``(("read 14:02", "", tip),)`` from the read's own ``read_at`` (:func:`wt_clock`), or ``()``
+    when it carries no usable time: a time not read is not drawn."""
+    import math
+
+    at = getattr(read, "read_at", None)
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at) or at <= 0:
+        return ()
+    clock = wt_clock(float(at))
+    if clock == "unknown":
+        return ()
+    return ((f"read {clock}", "", f"The containers were read at {clock}. They are read again when this page "
+                                  "opens, at most once a minute."),)
+
+
+CONTAINER_ADVICE_CHARS = 56
+"""The longest line of the advice in the container row's submenu: a 400 pt submenu title holds
+about 61 characters of the 14 pt menu font (measured on 5 December 2026: 54 characters of the
+advice were 347 pt), so a line of 56 is never cut."""
 
 
 # ---------------------------------------------------------------------------

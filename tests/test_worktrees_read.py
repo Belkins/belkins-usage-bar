@@ -143,7 +143,9 @@ class _Repo:
         kw.setdefault("trash_dir", str(self.trash))
         kw.setdefault("table", _Table())
         eng = WorktreeEngine(**kw)
-        eng.discover([str(self.main)], [])
+        # Found through a process folder, not a session: a registry session the process table does
+        # not show keeps every folder under 24 hours old (SPEC 17.6).
+        eng.discover([], [str(self.main)])
         return eng
 
 

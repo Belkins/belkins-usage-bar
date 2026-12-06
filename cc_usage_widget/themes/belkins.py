@@ -29,7 +29,7 @@ import inspect
 import math
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from ..belkins_game import (
@@ -140,11 +140,16 @@ def get_active_tab() -> str:
 
 
 def set_active_tab(tab_id: str) -> None:
+    """Show *tab_id*. The Mac tab shown from another tab with its Memory page chosen is an
+    opening of that page (SPEC-CAPACITY 19.3, :func:`_containers_opened`)."""
     global _ACTIVE_TAB, _LAST_CFG_NOTE
     if any(t[0] == tab_id for t in ALL_TABS):
-        if tab_id != _ACTIVE_TAB:
+        was = _ACTIVE_TAB
+        if tab_id != was:
             _LAST_CFG_NOTE = ""
         _ACTIVE_TAB = tab_id
+        if tab_id == "mac" and was != "mac" and _MAC_PAGE == "memory":
+            _containers_opened()
 
 
 def get_cfg_subtab() -> str:
@@ -3621,15 +3626,27 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
 # ------------------------------------------ Interactive Tabs, Dex & Shop ---
 
 
-def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
+def _tab_count_s(n: int) -> str:
+    """The count a tab carries after its label: nothing at zero, ``99+`` past 99 (a count that
+    would not fit is never cut to a wrong number)."""
+    return "" if n <= 0 else ("99+" if n > 99 else str(n))
+
+
+def _tab_bar_block(claude_count: int, codex_count: int, mac_count: int = 0, mac_tip: str = "") -> Block:
     """Spacious 5-tab primary bar (`Hub | Claude | Codex | Mac | AGY`, 336 pt) with a bottom energy bar.
 
     ``Evo``/``Vault`` live behind the command header's pills and ``Settings`` behind the dock's
     gear, so no pill is narrower than 58 pt and no label ever collides with its symbol. While one
     of those secondary views is open no primary pill is lit, which is what tells the eye it is
     off the main row.
+
+    The Mac tab carries how many sessions need the person now (``needs.count``, SPEC-CAPACITY
+    17.4) after its label, in the warning colour, whatever tab is open: the person learns that a
+    session waits without opening the Mac tab. Nothing is drawn at zero. *mac_tip* is the
+    answer's own sentence, added to the bar's tooltip while the count shows.
     """
     del claude_count, codex_count
+    mac_s = _tab_count_s(int(mac_count or 0))
     bar_w = W - 2 * CARD_X
     bounds = _tab_bounds()
     bar_h = 32.0
@@ -3697,15 +3714,19 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
             ic_name = _TAB_ICONS.get(tab_id, game_icons.get(tab_id, "sparkles"))
             fk_lbl = "tab"
             tw_lbl = text_w(pen, label, fk_lbl)
+            count_s = mac_s if tab_id == "mac" else ""
+            cw = (text_w(pen, count_s, "tab") + 3.0) if count_s else 0.0
             ic_sz = 8.5
             ic_adv = 14.0
-            tot_w = ic_adv + tw_lbl
+            tot_w = ic_adv + tw_lbl + cw
             start_x = tx + max(4.0, (seg_w - tot_w) / 2.0)
             mid_y = y + 15.0
             sw = symbol(pen, ic_name, start_x, mid_y, ic_sz, ic_role, "semibold")
             txt_x = start_x + max(ic_adv, (sw + 4.0) if sw > 0 else ic_adv)
-            txt_x = min(txt_x, (tx1 - 3.0) - tw_lbl)
-            avail_w = max(10.0, (tx1 - 3.0) - txt_x)
+            txt_x = min(txt_x, (tx1 - 3.0) - tw_lbl - cw)
+            avail_w = max(10.0, (tx1 - 3.0) - txt_x - cw)
+            if count_s:
+                text(pen, count_s, "tab", "warn_text", txt_x + tw_lbl + 3.0, y + 18.8)
             text(
                 pen,
                 label,
@@ -3729,15 +3750,16 @@ def _tab_bar_block(claude_count: int, codex_count: int) -> Block:
         cur = ids.index(_ACTIVE_TAB) if _ACTIVE_TAB in ids else -1
         set_active_tab(ids[(cur + 1) % len(ids)])
 
+    need_s = f"\nMac: {mac_tip}" if mac_s and mac_tip else ""
     return Block(
         total_h,
         paint,
         key="belkins-tab-bar",
         tooltip=(
             "Switch Belkins Command Center tabs (Hub, Claude, Codex, Mac, AGY).\n"
-            "Evo & Vault: click Lv / ✦ in the header · Settings: ⚙ in the dock"
+            "Evo & Vault: click Lv / ✦ in the header · Settings: ⚙ in the dock" + need_s
         ),
-        ax="Belkins Tabs: Hub, Claude, Codex, Mac, AGY",
+        ax="Belkins Tabs: Hub, Claude, Codex, Mac, AGY" + (f". Mac: {mac_tip}" if mac_s and mac_tip else ""),
         action=cycle_tab,
         on_click_x=on_click_x,
         keep_open=True,
@@ -5452,11 +5474,75 @@ def get_mac_page() -> str:
     return _MAC_PAGE
 
 
+_CONTAINERS_ASK: Callable[[], Any] | None = None
+"""``ThemeActions.containers_read`` of the Memory page of the Mac tab built from the newest
+snapshot, when that page has a container row, else ``None``: what an opening of the Memory page
+asks (SPEC-CAPACITY 19.3). :func:`build` clears it, so an older build's actions never ask."""
+
+_MAC_BUILT: bool = False
+"""Whether the Mac tab was built from the newest snapshot (:func:`build` clears it)."""
+
+_CONTAINERS_PENDING: bool = False
+"""An opening seen before the Mac tab was built from the newest snapshot (a click on the Mac tab
+builds it a moment later): served once by the tab's builder, while the page is still shown."""
+
+
+def _containers_page_shown() -> bool:
+    return _ACTIVE_TAB == "mac" and _MAC_PAGE == "memory"
+
+
+def _ask_containers(ask: Callable[[], Any]) -> None:
+    try:
+        ask()
+    except Exception:  # an ask that fails changes no page and draws nothing
+        pass
+
+
+def _containers_opened() -> None:
+    """One opening of the Memory page: ask the worker for one read of the containers.
+
+    Called when the Mac page becomes Memory from another page, when the shown tab becomes the
+    Mac tab with the Memory page on it, and when the menu opens on both (:func:`menu_opened`).
+    A rebuild is never an opening (the menu rebuilds every few seconds; the worker's own bound
+    is once a minute) and a click on the page already shown is none. Only while the page is
+    shown and has a container row: with no row there is nothing to show the read in. Before the
+    Mac tab is built from the newest snapshot the opening is remembered for its builder."""
+    global _CONTAINERS_PENDING
+    if not _containers_page_shown():
+        _CONTAINERS_PENDING = False
+        return
+    ask = _CONTAINERS_ASK
+    if ask is None:
+        _CONTAINERS_PENDING = not _MAC_BUILT
+        return
+    _CONTAINERS_PENDING = False
+    _ask_containers(ask)
+
+
+def _mac_tab_built() -> None:
+    """The Mac tab's builder has run from the newest snapshot: serve an opening that came first."""
+    global _MAC_BUILT, _CONTAINERS_PENDING
+    _MAC_BUILT = True
+    pending, _CONTAINERS_PENDING = _CONTAINERS_PENDING, False
+    ask = _CONTAINERS_ASK
+    if pending and ask is not None and _containers_page_shown():
+        _ask_containers(ask)
+
+
+def menu_opened() -> None:
+    """The menu opened (``app``'s menu delegate): an opening of the Memory page when it and the
+    Mac tab are the ones shown, since the page stays chosen between openings."""
+    _containers_opened()
+
+
 def set_mac_page(page: str) -> None:
-    """Show *page* of the Mac tab; an unknown page is ignored."""
+    """Show *page* of the Mac tab; an unknown page is ignored. The Memory page shown from
+    another page is an opening of it (:func:`_containers_opened`)."""
     global _MAC_PAGE
     if page in MAC_PAGES:
-        _MAC_PAGE = page
+        was, _MAC_PAGE = _MAC_PAGE, page
+        if page == "memory" and was != "memory":
+            _containers_opened()
 
 
 def _mac_page_shown(built: frozenset[str]) -> str:
@@ -5486,12 +5572,17 @@ class _SubmenuRef(list):
     """A ``block_ref`` that hands its block a native submenu (``submenu_rows``) as the card
     builds it: the app attaches those rows to the block's menu item."""
 
-    def __init__(self, rows: Any) -> None:
+    def __init__(self, rows: Any, live_rows: Callable[[Any], Any] | None = None) -> None:
         super().__init__()
         self.rows = rows
+        self.live_rows = live_rows
 
     def append(self, blk: Any) -> None:
         blk.submenu_rows = self.rows
+        if self.live_rows is not None:
+            # The rows made again from a newer snapshot while the menu is open (the app's
+            # live fill): a read that ends after the menu opened reaches the open submenu.
+            blk.live_rows = self.live_rows
         super().append(blk)
 
 
@@ -5668,13 +5759,31 @@ def _mac_section(label: str, right: str = "") -> Callable[[Any, float], float]:
 
 
 def _mac_back(title: str, back_to: str) -> Callable[[Any, float], float]:
-    """A page's back row: a round ``‹ Mac`` (or ``‹ Worktrees``) pill and the page's title."""
+    """A page's back row: a round ``‹ Mac`` (or ``‹ Worktrees``) pill and the page's title.
+
+    A title too wide for the row (the Sessions heading of SPEC-CAPACITY 18.1, ``Sessions · 12 ·
+    average 610 MB · largest 1.9 GB``) is never cut: its leading ``·`` parts that fit stay in the
+    title and the rest go on one caption line under it, as given."""
+    m = _Measure()
+    bw0 = text_w(m, back_to, "secondary_med") + 24.0 + 14.0
+    avail = X1 - (X0 - 2.0 + bw0 + 10.0)
+    head, rest = title, ""
+    if text_w(m, title, "title") > avail and title.count(" · ") >= 2:
+        # The name and its count stay the title; the figures after them share the line below.
+        parts = title.split(" · ")
+        head, rest = " · ".join(parts[:2]), " · ".join(parts[2:])
+
     def draw(pen: Any, y0: float) -> float:
         bw = _mac_button(pen, back_to, X0 - 2.0, y0 + 9.0, "quiet", icon="chevron.left")
-        tw = text_w(pen, title, "title")
+        tw = text_w(pen, head, "title")
         left = max(X0 + bw + 10.0, (W - tw) / 2.0)
-        text(pen, title, "title", "label", left, y0 + 26.0, maxw=X1 - left)
-        return y0 + 42.0
+        text(pen, head, "title", "label", left, y0 + 26.0, maxw=X1 - left)
+        if not rest:
+            return y0 + 42.0
+        rw = text_w(pen, rest, "caption")
+        r_left = max(X0 + bw + 10.0, (W - rw) / 2.0)
+        text(pen, rest, "caption", "belkins_cmm_sub", r_left, y0 + 41.0, maxw=X1 - r_left)
+        return y0 + 50.0
 
     return draw
 
@@ -5796,11 +5905,15 @@ def _wall_tone(share: float | None) -> str:
 
 @dataclass(frozen=True)
 class MacOverviewFold:
-    """The overview's folds, in the order SPEC-CAPACITY 15.8 gives."""
+    """The overview's folds, in the order SPEC-CAPACITY 15.8 gives, then (wave 5) the holder line:
+    with the needs line under the answer card a running batch of another group (which keeps the
+    disk card whole) ran 17 pt past 760, and the biggest holder is also on the Memory page. The
+    needs line itself never folds."""
 
     key_full: bool = True
     idle_two: bool = True
     disk_full: bool = True
+    holder: bool = True
 
 
 def _mac_overview_folds() -> Any:
@@ -5810,7 +5923,9 @@ def _mac_overview_folds() -> Any:
     yield fold
     fold = replace(fold, idle_two=False)
     yield fold
-    yield replace(fold, disk_full=False)
+    fold = replace(fold, disk_full=False)
+    yield fold
+    yield replace(fold, holder=False)
 
 
 def _mac_state_pill(snapshot: Any, room: Any, view: Any) -> tuple[str, str]:
@@ -5877,6 +5992,26 @@ def _mac_answer_card(snapshot: Any, room: Any, view: Any, parts: Any, ans: Any, 
     return card
 
 
+def _mac_needs_card(snapshot: Any) -> _Card | None:
+    """The needs-you sentence under the answer card (SPEC-CAPACITY 17.4), in the model's own
+    words: the warning colour while something needs the person now, quiet when only blocked
+    sessions are left, absent when the sentence is empty. A click opens Sessions, where each row
+    says what it needs. It never folds: it is the answer to "which session needs me"."""
+    from . import mac_needs, needs_count, needs_sentence
+
+    needs = mac_needs(snapshot)
+    sentence = needs_sentence(needs)
+    if not sentence:
+        return None
+    role = "warn_text" if needs_count(needs) > 0 else "belkins_cmm_sub"
+    card = _Card("belkins_card", "belkins_card_edge", rule="belkins_cmm_aqua")
+    card.add(_mac_text_lines(sentence, role, "caption_med", top=17.0, icon="hand.raised.fill", chevron=True),
+             key="mac-needs", action=_go("sessions"), keep_open=True, ax=sentence + ". Opens Sessions.",
+             tooltip=sentence + "\nOpens Sessions: each row says what it needs.", **ROW_HL)
+    card.add(_gap(4.0), key="mac-needs-foot")
+    return card
+
+
 def _mac_gain(savers: dict[str, Any]) -> tuple[str, str]:
     """The figure the person gets back and what it comes from, from the savers alone."""
     from .. import capacity as C
@@ -5900,7 +6035,7 @@ def _mac_gain_card(snapshot: Any, actions: Any, room: Any, view: Any, parts: Any
     one line naming the biggest holder when there is nothing."""
     from .. import capacity as C
     from .. import control as CTL
-    from . import leftover_action, mac_ends, mac_savers, memory_holders
+    from . import app_offer_for, holder_tip, leftover_action, mac_ends, mac_savers, memory_holders
 
     cap = getattr(snapshot, "capacity", None)
     savers = {str(s.key): s for s in mac_savers(room)}
@@ -5911,7 +6046,8 @@ def _mac_gain_card(snapshot: Any, actions: Any, room: Any, view: Any, parts: Any
             line_s, tip = "Memory not read yet", "The Mac's memory has not been read, or the reading is old."
         elif holders:
             h = holders[0]
-            line_s, tip = f"Nothing to end now · holding most: {h.title} {C.fmt_size(h.bytes)}", h.tip
+            line_s = f"Nothing to end now · holding most: {h.title} {C.fmt_size(h.bytes)}"
+            tip = holder_tip(h, app_offer_for(h, getattr(snapshot, "apps", ()) or ()))
         else:
             line_s, tip = "Nothing to end now", "No idle session can be ended and nothing was left behind."
         card.add(_mac_text_lines(line_s, "belkins_cmm_sub", "caption_med", top=17.0, icon="memorychip"),
@@ -5926,7 +6062,10 @@ def _mac_gain_card(snapshot: Any, actions: Any, room: Any, view: Any, parts: Any
         text(pen, "from " + what, "secondary", "belkins_cmm_sub", X0 + w + 8.0, y0 + 21.0, maxw=W_INNER - w - 8.0)
         return y0 + 30.0
 
-    card.add(draw_gain, key="mac-gain", ax=f"{figure} from {what}", tooltip=f"{figure} from {what}")
+    gain_tip = f"{figure} from {what}"
+    if holders and not fold.holder:
+        gain_tip += f"\nHolding most: {holders[0].title} {C.fmt_size(holders[0].bytes)}"
+    card.add(draw_gain, key="mac-gain", ax=f"{figure} from {what}", tooltip=gain_tip)
     end = _act(actions, "session_end")
     ends = mac_ends(room) if "idle_sessions" in savers else ()
     shown = ends[: (2 if fold.idle_two and len(ends) <= 2 else 1)] if ends else ()
@@ -5981,11 +6120,11 @@ def _mac_gain_card(snapshot: Any, actions: Any, room: Any, view: Any, parts: Any
         far = f"about {C.fmt_size(parts.over)} more is claimed than the Mac holds; this gives back {figure}"
         card.add(_mac_text_lines(far[:1].upper() + far[1:], "belkins_cmm_sub", "caption"), key="mac-gain-far", ax=far,
                  tooltip=far)
-    if holders:
+    if holders and fold.holder:
         h = holders[0]
         hold_s = f"Holding most: {h.title} {C.fmt_size(h.bytes)}"
-        card.add(_mac_text_lines(hold_s, "belkins_cmm_sub", "caption_med"), key="mac-gain-holder", tooltip=h.tip,
-                 ax=hold_s)
+        card.add(_mac_text_lines(hold_s, "belkins_cmm_sub", "caption_med"), key="mac-gain-holder",
+                 tooltip=holder_tip(h, app_offer_for(h, getattr(snapshot, "apps", ()) or ())), ax=hold_s)
     card.add(_gap(6.0), key="mac-gain-foot")
     return card
 
@@ -6042,7 +6181,7 @@ def _mac_disk_card(snapshot: Any, actions: Any, room: Any, fold: MacOverviewFold
     chevron. While the machine half is ``no`` it folds to one line, so a disk clean-up is never
     the loudest control while memory is the problem."""
     from .. import capacity as C
-    from . import worktree_tiers, wt_size_of, wt_size_text
+    from . import worktree_tiers, wt_size_of, wt_size_text, wt_why_none_line
 
     snap = getattr(snapshot, "worktrees", None)
     if snap is None:
@@ -6065,12 +6204,15 @@ def _mac_disk_card(snapshot: Any, actions: Any, room: Any, fold: MacOverviewFold
         card.add(_gap(4.0), key="mac-disk-foot")
         return card
     machine_no = room is not None and str(room.start.machine) == "no"
+    # SPEC-CAPACITY 18.2: when no group may go (nothing in Can go, Made by you or Codex, or Hold
+    # local files), the card says why from the engine's own counts instead of a bare "no".
+    why_s, why_tip = ("", "") if any(t in by for t in _MAC_MOVES) else wt_why_none_line(snap)
     if moving is None and (machine_no or not fold.disk_full):
         line_s = (f"Disk: {safe.count} worktree{'' if safe.count == 1 else 's'} can go, {safe.size_text}" if safe
-                  else "Disk: no worktree can go without a look")
+                  else why_s or "Disk: no worktree can go without a look")
         card.add(_mac_text_lines(line_s, "label", "caption_med", top=17.0, icon="internaldrive", chevron=True),
                  key="mac-disk-line", action=_go("worktrees"), keep_open=True, ax=line_s + ". Opens Worktrees.",
-                 tooltip=line_s + "\nOpens Worktrees.", **ROW_HL)
+                 tooltip=line_s + (f"\n{why_tip}" if why_s and not safe else "") + "\nOpens Worktrees.", **ROW_HL)
         card.add(_gap(4.0), key="mac-disk-foot")
         return card
     m = getattr(getattr(snapshot, "capacity", None), "machine", None)
@@ -6098,6 +6240,9 @@ def _mac_disk_card(snapshot: Any, actions: Any, room: Any, fold: MacOverviewFold
             _mac_move_button(card, actions, "safe", safe.rows, "filled", "mac-disk-move", moving)
     elif moving is not None and moving_tier == "safe":
         _mac_moving_parts(card, actions, moving, "mac-disk-moving")
+    elif why_s:
+        card.add(_mac_text_lines(why_s, "label", "caption_med", top=16.0), key="mac-disk-none", ax=why_s,
+                 tooltip=f"{why_s}\n{why_tip}")
     else:
         card.add(_mac_text_lines("No worktree can go without a look", "label", "secondary_med", top=16.0),
                  key="mac-disk-none", ax="No worktree can go without a look")
@@ -6172,8 +6317,10 @@ def _stack_h(cards: list[_Card | None]) -> float:
 def _mac_overview(snapshot: Any, actions: Any, room: Any, view: Any, parts: Any, ans: Any,
                   current: bool) -> list[_Card | None]:
     chosen: list[_Card | None] = []
+    needs = _mac_needs_card(snapshot)
     for fold in _mac_overview_folds():
         chosen = [_mac_answer_card(snapshot, room, view, parts, ans, fold),
+                  needs,
                   _mac_gain_card(snapshot, actions, room, view, parts, fold, current),
                   _mac_disk_card(snapshot, actions, room, fold, ans),
                   _mac_pages_card(room, snapshot)]
@@ -6214,10 +6361,32 @@ _SES_COL_ACCT = 22.0
 _SES_COL_GAP = 6.0
 
 
-def _ses_group(line: Any) -> str:
+_NEED_TEXT = {"asking": "warn_text", "waiting": "warn_text", "open": "good_text", "credits": "crit_text",
+              "blocked": "crit_text"}
+"""An item's words take its kind's colour: what the person can do now warns, what can go on is
+good, a stop the person cannot lift yet is critical."""
+_NEED_DOT = {"asking": "belkins_warn_fill", "waiting": "belkins_warn_fill", "open": "belkins_good_fill",
+             "credits": "belkins_crit_fill", "blocked": "belkins_crit_fill"}
+_NEED_FOLD_ORDER = ("blocked", "credits", "open", "waiting", "asking")
+"""The order rows that wait for the person fold in, past every quiet, background and working row:
+the reverse of ``needs.KINDS`` (SPEC-CAPACITY 17.1), so a session that asks for an account, which
+wins over every other kind, is the last to fold."""
+
+
+def _need_words_fit(words: str) -> bool:
+    """Whether an item's words fit the 54 pt right cell whole at the caption size. The model makes
+    them to fit (SPEC-CAPACITY 17.1); a row whose words do not is drawn with its own state cell and
+    the words in its tooltip, so they are never cut and never run into the memory column."""
+    return bool(words) and text_w(_Measure(), words, "caption") <= _SES_COL_RIGHT
+
+
+def _ses_group(line: Any, item: Any = None) -> str:
+    """The group a row is drawn in. A session the needs-you answer lists waits for the person
+    whatever its process looks like (one asking which account to use can read as idle), so it is
+    drawn under "Waiting for you" and folds with those rows, never with the quiet ones."""
     if bool(getattr(line, "can_end", False)):
         return "end"
-    if line.state in _MAC_NEEDS_YOU:
+    if line.state in _MAC_NEEDS_YOU or item is not None:
         return "wait"
     if line.state == "working":
         return "work"
@@ -6226,25 +6395,68 @@ def _ses_group(line: Any) -> str:
     return "quiet"
 
 
-def _ses_folds(sessions: tuple[Any, ...]) -> Any:
+def _ses_folds(sessions: tuple[Any, ...], items: dict[int, Any] | None = None) -> Any:
     """Rows folded into ``+N more``: the quiet group first, then the background, then working,
-    the smallest first in each. A row that can be ended or waits for the person never folds."""
+    the smallest first in each. A row that can be ended or waits for the person does not fold
+    here; :func:`_ses_folds_more` takes those, only once all of these are folded."""
+    items = items or {}
     yield frozenset()
     order = {id(ln): i for i, ln in enumerate(sessions)}
     hidden: list[Any] = []
     for g in ("quiet", "back", "work"):
-        rows = sorted((ln for ln in sessions if _ses_group(ln) == g),
+        rows = sorted((ln for ln in sessions if _ses_group(ln, items.get(id(ln))) == g),
                       key=lambda ln: (-1 if ln.footprint is None else int(ln.footprint), -order[id(ln)]))
         for ln in rows:
             hidden.append(ln)
             yield frozenset(id(x) for x in hidden)
 
 
+def _ses_wait_since(line: Any, item: Any) -> float | None:
+    """When the row began to wait: the item's own ``since``, else the row's state stamp."""
+    since = getattr(item, "since", None) if item is not None else None
+    if since is None:
+        since = getattr(line, "state_since", None)
+    try:
+        return None if since is None else float(since)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ses_folds_more(sessions: tuple[Any, ...], start: frozenset[int], items: dict[int, Any] | None = None) -> Any:
+    """The folds past :func:`_ses_folds` (SPEC-CAPACITY 17.4 as built, 17.10), each one row more
+    than *start*: first the rows that can be ended, the smallest first (ending one is
+    housekeeping, and each keeps its End in the ``+N more`` submenu), then the rows that wait
+    for the person (blocked first and an ask last, :data:`_NEED_FOLD_ORDER`; within a kind the
+    shortest wait first, a wait whose start was not read before any known one). So on a fleet
+    too big for the page the rows still drawn are the longest waits: they answer "which
+    terminal next". Every row folded here is still one click away in the submenu."""
+    items = items or {}
+    order = {id(ln): i for i, ln in enumerate(sessions)}
+    waiting = _NEED_FOLD_ORDER.index("waiting")
+
+    def wait_key(ln: Any) -> tuple[Any, ...]:
+        item = items.get(id(ln))
+        kind = str(getattr(item, "kind", "") or "") if item is not None else ""
+        rank = _NEED_FOLD_ORDER.index(kind) if kind in _NEED_FOLD_ORDER else waiting
+        since = _ses_wait_since(ln, item)
+        return (rank, since is not None, -(since or 0.0), -order[id(ln)])
+
+    hidden = set(start)
+    waits = sorted((ln for ln in sessions if id(ln) not in hidden and _ses_group(ln, items.get(id(ln))) == "wait"),
+                   key=wait_key)
+    ends = sorted((ln for ln in sessions if id(ln) not in hidden and _ses_group(ln, items.get(id(ln))) == "end"),
+                  key=lambda ln: (-1 if ln.footprint is None else int(ln.footprint), -order[id(ln)]))
+    for ln in ends + waits:
+        hidden.add(id(ln))
+        yield frozenset(hidden)
+
+
 @dataclass(frozen=True)
 class _SesRows:
     """What every session row needs that does not depend on the fold: its cells, its name cut
-    to the column (two cut names kept apart), its index and the columns' edges. Worked out once
-    per build, so trying a fold costs arithmetic, not a measure of every name again."""
+    to the column (two cut names kept apart), its index, its needs-you item and the columns'
+    edges. Worked out once per build, so trying a fold costs arithmetic, not a measure of every
+    name again."""
 
     sessions: tuple[Any, ...]
     cells: dict[int, tuple[str, str, str, str, str]]
@@ -6257,6 +6469,27 @@ class _SesRows:
     spend_r: float
     acct_r: float
     name_r: float
+    items: dict[int, Any] = field(default_factory=dict)
+    """``id(line)`` -> the needs-you item of that session (matched on pid and process start)."""
+
+
+def _ses_items(snapshot: Any, sessions: tuple[Any, ...]) -> dict[int, Any]:
+    """Each session row's needs-you item, matched on its pid and its process start, never on a
+    name or a pid alone: a pid the system reused carries no other session's words."""
+    from . import mac_needs, need_items_by_row
+
+    by_row = need_items_by_row(mac_needs(snapshot))
+    out: dict[int, Any] = {}
+    if not by_row:
+        return out
+    for ln in sessions:
+        try:
+            key = (int(ln.pid), int(ln.start_us))
+        except (TypeError, ValueError):
+            continue
+        if key in by_row:
+            out[id(ln)] = by_row[key]
+    return out
 
 
 def _ses_rows(snapshot: Any, room: Any) -> _SesRows:
@@ -6275,7 +6508,130 @@ def _ses_rows(snapshot: Any, room: Any) -> _SesRows:
     names = dict(zip((id(ln) for ln in sessions),
                      _fit_names([cells[id(ln)][0] for ln in sessions], "secondary_med", name_r - (X0 + 13.0) - 4.0)))
     return _SesRows(sessions, cells, names, {id(ln): i for i, ln in enumerate(sessions)}, off, one_acct, accts,
-                    mem_r, spend_r, acct_r, name_r)
+                    mem_r, spend_r, acct_r, name_r, _ses_items(snapshot, sessions))
+
+
+def _ses_more_draw(more: str) -> Callable[[Any, float], float]:
+    """The ``+N more`` line: a row with a chevron, since it is the parent of a native submenu."""
+    return _mac_text_lines(more, "belkins_cmm_aqua", "caption_med", chevron=True)
+
+
+_END_TIP = "\nEnd: you are asked first. Its conversation is saved."
+
+
+def _ses_submenu(folded: tuple[Any, ...], p: _SesRows, at: float, actions: Any) -> tuple[tuple[str, str, str, Any], ...]:
+    """Every folded row as a native submenu entry ``(name, words, tooltip, action)``: its name as
+    the rows draw it, its item's words (else its state cell), and for a row that can be ended the
+    same End the drawn row runs with exactly that row's line (the app asks first). The app fits
+    each title, cutting the name first."""
+    from .. import control as CTL
+
+    end = _act(actions, "session_end")
+    out: list[tuple[str, str, str, Any]] = []
+    for ln in folded:
+        name, _acct, _spend, _mem, word = p.cells[id(ln)]
+        item = p.items.get(id(ln))
+        words = str(getattr(item, "words", "") or "") if item is not None else ""
+        right = words or _ses_right_cell(ln.state, word)
+        tip = CTL.row_tip(ln, at=at)
+        if item is not None and str(getattr(item, "tip", "") or ""):
+            tip = f"{item.tip}\n{tip}"
+        act = None
+        if bool(getattr(ln, "can_end", False)):
+            act = (lambda line=ln: end(line))
+            right = f"{right} · End…" if right else "End…"
+            tip += _END_TIP
+        out.append((name, right, tip, act))
+    return tuple(out)
+
+
+_OPEN_FOLDER_TIP = "Shows this session's folder in Finder. Its folder is read again at the click."
+_PIN_TIP = ("Pins this session's folder to the account: the next session started there runs on it. "
+            "A running session keeps its account until it starts again.")
+
+
+def _ses_facts(line: Any) -> tuple[tuple[str, str], ...]:
+    """The row's ``facts`` (SPEC-CAPACITY 18.1) exactly as the model made them: ``(label, value)``
+    text pairs, in its order, only the ones it read. Nothing is composed, added or reworded here;
+    a pair that is not two strings' worth of text is skipped rather than guessed at."""
+    out: list[tuple[str, str]] = []
+    for pair in tuple(getattr(line, "facts", ()) or ()):
+        try:
+            label, value = pair
+        except (TypeError, ValueError):
+            continue
+        label_s, value_s = " ".join(str(label or "").split()), " ".join(str(value or "").split())
+        if label_s:
+            out.append((label_s, value_s))
+    return tuple(out)
+
+
+def _ses_registry_row(snapshot: Any, line: Any) -> Any | None:
+    """The fleet's own record of *line* (matched on pid and session id, as the Classic layout
+    joins them), whose folder the pin choices act on; ``None`` when the fleet does not hold it."""
+    for row in tuple(getattr(snapshot, "sessions", ()) or ()):
+        try:
+            if int(row.pid) == int(line.pid) and str(getattr(row, "session_id", "") or "") == str(line.session_id or ""):
+                return row
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def _ses_pin_entries(snapshot: Any, line: Any, actions: Any) -> list[tuple[str, str, str, Any]]:
+    """The pin choices the Classic layout offers under a session (SPEC-CAPACITY 18.5), as flat
+    submenu entries: one ``Pin folder to`` per switchable Claude account and ``Unpin folder``
+    while the folder is pinned. Offered only where the fleet reported the session's folder; the
+    folder travels to the action and is never drawn (its name is the row's own)."""
+    row = _ses_registry_row(snapshot, line)
+    cwd = str(getattr(row, "cwd", "") or "") if row is not None else ""
+    if not cwd:
+        return []
+    pin = getattr(actions, "pin_session_dir", None)
+    unpin = getattr(actions, "unpin_session_dir", None)
+    out: list[tuple[str, str, str, Any]] = []
+    if callable(pin):
+        for acct in tuple(getattr(snapshot, "accounts", ()) or ()):
+            if str(getattr(acct, "vendor", "")) != "claude" or not bool(getattr(acct, "switchable", True)):
+                continue
+            try:
+                slot = int(acct.slot)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if slot < 0:
+                continue
+            who = " ".join(str(getattr(acct, "alias", "") or "").split()) or f"account {slot}"
+            tip = _PIN_TIP + (" This is the default login: a session there launches unpinned until the login "
+                              "moves." if bool(getattr(acct, "is_active", False)) else "")
+            out.append(("Pin folder to", f"{slot} {who}", tip, (lambda c=cwd, s=slot: pin(c, s))))
+    if callable(unpin) and bool(getattr(row, "pinned_here", False)):
+        out.append(("Unpin folder", "", "Removes this folder's pin.", (lambda c=cwd: unpin(c))))
+    return out
+
+
+def _ses_row_submenu(snapshot: Any, line: Any, actions: Any) -> tuple[tuple[str, str, str, Any], ...]:
+    """A drawn session row's native submenu (SPEC-CAPACITY 18.5): its facts as the model gave
+    them, then ``Open folder`` when this build has the action, then the pin choices, then
+    ``End…`` when the row may be ended, sending exactly this row's line (the app asks first).
+    Empty when there is nothing to list: such a row gets no submenu."""
+    out: list[tuple[str, str, str, Any]] = [(label, value, "", None) for label, value in _ses_facts(line)]
+    open_folder = getattr(actions, "session_open_folder", None)
+    if callable(open_folder):
+        out.append(("Open folder", "", _OPEN_FOLDER_TIP, (lambda ln=line: open_folder(ln))))
+    out += _ses_pin_entries(snapshot, line, actions)
+    if bool(getattr(line, "can_end", False)):
+        end = _act(actions, "session_end")
+        out.append(("End…", "", _END_TIP.strip(), (lambda ln=line: end(ln))))
+    return tuple(out)
+
+
+def _ses_parent_tip(line: Any, tip: str) -> str:
+    """*tip* with the name of the session this one was copied from (SPEC-CAPACITY 18.1), once:
+    the model's own tip (``control.row_tip``) already says ``copied from <parent>``, and then the
+    view adds nothing, whatever the case of the words."""
+    parent = " ".join(str(getattr(line, "parent", "") or "").split())
+    said = f"Copied from {parent}"
+    return f"{tip}\n{said}" if parent and said.casefold() not in " ".join(tip.split()).casefold() else tip
 
 
 def _mac_sessions_card(snapshot: Any, actions: Any, room: Any, ans: Any, hidden: frozenset[int],
@@ -6287,6 +6643,7 @@ def _mac_sessions_card(snapshot: Any, actions: Any, room: Any, ans: Any, hidden:
     if room is None:
         none_s = "Sessions could not be read: this is not a count of zero"
         card.add(_mac_text_lines(none_s, "warn_text", "caption_med"), key="mac-ses-unread", tooltip=none_s, ax=none_s)
+        _ses_vendor_lines(card, snapshot)
         card.add(_gap(6.0), key="mac-ses-foot")
         return card
     p = prep if prep is not None else _ses_rows(snapshot, room)
@@ -6313,7 +6670,7 @@ def _mac_sessions_card(snapshot: Any, actions: Any, room: Any, ans: Any, hidden:
         card.add(_mac_text_lines(none_s, "belkins_cmm_sub", "caption_med"), key="mac-ses-none", ax=none_s)
     end = _act(actions, "session_end")
     for gkey, gtitle in _SES_GROUPS:
-        rows = [ln for ln in sessions if _ses_group(ln) == gkey]
+        rows = [ln for ln in sessions if _ses_group(ln, p.items.get(id(ln))) == gkey]
         shown = [ln for ln in rows if id(ln) not in hidden]
         if not shown:
             continue
@@ -6325,12 +6682,19 @@ def _mac_sessions_card(snapshot: Any, actions: Any, room: Any, ans: Any, hidden:
             name, acct, spend, mem, word = cells[id(line)]
             i = p.index[id(line)]
             can = bool(getattr(line, "can_end", False))
-            dur = _ses_right_cell(line.state, word)
+            item = p.items.get(id(line))
+            kind = str(getattr(item, "kind", "") or "") if item is not None else ""
+            words = str(getattr(item, "words", "") or "") if item is not None else ""
+            fits = _need_words_fit(words)
+            dur = words if fits else _ses_right_cell(line.state, word)
+            dur_role = _NEED_TEXT.get(kind, "belkins_cmm_sub") if fits else _MAC_STATE_TEXT.get(line.state, "belkins_cmm_sub")
+            dot = _NEED_DOT.get(kind) or _MAC_STATE_DOT.get(line.state, "belkins_cmm_icon")
 
             def draw_row(pen: Any, y0: float, name: str = names[id(line)], acct: str = acct, spend: str = spend,
-                         mem: str = mem, dur: str = dur, state: str = line.state, can: bool = can) -> float:
+                         mem: str = mem, dur: str = dur, dur_role: str = dur_role, dot: str = dot,
+                         can: bool = can) -> float:
                 b = y0 + 16.5
-                pen.circle(X0 + 1.0, b - 7.6, 6.0, _MAC_STATE_DOT.get(state, "belkins_cmm_icon"))
+                pen.circle(X0 + 1.0, b - 7.6, 6.0, dot)
                 text(pen, name, "secondary_med", "label", name_x, b, maxw=name_r - name_x - 4.0)
                 if not one_acct:
                     text(pen, acct, "num_small", "belkins_cmm_sub", acct_r, b, right=True, maxw=_SES_COL_ACCT)
@@ -6340,34 +6704,75 @@ def _mac_sessions_card(snapshot: Any, actions: Any, room: Any, ans: Any, hidden:
                 if can:
                     _row_pill(pen, "End…", y0 + 12.0, "quiet")
                 else:
-                    text(pen, dur, "caption", _MAC_STATE_TEXT.get(state, "belkins_cmm_sub"), X1, b, right=True,
-                         maxw=_SES_COL_RIGHT)
+                    text(pen, dur, "caption", dur_role, X1, b, right=True, maxw=_SES_COL_RIGHT)
                 return y0 + MAC_ROW_PT
 
-            tip = CTL.row_tip(line, at=at)
+            tip = _ses_parent_tip(line, CTL.row_tip(line, at=at))
+            item_tip = str(getattr(item, "tip", "") or "") if item is not None else ""
+            if item_tip:
+                tip = f"{item_tip}\n{tip}"
+            if words and not fits:
+                tip = f"{words}\n{tip}"
             kw: dict[str, Any] = {}
             if can:
                 hit = (lambda ln=line: end(ln))
                 kw = {"action": hit, "on_click_x": _pill_click("End…", hit), "keep_open": False}
-                tip += "\nEnd: you are asked first. Its conversation is saved."
+                tip += _END_TIP
             elif str(getattr(line, "end_note", "") or ""):
                 tip += f"\nNot offered to end: {line.end_note}"
+            sub = _ses_row_submenu(snapshot, line, actions)
+            if sub:
+                # The row's own click and End pill keep their action; a row with none gets a
+                # no-op so AppKit keeps the item enabled and its submenu opens on hover.
+                kw.setdefault("action", _noop)
+                kw.setdefault("keep_open", True)
+                kw["block_ref"] = _SubmenuRef(sub)
+                kw.update(ROW_HL)
             card.add(draw_row, key=f"belkins-mac-session-{i}", tooltip=tip,
-                     ax=f"{name}: account {acct}, today {spend}" + ("" if off else f", memory {mem}") + f", {word}"
-                        + (". End button: you are asked first." if can else ""), **kw)
+                     ax=f"{name}: account {acct}, today {spend}" + ("" if off else f", memory {mem}")
+                        + f", {words or word}" + (". End button: you are asked first." if can else "")
+                        + (". Its facts and actions are in its submenu." if sub else ""), **kw)
     folded = tuple(ln for ln in sessions if id(ln) in hidden)
     more = CTL.more_line(folded)
     if more:
-        tip = "\n".join(cells[id(ln)][0] + " · " + cells[id(ln)][4] for ln in folded)
-        card.add(_mac_text_lines(more, "belkins_cmm_sub", "caption_med"), key="belkins-mac-sessions-more",
-                 tooltip=tip, ax=more)
+        tip = "Every row folded here is in this line's submenu.\n" + "\n".join(
+            cells[id(ln)][0] + " · " + (str(getattr(p.items.get(id(ln)), "words", "") or "") or cells[id(ln)][4])
+            for ln in folded)
+        card.add(_ses_more_draw(more), key="belkins-mac-sessions-more", action=_noop, keep_open=True,
+                 tooltip=tip, ax=more + ". Opens a list of every folded session.",
+                 block_ref=_SubmenuRef(_ses_submenu(folded, p, at, actions)), **ROW_HL)
     helpers = CTL.helpers_line(room)
     if helpers:
         card.add(_mac_text_lines(helpers, "belkins_cmm_sub", "caption"), key="belkins-mac-helpers", ax=helpers,
                  tooltip="Sessions another tool started through Claude Code (sdk-cli). They write no "
                          "transcript the panel reads, so their spend is not recorded.")
+    _ses_vendor_lines(card, snapshot)
     card.add(_gap(6.0), key="mac-ses-foot")
     return card
+
+
+def _ses_vendor_lines(card: _Card, snapshot: Any) -> None:
+    """One line per other AI tool in the room (SPEC-CAPACITY 17.2), under the helpers line, in the
+    model's own words, with its tip; nothing for a tool that is not in use.
+
+    A line with proven sessions (``VendorLine.rows``, SPEC-CAPACITY 19.4) is the parent of a
+    native submenu that lists each row's words with its tip, and draws a chevron to say so; no
+    action is offered on a row. A line with none draws exactly as it did before wave 7."""
+    from . import mac_vendors, vendor_session_rows
+
+    for i, v in enumerate(mac_vendors(snapshot)):
+        line_s = " ".join(str(v.text).split())
+        tip = str(getattr(v, "tip", "") or "") or line_s
+        rows = vendor_session_rows(v)
+        if not rows:
+            card.add(_mac_text_lines(line_s, "belkins_cmm_sub", "caption"), key=f"belkins-mac-vendor-{i}",
+                     tooltip=tip, ax=line_s)
+            continue
+        card.add(_mac_text_lines(line_s, "belkins_cmm_sub", "caption", chevron=True), key=f"belkins-mac-vendor-{i}",
+                 tooltip=tip + "\nEach proven session is in this line's submenu.",
+                 ax=line_s + ". Its proven sessions are in its submenu.", action=_noop, keep_open=True,
+                 block_ref=_SubmenuRef(tuple((names, figure, row_tip, None) for names, figure, row_tip in rows)),
+                 **ROW_HL)
 
 
 def _ses_fold_h(whole: _Card, prep: _SesRows, hidden: frozenset[int]) -> float:
@@ -6382,12 +6787,12 @@ def _ses_fold_h(whole: _Card, prep: _SesRows, hidden: frozenset[int]) -> float:
         if id(ln) in hidden:
             h -= parts.get(f"belkins-mac-session-{prep.index[id(ln)]}", 0.0)
     for gkey, _t in _SES_GROUPS:
-        rows = [ln for ln in prep.sessions if _ses_group(ln) == gkey]
+        rows = [ln for ln in prep.sessions if _ses_group(ln, prep.items.get(id(ln))) == gkey]
         if rows and all(id(ln) in hidden for ln in rows):
             h -= parts.get(f"mac-ses-group-{gkey}", 0.0)
     more = CTL.more_line(tuple(ln for ln in prep.sessions if id(ln) in hidden))
     if more:
-        h += float(round(_mac_text_lines(more, "belkins_cmm_sub", "caption_med")(_Measure(), 0.0)))
+        h += float(round(_ses_more_draw(more)(_Measure(), 0.0)))
     return h
 
 
@@ -6395,26 +6800,39 @@ def _mac_sessions_page(snapshot: Any, actions: Any, room: Any, view: Any, ans: A
     """The Sessions page folded to fit: the whole card is built once and each fold is tried by
     its height, then the fold that fits is built; Card L is built once, and again only for its
     own folds. Before, every candidate fold rebuilt and re-measured every row, which grew with
-    the square of the session count on the AppKit thread (review of wave 3, SHOULD 7)."""
+    the square of the session count on the AppKit thread (review of wave 3, SHOULD 7).
+
+    The order (SPEC-CAPACITY 17.4): quiet, background and working rows fold first, exactly as
+    before wave 5; then Card L folds its listed and attention rows; only when the page is still
+    over 760 pt do the rows that wait for the person fold, then the rows that can be ended. Each
+    folded row stays one click away in the ``+N more`` line's submenu, so no session is ever in
+    neither place."""
     left = _mac_card_l(actions, view, MacFold())
     if room is None:
         return [_mac_sessions_card(snapshot, actions, room, ans, frozenset()), left]
     prep = _ses_rows(snapshot, room)
     whole = _mac_sessions_card(snapshot, actions, room, ans, frozenset(), prep)
-    room_h = MAC_TAB_PT - (_stack_h([whole, left]) - _card_h(whole))
+
+    def room_for(l_card: _Card | None) -> float:
+        return MAC_TAB_PT - (_stack_h([whole, l_card]) - _card_h(whole))
+
     chosen: frozenset[int] = frozenset()
-    if _card_h(whole) > room_h:
-        for hidden in _ses_folds(prep.sessions):
+    if _card_h(whole) > room_for(left):
+        for hidden in _ses_folds(prep.sessions, prep.items):
             chosen = hidden
-            if _ses_fold_h(whole, prep, hidden) <= room_h:
+            if _ses_fold_h(whole, prep, hidden) <= room_for(left):
+                break
+    for lf in (MacFold(listed=False), MacFold(listed=False, attention_all=False)):
+        if _ses_fold_h(whole, prep, chosen) <= room_for(left):
+            break
+        left = _mac_card_l(actions, view, lf)
+    if _ses_fold_h(whole, prep, chosen) > room_for(left):
+        for hidden in _ses_folds_more(prep.sessions, chosen, prep.items):
+            chosen = hidden
+            if _ses_fold_h(whole, prep, hidden) <= room_for(left):
                 break
     card = whole if not chosen else _mac_sessions_card(snapshot, actions, room, ans, chosen, prep)
-    cards: list[_Card | None] = [card, left]
-    for lf in (MacFold(listed=False), MacFold(listed=False, attention_all=False)):
-        if _stack_h(cards) <= MAC_TAB_PT:
-            break
-        cards = [card, _mac_card_l(actions, view, lf)]
-    return cards
+    return [card, left]
 
 
 # ---- Worktrees ----------------------------------------------------------------------------------
@@ -6474,7 +6892,7 @@ def _mac_trash_card(actions: Any, snap: Any, shown: int) -> _Card | None:
 
 
 def _mac_worktrees_card(actions: Any, snap: Any, ans: Any) -> _Card:
-    from . import worktree_tiers, wt_clock, wt_total_line
+    from . import worktree_tiers, wt_aside_line, wt_clock, wt_total_line
 
     card = _page_card("Worktrees", "Mac", "overview", ans, "worktrees")
     tiers = worktree_tiers(snap)
@@ -6491,6 +6909,13 @@ def _mac_worktrees_card(actions: Any, snap: Any, ans: Any) -> _Card:
         return y0 + (40.0 if read_s else 26.0)
 
     card.add(draw_head, key="mac-wt-head", ax=head_s, tooltip="\n".join(p for p in (head_s, read_s) if p))
+    aside_s = wt_aside_line(snap) if tiers is not None else ""
+    if aside_s:
+        # SPEC-CAPACITY 18.2: what an earlier tool moved aside, counted and sized, never named,
+        # and with no action: nothing here offers to delete them.
+        card.add(_mac_text_lines(aside_s, "belkins_cmm_sub", "caption", icon="archivebox"), key="mac-wt-aside",
+                 ax=aside_s, tooltip=aside_s + "\nFolders an earlier tool moved aside into .ccd-trash beside "
+                                              "their repositories. The panel only counts them.")
     for i, note in enumerate(" ".join(str(n).split()) for n in tuple(getattr(snap, "notes", ()) or ())):
         if note:
             card.add(_mac_text_lines(note, "warn_text", "caption", icon="exclamationmark.triangle.fill"),
@@ -6611,10 +7036,13 @@ def _mac_group_card(actions: Any, snap: Any, g: Any, ans: Any, n_rows: int) -> _
     rest = g.rows[n_rows:]
     if rest:
         more_s = f"Show {len(rest)} more"
+        move_rest = g.tier == "work" and moving is None
         card.add(_mac_text_lines(more_s, "belkins_cmm_aqua", "secondary_med", chevron=True, top=16.0),
-                 key="mac-group-more", action=_noop, keep_open=True, ax=more_s,
-                 tooltip="\n".join(wt_name(r) for r in rest[:20]) + ("\n…" if len(rest) > 20 else ""),
-                 block_ref=_SubmenuRef(_wt_submenu(rest, actions)), **ROW_HL)
+                 key="mac-group-more", action=_noop, keep_open=True,
+                 ax=more_s + (". Each folder in its list has its own Move…, asked first." if move_rest else ""),
+                 tooltip="\n".join(wt_name(r) for r in rest[:20]) + ("\n…" if len(rest) > 20 else "")
+                         + ("\nEach folder in the list has its own Move…, asked first." if move_rest else ""),
+                 block_ref=_SubmenuRef(_wt_submenu(rest, actions, move=move_rest)), **ROW_HL)
     if moving is not None and g.tier == moving_tier:
         _mac_moving_parts(card, actions, moving, "mac-group-moving")
     elif g.tier in _MAC_MOVES:
@@ -6794,18 +7222,21 @@ def _mac_pill_reserve(apps_of: list[tuple[Any, tuple[str, ...], str, Any]], reas
     return max(widths) if widths else 0.0
 
 
-def _holder_moves(offer: Any, pills: tuple[str, ...], actions: Any) -> tuple[dict[str, Callable[[], Any]], str]:
+def _holder_moves(offer: Any, pills: tuple[str, ...], actions: Any,
+                  reach: str = "") -> tuple[dict[str, Callable[[], Any]], str]:
     """A holder row's click map and the tooltip words for its pills, keyed on the labels
     :func:`holder_app_pills` returns (``APP_QUIT_LABEL``, ``APP_RESTART_LABEL``), never on
     literals: reworded labels with a literal map would leave a pill with no click, or raise
     while the Memory page is built. The offer is bound here, from the snapshot that drew the
-    row: a click sends exactly it, and nothing about it is kept anywhere else."""
+    row: a click sends exactly it, and nothing about it is kept anywhere else. *reach* is what a
+    quit frees where that is less than the row's figure (``4.6 GB``): the Quit pill's words name it."""
     from . import APP_QUIT_LABEL, APP_RESTART_LABEL
 
     quit_fn, restart_fn = _act(actions, "app_quit"), _act(actions, "app_restart")
+    frees = f", which frees about {reach}" if reach else ""
     moves: dict[str, tuple[Callable[[], Any], str]] = {
         APP_QUIT_LABEL: ((lambda o=offer: quit_fn(o)),
-                         f"{APP_QUIT_LABEL} asks first, then asks the app to quit; it may ask to save."),
+                         f"{APP_QUIT_LABEL} asks first, then asks the app to quit{frees}; it may ask to save."),
         APP_RESTART_LABEL: ((lambda o=offer: restart_fn(o)),
                             f"{APP_RESTART_LABEL} asks first, then quits it and opens it again."),
     }
@@ -6822,12 +7253,56 @@ def _mac_queue_line(snapshot: Any) -> str:
     return queue_words(getattr(snapshot, "queue", None))
 
 
+_CONTAINER_KEY = "container_vm"
+"""The Capacity group's key of the container VM (``apps._KEEPS_GROUP_FIGURE``): the holder row
+with this key carries the containers' submenu (SPEC-CAPACITY 19.3)."""
+
+
+def _mac_container_submenu(snapshot: Any, offer: Any, actions: Any) -> tuple[tuple[str, str, str, Any], ...]:
+    """The container row's native submenu: :func:`container_lines` from ``UiSnapshot.containers``
+    (nothing to click on them), then ``Open <app>`` sending exactly this row's offer through
+    ``app_open`` when the row has an offer and this build has the action."""
+    from . import container_lines
+
+    out: list[tuple[str, str, str, Any]] = [(left, right, tip, None) for left, right, tip in
+                                            container_lines(getattr(snapshot, "containers", None))]
+    app_open = getattr(actions, "app_open", None)
+    if offer is not None and callable(app_open):
+        title = " ".join(str(getattr(offer, "title", "") or "").split()) or "the app"
+        out.append((f"Open {title}", "", f"Opens {title}. Its memory limit is set in its own settings.",
+                    (lambda o=offer: app_open(o))))
+    return tuple(out)
+
+
+def _mac_mcp_line(card: _Card, snapshot: Any) -> None:
+    """The MCP sentence as one line whose submenu lists each kind's words with its tip
+    (SPEC-CAPACITY 19.1, 19.7); nothing when the sentence is empty (no server runs)."""
+    from . import mcp_idle_words, mcp_line
+
+    sentence, kinds = mcp_line(snapshot)
+    if not sentence:
+        return
+    kw: dict[str, Any] = {}
+    idle = mcp_idle_words(snapshot)
+    tip = sentence + (f"\n{idle}" if idle else "")
+    if kinds:
+        # Names, then the figure: a row too wide for the submenu loses part of its names and
+        # keeps its figure (SPEC-CAPACITY 19.1 as joined).
+        tip += "\nEach kind, with its memory and its calls since yesterday, is in this line's submenu."
+        kw = {"action": _noop, "keep_open": True,
+              "block_ref": _SubmenuRef(tuple((names, figure, k_tip, None) for names, figure, k_tip in kinds)),
+              **ROW_HL}
+    card.add(_mac_text_lines(sentence, "label", "caption_med", top=15.0, chevron=bool(kinds)), key="mac-mem-mcp",
+             tooltip=tip, ax=sentence + (". Its kinds are in its submenu." if kinds else ""), **kw)
+
+
 def _mac_memory_card(snapshot: Any, actions: Any, room: Any, parts: Any, ans: Any, holders_n: int,
-                     lines_n: int = MAC_HOLDERS_SHOWN) -> _Card:
+                     lines_n: int = MAC_HOLDERS_SHOWN, tuning_n: int | None = None) -> _Card:
     """The Memory page. *holders_n* holders are drawn, and the six-hour lines of the first
-    *lines_n* of them that have one."""
+    *lines_n* of them that have one; the first *tuning_n* tuning findings (all when ``None``)."""
+    global _CONTAINERS_ASK
     from .. import capacity as C
-    from . import app_trend_tip, mac_savers, memory_holders
+    from . import app_trend_tip, mac_savers, memory_holders, tuning_lines
 
     cap = getattr(snapshot, "capacity", None)
     card = _page_card("Memory", "Mac", "overview", ans, "memory")
@@ -6872,28 +7347,47 @@ def _mac_memory_card(snapshot: Any, actions: Any, room: Any, parts: Any, ans: An
         card.add(_mac_text_lines(claim_s, "belkins_cmm_sub", "caption"), key="mac-mem-claimed", ax=claim_s,
                  tooltip=claim_s)
     holders = memory_holders(cap, holders_n)
+    container_row = False
     if holders:
         apps_of = _mac_holder_apps(snapshot, holders)
         n_lines = min(lines_n, sum(1 for _o, _p, _w, t in apps_of if t is not None))
         card.add(_hair(), key="mac-mem-r2")
         card.add(_mac_section("Holding most", "memory, last 6 h" if n_lines else "memory"), key="mac-mem-holding")
         lines_left = n_lines
-        from . import holder_app_reason
+        from . import holder_app_reason, holder_quit_reach, holder_quit_words, holder_tip
 
         reasons = tuple(holder_app_reason(h, offer) for h, (offer, _p, _w, _t) in zip(holders, apps_of))
         reserve = _mac_pill_reserve(apps_of, reasons)
         for i, (h, (offer, pills, why_not, trend), reason) in enumerate(zip(holders, apps_of, reasons)):
             size_s = C.fmt_size(h.bytes)
-            tip = h.tip + (f"\n{why_not}" if why_not else "")
+            # SPEC-CAPACITY 17.7: a figure that leaves a VM out says so where the figure is read.
+            fig_note = str(getattr(offer, "figure_note", "") or "") if offer is not None else ""
+            # The row is the whole group; a quit may reach less (17.7): promise only that.
+            reach = holder_quit_reach(h, offer)
+            tip = holder_tip(h, offer) + (f"\n{why_not}" if why_not else "") + (f"\n{fig_note}" if fig_note else "")
             ax = f"{h.title}: {size_s}"
+            if reach is not None:
+                ax += f". {holder_quit_words(h, offer)}"
             if reason:
                 ax += f". Quit and Restart not offered: {reason}"
             kw: dict[str, Any] = {}
             if pills:
-                hits, says = _holder_moves(offer, pills, actions)
+                hits, says = _holder_moves(offer, pills, actions, C.fmt_size(reach) if reach is not None else "")
                 tip += "\n" + says
                 ax += ". " + ", ".join(f"{p} button" for p in pills) + ": you are asked first."
                 kw = {"action": hits[pills[0]], "on_click_x": _pills_click(hits, pills), "keep_open": False}
+            if h.key == _CONTAINER_KEY and not h.system:
+                # SPEC-CAPACITY 19.3: the containers in this row's submenu, read when the page
+                # opens. The pills keep their action; a row with none gets a no-op so AppKit
+                # keeps the item enabled and its submenu opens on hover.
+                container_row = True
+                kw.setdefault("action", _noop)
+                kw.setdefault("keep_open", True)
+                kw["block_ref"] = _SubmenuRef(_mac_container_submenu(snapshot, offer, actions),
+                                              live_rows=lambda newest, o=offer, a=actions: _mac_container_submenu(
+                                                  newest, o, a))
+                tip += "\nIts containers are in this row's submenu."
+                ax = ax.rstrip(".") + ". Its containers are in its submenu."
             card.add(_mac_holder_row(h.title, "" if h.system else "app", size_s, pills, reserve, reason),
                      key=f"mac-mem-holder-{i}",
                      tooltip=tip, ax=ax, **kw)
@@ -6901,8 +7395,13 @@ def _mac_memory_card(snapshot: Any, actions: Any, room: Any, parts: Any, ans: An
                 lines_left -= 1
                 trend_tip = app_trend_tip(h.title, trend)
                 card.add(_mac_trend_row(trend), key=f"mac-mem-trend-{i}", tooltip=trend_tip, ax=trend_tip)
+    ask = getattr(actions, "containers_read", None)
+    _CONTAINERS_ASK = ask if container_row and callable(ask) else None
+    _mac_mcp_line(card, snapshot)
     savers = mac_savers(room)
-    if savers:
+    tuning = tuning_lines(snapshot)
+    tuning = tuning if tuning_n is None else tuning[:max(0, tuning_n)]
+    if savers or tuning:
         card.add(_hair(), key="mac-mem-r3")
         card.add(_mac_section("Ways to free memory here"), key="mac-mem-ways")
         lefts = tuple(getattr(cap, "leftovers", ()) or ())
@@ -6923,6 +7422,11 @@ def _mac_memory_card(snapshot: Any, actions: Any, room: Any, parts: Any, ans: An
             card.add(_mac_name_row(s.title, "", s.figure or "size unknown", pill), key=f"mac-mem-saver-{i}",
                      ax=f"{s.title}: {s.figure or 'size unknown'}" + (f". {pill} button." if pill else ""),
                      tooltip=f"{s.title}: {s.figure or 'size unknown'}", **kw)
+        # SPEC-CAPACITY 19.2, 19.7: each tuning finding as one line in the report's own words,
+        # after the savers that act now (a finding is a habit over days, and offers no click).
+        for i, (text_s, tip) in enumerate(tuning):
+            card.add(_mac_text_lines(text_s, "belkins_cmm_sub", "caption", top=15.0), key=f"mac-mem-tuning-{i}",
+                     tooltip=tip or text_s, ax=text_s)
     q_s = _mac_queue_line(snapshot)
     card.add(_hair(), key="mac-mem-r4")
     card.add(_mac_name_row("Heavy checks", "", q_s), key="mac-mem-queue", ax=f"Heavy checks: {q_s}",
@@ -6956,7 +7460,12 @@ def _mac_memory_card(snapshot: Any, actions: Any, room: Any, parts: Any, ans: An
 def _mac_memory_page(snapshot: Any, actions: Any, room: Any, parts: Any, ans: Any) -> list[_Card | None]:
     """The Memory page folded to fit: the six-hour lines go first, from the bottom up (each is
     :data:`MAC_TREND_PT` tall, so how many go is arithmetic), then holders, from the bottom up.
-    No row and no type is ever made smaller."""
+    No row and no type is ever made smaller.
+
+    Wave 7 (SPEC-CAPACITY 19.7): after the six-hour lines and before any holder, the tuning
+    findings fold, from the bottom up (a habit measured over days, which ``bswap capacity
+    tuning`` prints whole; a holder is what holds memory now). The MCP line and the container
+    row's submenu never fold: the one is a single line, the other adds no height."""
     n = MAC_HOLDERS_SHOWN
     lines = n
     card = _mac_memory_card(snapshot, actions, room, parts, ans, n, lines)
@@ -6968,9 +7477,13 @@ def _mac_memory_page(snapshot: Any, actions: Any, room: Any, parts: Any, ans: An
     while lines > 0 and _stack_h([card]) > MAC_TAB_PT:
         lines -= 1
         card = _mac_memory_card(snapshot, actions, room, parts, ans, n, lines)
+    tuning = sum(1 for _h, _d, kw in card.parts if str(kw.get("key", "")).startswith("mac-mem-tuning-"))
+    while tuning > 0 and _stack_h([card]) > MAC_TAB_PT:
+        tuning -= 1
+        card = _mac_memory_card(snapshot, actions, room, parts, ans, n, lines, tuning)
     while n > 1 and _stack_h([card]) > MAC_TAB_PT:
         n -= 1
-        card = _mac_memory_card(snapshot, actions, room, parts, ans, n, 0)
+        card = _mac_memory_card(snapshot, actions, room, parts, ans, n, 0, tuning)
     return [card]
 
 
@@ -7037,19 +7550,31 @@ def get_mac_subtab() -> str:
 _WT_PILL_PAD = 6.0
 
 
-def _wt_submenu(rows: Any, actions: ThemeActions) -> tuple[tuple[str, str, Any], ...]:
+def _wt_submenu(rows: Any, actions: ThemeActions, *, move: bool = False) -> tuple[tuple[str, str, str, Any], ...]:
     """A group's rows as a native submenu: ``(names, figure, tooltip, action)`` per row (the
     repository and folder, then the evidence and age); the action reveals the folder through the
     worker, or is ``None`` for a row with no folder to show. ``app`` attaches it to the block's
-    menu item and fits each title, cutting the names first."""
-    from . import wt_can_reveal, wt_row_line, wt_row_parts
+    menu item and fits each title, cutting the names first.
+
+    With *move* (the ``Hold work`` group's overflow while no batch runs, SPEC-CAPACITY 18.2) a
+    row whose own tier is ``work`` carries the drawn row's ``Move…`` instead: one folder, exactly
+    that row, asked first, its verdict read again at the move. A row of any other tier keeps the
+    reveal: a kept folder is never offered a move here."""
+    from . import wt_can_reveal, wt_row_line, wt_row_parts, wt_tier
 
     reveal = getattr(actions, "worktree_reveal", None)
+    one = _act(actions, "worktree_trash_one")
     out: list[tuple[str, str, str, Any]] = []
     for row in rows:
-        act = (lambda r=row: reveal(r)) if callable(reveal) and wt_can_reveal(row) else None
         line = wt_row_line(row)
-        out.append((*wt_row_parts(row), line + ("\nClick to show its folder in Finder." if act else ""), act))
+        names, figure = wt_row_parts(row)
+        if move and wt_tier(row) == "work":
+            out.append((names, f"{figure} · Move…" if figure else "Move…",
+                        line + "\nMove…: you are asked first; the folder is checked again before it moves.",
+                        (lambda r=row: one(r))))
+            continue
+        act = (lambda r=row: reveal(r)) if callable(reveal) and wt_can_reveal(row) else None
+        out.append((names, figure, line + ("\nClick to show its folder in Finder." if act else ""), act))
     return tuple(out)
 
 
@@ -8355,6 +8880,17 @@ def _add_cfg_segmented_bar(
     )
 
 
+def _worktree_root_name(value: Any) -> str:
+    """The worktree search folder as the Settings row shows it (SPEC-CAPACITY 18.2): its last
+    part, never the path that leads to it; ``not set`` when the setting is empty."""
+    from . import _last_part
+
+    raw = " ".join(str(value or "").split())
+    if not raw:
+        return "not set"
+    return _last_part(raw, 40) or raw[:1]
+
+
 def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") -> _Card:
     """`⚙️ Settings` Tab: Compact 2-Sub-Tab Control Center (`Display` | `Engine & Updates`)."""
     sub = "engine" if subtab == "engine" else "display"
@@ -8650,10 +9186,13 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
             actions.set_setting("notification_threshold_pct", pct)
             _LAST_CFG_NOTE = f"Threshold → {pct}% ✓"
 
+        # SPEC-CAPACITY 18.2: the Mac row below MODULES took 26 pt; the Engine sub-tab stays inside
+        # its 580 pt by folding two section labels into the one above them: STRATEGY now sits
+        # under AUTO-SWITCH (it is the auto-switch's strategy) and RESET RADAR under ALERTS.
         _add_cfg_segmented_bar(
             card,
             "belkins-cfg-thresh-bar",
-            "AUTO-SWITCH",
+            "AUTO-SWITCH & STRATEGY",
             [
                 (
                     lambda: "ON" if _LIVE_AUTOSWITCH else "OFF",
@@ -8683,7 +9222,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
         _add_cfg_segmented_bar(
             card,
             "belkins-cfg-strategy-bar",
-            "STRATEGY",
+            "",
             [
                 ("Best", None, lambda: _cur_strategy() == "best", lambda: _set_strategy("best", "Best"), "Hold active seat until threshold, then pick best headroom"),
                 ("Weekly", None, lambda: _cur_strategy() == "weekly-first", lambda: _set_strategy("weekly-first", "Weekly"), "Hold active seat until threshold, then land on soonest weekly reset"),
@@ -8714,7 +9253,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
         _add_cfg_segmented_bar(
             card,
             "belkins-cfg-poll-bar",
-            "ALERTS & POLLING",
+            "ALERTS, POLLING & RESET RADAR",
             [
                 (
                     lambda: "Bell: ON" if bool(_get_s("notifications_enabled", True)) else "Bell: OFF",
@@ -8733,7 +9272,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
         _add_cfg_segmented_bar(
             card,
             "belkins-cfg-radar-bar",
-            "RESET RADAR",
+            "",
             [
                 (
                     lambda: f"Unlock: {'ON' if bool(_get_s('title_show_next_unlock', False)) else 'OFF'}",
@@ -8857,6 +9396,57 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                     "Enable global hotkeys (⌃⌥B Switch Best, ⌃⌥U Refresh Now)",
                 ),
             ],
+        )
+
+        # SPEC-CAPACITY 18.2: the Mac row, a fourth MODULES row. Capacity and the two notices of
+        # 17.8 are the tab's own switches (the same settings toggle); the last segment shows the
+        # worktree search folder by its NAME, never its path, and a click opens the system's
+        # folder picker through the app, which stores the choice as ``worktree_root``.
+        def _root_name() -> str:
+            return _worktree_root_name(_get_s("worktree_root", ""))
+
+        def _pick_root() -> None:
+            global _LAST_CFG_NOTE
+            pick = getattr(actions, "pick_worktree_root", None)
+            if callable(pick):
+                pick()
+                _LAST_CFG_NOTE = "Choosing the worktree folder…"
+
+        _add_cfg_segmented_bar(
+            card,
+            "belkins-cfg-mac-bar",
+            "",
+            [
+                (
+                    lambda: f"Capacity: {'ON' if bool(_get_s('capacity_enabled', True)) else 'OFF'}",
+                    None,
+                    lambda: bool(_get_s("capacity_enabled", True)),
+                    lambda: _toggle_key("capacity_enabled", "Capacity", True),
+                    "Capacity: the memory, sessions and worktrees of this Mac (the Mac tab and the +N chip)",
+                ),
+                (
+                    lambda: f"Asks: {'ON' if bool(_get_s('notify_session_asking', True)) else 'OFF'}",
+                    None,
+                    lambda: bool(_get_s("notify_session_asking", True)),
+                    lambda: _toggle_key("notify_session_asking", "Asks notice", True),
+                    "Asks: a notice when a session asks which account to use",
+                ),
+                (
+                    lambda: f"Think: {'ON' if bool(_get_s('notify_thinking_dropped', True)) else 'OFF'}",
+                    None,
+                    lambda: bool(_get_s("notify_thinking_dropped", True)),
+                    lambda: _toggle_key("notify_thinking_dropped", "Thinking notice", True),
+                    "Think: a notice when a session's thinking was dropped by an account change",
+                ),
+                (
+                    _root_name,
+                    "folder.fill",
+                    lambda: bool(_worktree_root_name(_get_s("worktree_root", "")) != "not set"),
+                    _pick_root,
+                    f"Worktree folder: {_root_name()}. Click to choose the folder the panel searches for worktrees.",
+                ),
+            ],
+            close_on_indices=(3,),
         )
 
         # OWNERSHIP & ISOLATION: the three switches that decide what happens when a session's
@@ -9214,13 +9804,78 @@ def _tab_bar_h_after(blocks: list[Block]) -> float:
     return 0.0 if any(b.key == "belkins-tab-bar" for b in blocks) else 36.0
 
 
+class _TabAnchor(Block):
+    """Where a tab that is not shown sits in :func:`build`'s list (SPEC-CAPACITY 19.5).
+
+    A rebuild of the whole menu happened on every publish and made the blocks of all eight
+    tabs, of which one is seen. An anchor holds its tab's builder instead and is never drawn
+    (no height, never visible). Its blocks are made from the same snapshot the first time the
+    tab is shown, and once: iterating :class:`TabBlocks` yields them once the tab is the active
+    one, and an open menu inserts them when the tab is clicked
+    (:func:`card_base._sync_menu_visibility`). So a tab switched to draws what it drew when
+    every tab was built at each rebuild."""
+
+    def __init__(self, tab_id: str, builder: Callable[[], list[Block]]) -> None:
+        super().__init__(0.0, None, key=f"belkins-tab-anchor-{tab_id}", tab=tab_id, is_visible=lambda: False)
+        self.lazy_tab = tab_id
+        self._builder: Callable[[], list[Block]] | None = builder
+        self._built: list[Block] | None = None
+
+    def due(self) -> bool:
+        """Whether its tab is the one shown now."""
+        return _ACTIVE_TAB == self.lazy_tab
+
+    @property
+    def built(self) -> bool:
+        return self._built is not None
+
+    def blocks(self) -> list[Block]:
+        """The tab's blocks, made on the first call and the same list after."""
+        if self._built is None:
+            builder, self._builder = self._builder, None
+            self._built = list(builder()) if builder is not None else []
+        return self._built
+
+
+class TabBlocks(list):  # type: ignore[type-arg]
+    """:func:`build`'s list. Iterating it yields each :class:`_TabAnchor` whose tab is shown (or
+    was built already) as its tab's blocks, and every other anchor as itself: a reader that
+    switches the tab and then reads the list sees that tab, as when every tab was built."""
+
+    def __iter__(self) -> Any:
+        for block in list.__iter__(self):
+            if isinstance(block, _TabAnchor) and (block.built or block.due()):
+                yield from block.blocks()
+            else:
+                yield block
+
+
+def every_tab(blocks: Any) -> list[Block]:
+    """*blocks* (:func:`build`'s list) with every tab built, in order: for a reader that is not
+    the menu and reads tabs that are not shown (a test, an offscreen render of all tabs). The
+    menu never calls it: there a tab is built when it is shown (SPEC-CAPACITY 19.5)."""
+    out: list[Block] = []
+    for block in (list.__iter__(blocks) if isinstance(blocks, list) else iter(blocks)):
+        if isinstance(block, _TabAnchor):
+            out += block.blocks()
+        else:
+            out.append(block)
+    return out
+
+
 def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> list[Block]:
-    """Blocks for the top of the Belkins dropdown; the app appends the native tail."""
+    """Blocks for the top of the Belkins dropdown; the app appends the native tail.
+
+    The header, the tab bar and the dock are built now, with the shown tab's blocks; every
+    other tab is a :class:`_TabAnchor`, built when it is shown (SPEC-CAPACITY 19.5). The tab
+    bar's counts come from the snapshot, never from built blocks."""
     from .. import app as A
     from .. import render as R
 
-    global _LIVE_AUTOSWITCH, _LIVE_AUTOSWITCH_THRESHOLD, _LIVE_AUTOSWITCH_STRATEGY
+    global _LIVE_AUTOSWITCH, _LIVE_AUTOSWITCH_THRESHOLD, _LIVE_AUTOSWITCH_STRATEGY, _CONTAINERS_ASK, _MAC_BUILT
     _ensure_roles()
+    # Only a Mac tab built from this snapshot may set what an opening of its Memory page asks.
+    _CONTAINERS_ASK, _MAC_BUILT = None, False
     acts = actions or ThemeActions()
     _LIVE_SETTINGS.clear()
     if isinstance(getattr(snapshot, "settings", None), dict):
@@ -9265,110 +9920,140 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
                 c_hero["next_unlock"] = " ".join(p for p in ("next 🔓", al, cd) if p)
     claude_cnt = len(getattr(snapshot, "accounts", ()) or ())
     codex_cnt = len([r for r in A._visible_quota_rows_of(snapshot) if r.vendor != A.VENDOR_CLAUDE and r.slot < 0])
-    blocks.append(_tab_bar_block(claude_cnt, codex_cnt))
+    from . import mac_needs, needs_count, needs_sentence
 
-    # 2. Tab "party" ("Hub"): Pre-build all 4 Hub View Styles (`luxury`, `detailed`, `bento`, `cleanmymac`) for instant in-menu switching!
-    # Each view folds (density 0 -> 4) until header + tab bar + Hub + dock fit the 760 pt budget.
+    needs = mac_needs(snapshot)
+    blocks.append(_tab_bar_block(claude_cnt, codex_cnt, needs_count(needs), needs_sentence(needs)))
+
+    # 2. Tab "party" ("Hub"): all 4 Hub View Styles (`luxury`, `detailed`, `bento`, `cleanmymac`) for instant
+    # in-menu switching. Each view folds (density 0 -> 4) until header + tab bar + Hub + dock fit the 760 pt budget.
+    # Each tab below is a builder: only the shown tab's blocks are made now, and another tab's
+    # when it is shown (SPEC-CAPACITY 19.5, _TabAnchor). Every builder reads this one snapshot.
     hub_overhead = sum(b.height for b in blocks) + _tab_bar_h_after(blocks) + 40.0
-    for hub_mode in _HUB_VIEWS:
-        kp = "belkins-hub" if hub_mode == initial_hub else f"belkins-hub-{hub_mode}"
-        density = 0
-        while True:
-            hub_blocks = _hub_bento_blocks(
-                claude_sp,
-                codex_sp,
-                snapshot,
-                attn,
-                acts,
-                view_mode=hub_mode,
-                key_prefix=kp,
-                radar=radar,
-                density=density,
+
+    def party() -> list[Block]:
+        out: list[Block] = []
+        for hub_mode in _HUB_VIEWS:
+            kp = "belkins-hub" if hub_mode == initial_hub else f"belkins-hub-{hub_mode}"
+            density = 0
+            while True:
+                hub_blocks = _hub_bento_blocks(
+                    claude_sp,
+                    codex_sp,
+                    snapshot,
+                    attn,
+                    acts,
+                    view_mode=hub_mode,
+                    key_prefix=kp,
+                    radar=radar,
+                    density=density,
+                )
+                hub_h = sum(b.height for b in hub_blocks if b.is_visible is None or b.is_visible())
+                if density >= 4 or hub_overhead + hub_h <= HUB_BUDGET_PT:
+                    break
+                density += 1
+            out += _tag_blocks(
+                hub_blocks,
+                "party",
+                extra_pred=lambda m=hub_mode: _cur_hub_view(snapshot) == m,
             )
-            hub_h = sum(b.height for b in hub_blocks if b.is_visible is None or b.is_visible())
-            if density >= 4 or hub_overhead + hub_h <= HUB_BUDGET_PT:
-                break
-            density += 1
-        blocks += _tag_blocks(
-            hub_blocks,
-            "party",
-            extra_pred=lambda m=hub_mode: _cur_hub_view(snapshot) == m,
-        )
+        return out
 
     # 2b. Tab "mac" ("Mac"): the control room (SPEC-CAPACITY 13.5): the Mac, every session, leftovers
-    blocks += _tag_blocks(_mac_tab_blocks(snapshot, acts), "mac")
+    def mac() -> list[Block]:
+        out = _tag_blocks(_mac_tab_blocks(snapshot, acts), "mac")
+        _mac_tab_built()
+        return out
 
     # 3. Tab "claude": Full Claude Party Manager + Individual Re-Login Slots + Active Claude CLI Sessions
-    if claude_sp:
-        claude_attn = [it for it in (attn["items"] if attn else ()) if it["provider"] == "Claude"]
-        blocks += _tag_blocks(
-            _provider_card(claude_sp, claude_attn, key_prefix="belkins", expand_attn=True).blocks(4.0, 4.0),
-            "claude",
-        )
-        sess_card = _claude_sessions_card(snapshot, acts)
-        if sess_card is not None:
-            blocks += _tag_blocks(sess_card.blocks(4.0, TAIL_GAP), "claude")
+    def claude() -> list[Block]:
+        out: list[Block] = []
+        if claude_sp:
+            claude_attn = [it for it in (attn["items"] if attn else ()) if it["provider"] == "Claude"]
+            out += _tag_blocks(
+                _provider_card(claude_sp, claude_attn, key_prefix="belkins", expand_attn=True).blocks(4.0, 4.0),
+                "claude",
+            )
+            sess_card = _claude_sessions_card(snapshot, acts)
+            if sess_card is not None:
+                out += _tag_blocks(sess_card.blocks(4.0, TAIL_GAP), "claude")
+        return out
 
     # 4. Tab "codex": Full Codex Party Manager + Detailed Fleet Line
-    if codex_sp:
+    def codex() -> list[Block]:
+        if not codex_sp:
+            return []
         codex_attn = [it for it in (attn["items"] if attn else ()) if it["provider"] == "Codex"]
-        blocks += _tag_blocks(
+        return _tag_blocks(
             _provider_card(codex_sp, codex_attn, key_prefix="belkins", expand_attn=True).blocks(4.0, TAIL_GAP),
             "codex",
         )
 
     # 4b. Tab "antigravity" ("AGY"): Antigravity & Gemini Models Availability Matrix
-    blocks += _tag_blocks(
-        _render_antigravity_tab(snapshot, now, acts, "gemini"),
-        "antigravity",
-        extra_pred=lambda: _AGY_SUBTAB == "gemini",
-    )
-    blocks += _tag_blocks(
-        _render_antigravity_tab(snapshot, now, acts, "all"),
-        "antigravity",
-        extra_pred=lambda: _AGY_SUBTAB == "all",
-    )
+    def antigravity() -> list[Block]:
+        return _tag_blocks(
+            _render_antigravity_tab(snapshot, now, acts, "gemini"),
+            "antigravity",
+            extra_pred=lambda: _AGY_SUBTAB == "gemini",
+        ) + _tag_blocks(
+            _render_antigravity_tab(snapshot, now, acts, "all"),
+            "antigravity",
+            extra_pred=lambda: _AGY_SUBTAB == "all",
+        )
 
     # 5. Tab "dex": Interactive Boss Raid Arena + Daily Crate + 8-Stage Pokedex / 14-Trophy Bento Grid
-    blocks += _tag_blocks(
-        _dex_card(snapshot, companion, "pokedex").blocks(4.0, TAIL_GAP),
-        "dex",
-        extra_pred=lambda: _DEX_SUBTAB == "pokedex",
-    )
-    blocks += _tag_blocks(
-        _dex_card(snapshot, companion, "trophies").blocks(4.0, TAIL_GAP),
-        "dex",
-        extra_pred=lambda: _DEX_SUBTAB == "trophies",
-    )
+    def dex() -> list[Block]:
+        return _tag_blocks(
+            _dex_card(snapshot, companion, "pokedex").blocks(4.0, TAIL_GAP),
+            "dex",
+            extra_pred=lambda: _DEX_SUBTAB == "pokedex",
+        ) + _tag_blocks(
+            _dex_card(snapshot, companion, "trophies").blocks(4.0, TAIL_GAP),
+            "dex",
+            extra_pred=lambda: _DEX_SUBTAB == "trophies",
+        )
 
     # 6. Tab "shop": 12-Item Belkins Spark Vault ("gear" sub-tab & "style" sub-tab)
-    blocks += _tag_blocks(
-        _shop_card(snapshot, companion, "gear").blocks(4.0, TAIL_GAP),
-        "shop",
-        extra_pred=lambda: _SHOP_SUBTAB == "gear",
-    )
-    blocks += _tag_blocks(
-        _shop_card(snapshot, companion, "style").blocks(4.0, TAIL_GAP),
-        "shop",
-        extra_pred=lambda: _SHOP_SUBTAB == "style",
-    )
+    def shop() -> list[Block]:
+        return _tag_blocks(
+            _shop_card(snapshot, companion, "gear").blocks(4.0, TAIL_GAP),
+            "shop",
+            extra_pred=lambda: _SHOP_SUBTAB == "gear",
+        ) + _tag_blocks(
+            _shop_card(snapshot, companion, "style").blocks(4.0, TAIL_GAP),
+            "shop",
+            extra_pred=lambda: _SHOP_SUBTAB == "style",
+        )
 
     # 7. Tab "config": 2-Sub-Tab Settings (`Display` | `Engine & Updates`) + Shared Version/Tools Footer
-    blocks += _tag_blocks(
-        _config_card(snapshot, acts, "display").blocks(4.0, 2.0),
-        "config",
-        extra_pred=lambda: _CFG_SUBTAB == "display",
-    )
-    blocks += _tag_blocks(
-        _config_card(snapshot, acts, "engine").blocks(4.0, 2.0),
-        "config",
-        extra_pred=lambda: _CFG_SUBTAB == "engine",
-    )
-    blocks += _tag_blocks(
-        _config_footer_card(snapshot, acts).blocks(2.0, 4.0),
-        "config",
-    )
+    def config() -> list[Block]:
+        return (
+            _tag_blocks(
+                _config_card(snapshot, acts, "display").blocks(4.0, 2.0),
+                "config",
+                extra_pred=lambda: _CFG_SUBTAB == "display",
+            )
+            + _tag_blocks(
+                _config_card(snapshot, acts, "engine").blocks(4.0, 2.0),
+                "config",
+                extra_pred=lambda: _CFG_SUBTAB == "engine",
+            )
+            + _tag_blocks(
+                _config_footer_card(snapshot, acts).blocks(2.0, 4.0),
+                "config",
+            )
+        )
+
+    for tab_id, builder in (
+        ("party", party), ("mac", mac), ("claude", claude), ("codex", codex), ("antigravity", antigravity),
+        ("dex", dex), ("shop", shop), ("config", config),
+    ):
+        anchor = _TabAnchor(tab_id, builder)
+        if _ACTIVE_TAB == tab_id:
+            blocks += anchor.blocks()
+        else:
+            blocks.append(anchor)
 
     # 8. Always-visible Liquid Glass Utility Dock
     blocks.append(_footer_dock_block(snapshot, acts))
-    return blocks
+    return TabBlocks(blocks)

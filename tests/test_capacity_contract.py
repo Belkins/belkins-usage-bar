@@ -386,6 +386,10 @@ def test_the_modules_import_bare_with_warnings_as_errors() -> None:
         "sys.modules['claude_swap'] = None\n"
         "sys.modules['rumps'] = None\n"
         "from cc_usage_widget import apps, capacity, capacity_stop, heavy_queue, procs, room, session_end\n"
+        "from cc_usage_widget import needs, vendors\n"
+        "from cc_usage_widget import mcp\n"
+        "from cc_usage_widget import containers, tuning\n"
+        "from cc_usage_widget import codex_sessions, needs, vendors\n"
         "assert 'AppKit' not in sys.modules and 'objc' not in sys.modules, 'apps loaded AppKit at import'\n"
         "assert 'cc_usage_widget.app' not in sys.modules, 'an engine module pulled in the app'\n"
         "print('ok', capacity.STATE_PRECEDENCE[0])\n"
@@ -406,11 +410,14 @@ def test_the_modules_import_bare_with_warnings_as_errors() -> None:
         ("capacity_notifications_enabled", True),
         ("capacity_notify_soft_states", False),
         ("capacity_self_cap_mb", 1024),
+        # 19.5: the doctor's budget line for the panel's own footprint, a warning below the cap.
+        ("capacity_self_budget_mb", 150),
     ):
         assert SETTINGS_DEFAULTS[key] == expected, (key, SETTINGS_DEFAULTS.get(key))
     assert SETTINGS_BOUNDS["capacity_interval_seconds"] == (5, 300)
     clamped = normalize_settings({"capacity_interval_seconds": 1, "capacity_self_cap_mb": 10})
     assert (clamped["capacity_interval_seconds"], clamped["capacity_self_cap_mb"]) == (5, 256), clamped
+    assert normalize_settings({"capacity_self_budget_mb": "lots"})["capacity_self_budget_mb"] == 150
 
 
 # ---------------------------------------------------------------------------
@@ -451,6 +458,7 @@ def test_the_stop_contract_keeps_its_names_and_literals() -> None:
         "app_main",
         "has_parent",
         "not_dev_tool",
+        "origin_unread",
         "in_use_below",
     )
     assert [f.name for f in fields(capacity.Leftover)] == [
@@ -500,6 +508,28 @@ def test_the_stop_contract_keeps_its_names_and_literals() -> None:
         assert sentence and sentence != capacity_stop.refusal_sentence("no such code"), code
     for name in ("judge", "identity", "note_stop"):
         assert callable(getattr(capacity.CapacityEngine, name)) and callable(getattr(capacity.CapacityMonitor, name)), name
+
+
+def test_the_wave_7_capacity_fields_keep_their_names_and_order() -> None:
+    """SPEC-CAPACITY 19.1, 19.2 and 19.5: the worker, the view, the command line and the tuning
+    counters read these fields by name while they are built in parallel, and each was added as
+    the LAST field so a positional reader of the older fields is not moved."""
+    from dataclasses import fields
+
+    assert [f.name for f in fields(capacity.SessionLoad)] == [
+        "pid", "start_us", "name", "status", "headless", "footprint", "resident", "cpu_pct", "procs",
+        "children", "growth_mb_min", "kids",
+    ]  # fmt: skip
+    # E1 of the wave 7 join: the two counts named performance and efficiency are gone (the
+    # build Mac names its levels Super and Performance); one field holds the Mac's own names.
+    assert [f.name for f in fields(capacity.Machine)][-2:] == ["load15", "core_kinds"]
+    assert "cores_performance" not in [f.name for f in fields(capacity.Machine)]
+    assert "cores_efficiency" not in [f.name for f in fields(capacity.Machine)]
+    assert [f.name for f in fields(capacity.CapacitySnapshot)][-1] == "dev_counts"
+    blank = capacity.Machine(ram_total=1, wanted=0, available=0)
+    assert (blank.load15, blank.core_kinds) == (None, ()), "unread is None or empty, not 0"
+    assert capacity.SessionLoad(pid=1, start_us=1, name="orbit").kids == ()
+    assert capacity.CapacitySnapshot(sampled_at=0.0).dev_counts == ()
 
 
 def test_a_token_is_an_identity_and_a_bare_pid_is_not() -> None:

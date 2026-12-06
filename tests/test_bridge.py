@@ -242,6 +242,144 @@ def test_rebuilding_the_menu_leaves_no_strings_behind() -> None:
     assert all(per_rebuild < 8.0 for per_rebuild in grown.values()), grown
 
 
+LEAK_BOUND_BYTES = 64 * 1024
+"""What 200 rebuilds may leave behind, in bytes Python still holds (SPEC-CAPACITY 19.5)."""
+
+
+def _wave7_memory_snapshot(rich: Any) -> Any:
+    """*rich* with the Mac tab's Memory page and every builder wave 7 grew fed: the room, the
+    worktrees and the offered holders of ``test_apps_view`` (the container VM among them), an MCP
+    cost with its kinds, two tuning findings, a container read with its advice, and a Codex vendor
+    line with proven rows. The accounts stay *rich*'s: without them the panel draws its
+    no-account menu, which has no tabs."""
+    import test_apps_view as apv
+    import test_wave7_view as wv
+
+    mac = apv._snap()
+    fields = {name: getattr(mac, name) for name in ("capacity", "control", "apps", "worktrees", "queue")
+              if hasattr(mac, name)}
+    return replace(rich, **fields, mcp=wv.MCP, tuning=wv.TUNING, containers=wv.READ,
+                   vendors=(wv._codex_rows(),))
+
+
+def _stop_every_worker() -> None:
+    """Stop the worker thread of every app this process made (each test here makes some, and an
+    app starts its worker): tracemalloc reads every thread, so their work on their own clock
+    was read as the rebuilds' (73 KB for one way in a full run, 29 KB alone)."""
+    for obj in gc.get_objects():
+        if isinstance(obj, app_mod.BackgroundWorker):
+            obj.stop(timeout=2.0)
+
+
+def _leak_after_rebuilds(app: Any, snapshot: Any, *, tab: str, switch_to: str = "") -> tuple[int, int]:
+    """Bytes Python still holds after 200 rebuilds of *app*'s menu from *snapshot* with *tab*
+    shown, after 30 to warm up, for two windows of 200 one after the other. A leak grows in
+    both; a structure that grows once grows in one window only, at a rebuild that moves with
+    what ran before. Measured on 6 Dec 2026: after the earlier tests of this module the late-insert
+    way's second window held 1.9 MB in ONE block, CPython's table of interned strings resizing
+    (``sys.intern`` in pathlib, reached through ``belkins_game._shop_save_path``), and the windows
+    after it 0.2 to 0.5 KB; so the guard reads the smaller window. With *switch_to*, every rebuild is followed by a click on that
+    tab in the (offscreen) menu: :func:`card_base._sync_menu_visibility` inserts its blocks late
+    (``_insert_shown_tabs``), with their submenus, as an open menu does.
+
+    Every app's worker thread is stopped first (:func:`_stop_every_worker`): what a worker
+    allocates on its own clock was read as the menu's (one way measured 1.9 MB in a window of
+    200 rebuilds, then nothing more). The commands an opening sends it (the Memory page asks for
+    the containers) are taken off its queue at every rebuild, as the running worker takes them."""
+    import queue
+    import tracemalloc
+
+    from cc_usage_widget.themes import belkins as belkins_theme
+
+    _stop_every_worker()
+
+    def rebuild(times: int) -> int:
+        for _ in range(times):
+            with objc.autorelease_pool():
+                belkins_theme.set_active_tab(tab)
+                app.rebuild_menu(snapshot)
+                if switch_to:
+                    belkins_theme.set_active_tab(switch_to)
+                    card_base._sync_menu_visibility(app._status_nsmenu())
+            while True:
+                try:
+                    app._worker._commands.get_nowait()
+                except queue.Empty:
+                    break
+        card_base._WIDTH_CACHE.clear()
+        card_base._FIT_CACHE.clear()
+        gc.collect()
+        return tracemalloc.get_traced_memory()[0]
+
+    tracemalloc.start(1)
+    try:
+        start = rebuild(30)
+        middle = rebuild(200)
+        return middle - start, rebuild(200) - middle
+    finally:
+        tracemalloc.stop()
+
+
+def _drawn_keys(app: Any) -> set[str]:
+    """The keys of the blocks in *app*'s menu that are shown now, inserted late ones included."""
+    out = set()
+    for native in app._status_nsmenu().itemArray():
+        block = getattr(native.view(), "block", None) if native.view() is not None else None
+        if block is not None and not native.isHidden() and block.key:
+            out.add(str(block.key))
+    return out
+
+
+def test_two_hundred_rebuilds_of_the_whole_menu_leave_at_most_64_kb_behind() -> None:
+    """SPEC-CAPACITY 19.5: the panel's own cost. A count of live allocations misses a leak of a
+    few large objects, so the bytes Python still holds are read too: 200 rebuilds from one rich
+    snapshot, each in its own autorelease pool, after 30 to warm up. The two text caches are
+    bounded and hold their keys on purpose (they fill to their bound and then clear), so they are
+    emptied at both readings, and the clock is pinned so no countdown makes a new text.
+
+    Only the shown tab is built (19.5), so the default tab alone never built the Mac tab or a
+    tab inserted into an open menu (Y19 of the wave 7 fix round). Three ways under one bound:
+    the default tab shown; the Mac tab shown on its Memory page, from a snapshot that holds an MCP
+    cost, tuning findings, a container read and Codex rows; and the Mac tab switched to in the
+    offscreen menu after every rebuild, so the late insert and its submenus are counted. The
+    Codex rows are drawn on the Sessions page, so that page is a fourth way. Each way shows it
+    drew what it is meant to count. Measured on 6 Dec 2026 on the development Mac, in a whole run
+    of this module, the two windows of each way (bytes): default tab 27,061 and 2,316; Memory
+    page 51,029 and 15,593; inserted late 36,178 and 1,924,931 (the one-block resize above);
+    Sessions page 90,386 and 15,520. A leak of one 330-byte object a rebuild reaches the bound in
+    every window."""
+    import test_ui_excellence as uix
+
+    from cc_usage_widget.themes import belkins as belkins_theme
+
+    base = uix._rich_snapshot(hub_view="luxury", with_update=False, with_agy=True)
+    settings = {**base.settings, "menu_theme": "belkins"}
+    rich = replace(base, settings=settings)
+    memory = _wave7_memory_snapshot(rich)
+    tab_before, page_before = belkins_theme.get_active_tab(), belkins_theme.get_mac_page()
+    left: dict[str, tuple[int, int]] = {}
+    try:
+        wave7 = {"mac-mem-mcp", "mac-mem-tuning-0", "mac-mem-tuning-1"}
+        for way, snapshot, page, tab, switch_to, drawn in (
+                ("default tab", rich, "memory", "party", "", set()),
+                ("Mac tab, Memory page", memory, "memory", "mac", "", wave7),
+                ("Mac tab inserted late", memory, "memory", "party", "mac", wave7),
+                ("Mac tab, Sessions page", memory, "sessions", "mac", "", {"belkins-mac-vendor-0"})):
+            belkins_theme.set_mac_page(page)
+            app = app_mod.CCUsageWidgetApp(settings=settings, sources=())
+            app._now = lambda: 1_800_000_000.0  # type: ignore[method-assign]
+            left[way] = _leak_after_rebuilds(app, snapshot, tab=tab, switch_to=switch_to)
+            keys = _drawn_keys(app)
+            assert drawn <= keys, (way, sorted(drawn - keys))
+            if not drawn:
+                assert not any(k.startswith("mac-mem-") for k in keys), (way, "the Mac tab was built")
+    finally:
+        belkins_theme.set_active_tab(tab_before)
+        belkins_theme.set_mac_page(page_before)
+    print(f"note: 200 rebuilds left behind (bytes, two windows): {left}")
+    assert all(min(pair) <= LEAK_BOUND_BYTES for pair in left.values()), f"200 rebuilds left {left} bytes behind"
+
+
 # ---------------------------------------------------------------------------
 # every site, read from the source
 # ---------------------------------------------------------------------------

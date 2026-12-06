@@ -318,7 +318,9 @@ def test_hooks_shell_execution_marks_armed_print_mode_and_bounds() -> None:
         rows = [json.loads(line) for line in marks.read_text(encoding="utf-8").splitlines() if line.strip()]
         assert len(rows) == 6
         assert rows[0]["event"] == "PreCompact" and rows[0]["session_id"] == "sid-1" and rows[0]["config_dir"] == ""
-        assert rows[4]["config_dir"] == "/tmp/.claude-swap-backup/sessions/7-work"
+        # A pinned profile's mark holds its slot number, never its path (SPEC-CAPACITY 17.8).
+        assert rows[4]["config_dir"] == "pinned" and rows[4]["slot"] == "7", rows[4]
+        assert "claude-swap-backup" not in marks.read_text(encoding="utf-8")
         assert rows[5]["event"] == "SessionStart" and rows[5]["source"] == "compact"
 
         # 7. Tail bound <= 200 lines
@@ -665,6 +667,67 @@ def test_handoff_launches_pinned_successor_from_note() -> None:
             assert cmd[:4] == ["/usr/local/bin/cswap", "run", "2", "--share-history"]
             assert cmd[4] == "--"
             assert f"Read {note}. Continue from Next step." == cmd[5]
+
+
+def test_handoff_does_not_prefer_an_owner_whose_usage_was_not_read() -> None:
+    """The panel never calls a stopped session's account open when its usage read is stale
+    (SPEC-CAPACITY 17.1 rule 5). Admission alone judges such an account on its last figures,
+    so handoff preferred a stale owner that looked empty over an account known to have room
+    (the wave-5 review): the successor goes to the account that was read. The words never call
+    the owner spent, and a freshly read owner with room is still the choice."""
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        (td_p / ".git").mkdir()
+        note = td_p / ".git" / "belkins-handoff-20261205.md"
+        note.write_text("# Handoff\n## Next Step\nShip it.\n", encoding="utf-8")
+        # The default login (slot 3) is nearly full and never the choice: both candidates are
+        # pinned launches, so the test stays off the default-login path and its follower checks.
+        busy = _row(3, "acct-3", is_active=True, five_hour_pct=96.0, seven_day_pct=90.0)
+        # Last read long ago at 5% and 5%: by those figures alone it is the best account there is.
+        import dataclasses
+
+        unread = dataclasses.replace(_row(1, "acct-1", is_active=False, five_hour_pct=5.0, seven_day_pct=5.0),
+                                     usage_age_seconds=1_000_000.0)
+        assert unread.usage_is_stale, "the fixture must be a stale read"
+        fresh = _row(2, "acct-2", is_active=False, five_hour_pct=15.0, seven_day_pct=20.0)
+        sess = SimpleNamespace(pid=4242, cwd=str(td_p), name="work", status="idle", slot=1, pinned=False,
+                               owner_slot=1, org_shifted=False, latched_credits=False, hit_rate_limit=False,
+                               session_id="sess-abc-123")
+        store = SettingsStore(path=td_p / "settings.json")
+        store.load()
+
+        def run(rows: list[Any]) -> tuple[int, list[list[str]], str]:
+            launched: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+                launched.append(list(cmd))
+                return SimpleNamespace(returncode=0)
+
+            with _patch_attrs([
+                (bswap_cli, "_find_cswap", lambda: Path("/usr/local/bin/cswap")),
+                (bswap_cli, "_backup_dir", lambda: td_p),
+                (bswap_cli, "_widget_settings_store", lambda: store),
+                (accounts_mod, "create_account_source", lambda: _FakeAccountSource(rows)),
+                (fleet_mod, "account_identities",
+                 lambda bdir: {1: ("a1@x", "org-1"), 2: ("a2@x", "org-2"), 3: ("a3@x", "org-3")}),
+                (fleet_mod, "collect", lambda **kw: fleet_mod.FleetSnapshot(sessions=(sess,))),
+                (subprocess, "run", _fake_run),
+            ]):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = bswap_cli._cmd_handoff(["sess-abc-123"], confirm=lambda _q: True)
+            runs = [cmd for cmd in launched if cmd[:2] == ["/usr/local/bin/cswap", "run"]]
+            return rc, runs, _plain(buf.getvalue())
+
+        rc, launched, out = run([busy, unread, fresh])
+        assert rc == 0 and len(launched) == 1, (rc, launched, out)
+        assert launched[0][:3] == ["/usr/local/bin/cswap", "run", "2"], launched[0]
+        assert "latched/spent" not in out, out
+        # Read and with room, the owner is still the natural successor.
+        read_owner = _row(1, "acct-1", is_active=False, five_hour_pct=5.0, seven_day_pct=5.0)
+        crowded = _row(2, "acct-2", is_active=False, five_hour_pct=60.0, seven_day_pct=70.0)
+        rc, launched, out = run([busy, read_owner, crowded])
+        assert rc == 0 and len(launched) == 1 and launched[0][:3] == ["/usr/local/bin/cswap", "run", "1"], (rc, launched)
 
 
 def test_handoff_latched_session_prints_both_recovery_options() -> None:
@@ -1147,6 +1210,7 @@ def main() -> int:
         test_bswap_hooks_cli_round_trip,
         test_handoff_install_skill_opt_in,
         test_handoff_launches_pinned_successor_from_note,
+        test_handoff_does_not_prefer_an_owner_whose_usage_was_not_read,
         test_handoff_latched_session_prints_both_recovery_options,
         test_account_dialog_cli_and_env_export,
         test_doctor_reports_ownership_version_followers_and_hooks,

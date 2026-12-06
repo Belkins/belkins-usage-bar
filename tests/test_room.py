@@ -133,11 +133,31 @@ def test_the_file_holds_only_the_schemas_fields_and_no_name() -> None:
     assert doc["reasons"] == ["swapping"]
     assert doc["headroom"] == 0 and doc["wall_pct"] == 90
     assert (doc["sessions"], doc["helpers"]) == (3, 1)
-    assert doc["queue"] == {"running": 1, "waiting": 3}
-    # A queue that is off, not installed or unreadable is no queue to count: null, never 0.
-    for state in (_queue(off=True), _queue(installed=False, lanes=()), _queue(unavailable="x", lanes=()), None):
+    # hq's folders do not say how many checks a lane runs at once: free slots unknown, never 0.
+    assert doc["queue"] == {"running": 1, "waiting": 3, "free": None}
+    # A queue that is off or not installed is no queue: null, and `--for heavy` takes the
+    # session's answer. One that is installed and on but could not be read may be full: its
+    # object stays, every count null, so `--for heavy` says unknown (SPEC 18.3, review R1).
+    for state in (_queue(off=True), _queue(off=True, unavailable="x", lanes=()), _queue(installed=False, lanes=())):
         room.write_room(_room(), _cap(), state, path=str(target), now=1005.0)
         assert json.loads(target.read_text())["queue"] is None, state
+    # No reading at all (before the first, or dropped as old) is not "no queue" either.
+    for state in (_queue(unavailable="x", lanes=()), None):
+        room.write_room(_room(), _cap(), state, path=str(target), now=1005.0)
+        assert json.loads(target.read_text())["queue"] == {"running": None, "waiting": None, "free": None}, state
+    # Lanes whose size is read: free is the slots left over the lanes, an over-limit run counts 0.
+    sized = _queue(lanes=(QueueLane("mem", 2, 1, 0), QueueLane("cpu", 1, 0, 0), QueueLane("x", 1, 3, 0)))
+    room.write_room(_room(), _cap(), sized, path=str(target), now=1005.0)
+    assert json.loads(target.read_text())["queue"] == {"running": 4, "waiting": 0, "free": 2}
+    half = _queue(lanes=(QueueLane("mem", 2, 0, 0), QueueLane("cpu", None, 1, 0)))
+    room.write_room(_room(), _cap(), half, path=str(target), now=1005.0)
+    assert json.loads(target.read_text())["queue"]["free"] is None, "one lane's size unread is free unknown"
+    # The reader keeps the object as written, an unread one included.
+    read = room.read_room(str(target), now=1005.0)
+    assert read is not None and read["queue"] == {"running": 1, "waiting": 0, "free": None}, read
+    room.write_room(_room(), _cap(), _queue(unavailable="x", lanes=()), path=str(target), now=1005.0)
+    read = room.read_room(str(target), now=1005.0)
+    assert read is not None and read["queue"] == {"running": None, "waiting": None, "free": None}, read
     assert room.room_path().endswith(os.sep + "room.json")
     assert room.ROOM_SCHEMA == "bswap.room/1"
 
@@ -591,6 +611,50 @@ def test_bswap_room_never_runs_a_capacity_pass() -> None:
     assert "room" in bswap_cli._ALL_KNOWN_COMMANDS
     rc, notice = bswap_cli._dispatch_command(["room", "--help"])
     assert rc == 0 and notice is False, "agents poll bswap room: no update notice (it may reach the network)"
+    # The grouped `bswap help` and every shell's completions name --for (SPEC-CAPACITY 18.3).
+    help_out = io.StringIO()
+    with contextlib.redirect_stdout(help_out):
+        bswap_cli._cmd_help()
+    grouped = re.sub(r"\x1b\[[0-9;]*m", "", help_out.getvalue())
+    assert "bswap room [--json] [--wait SECONDS] [--max-age SECONDS] [--for session|heavy|fanout:N]" in grouped, grouped
+    for shell in ("zsh", "bash", "fish"):
+        script = bswap_cli._render_completions(shell)
+        for word in ("--json", "--wait", "--max-age", "--for"):
+            assert re.search(rf"room\b.*(?<![\w-]){re.escape(word)}(?![\w-])", script), (shell, word)
+
+
+def test_rooms_join_is_controls_join_for_all_sixteen_pairs() -> None:
+    """``room._combined`` re-states SPEC 13.4's join that ``control.start_another`` writes inline
+    (review P1). Two copies may drift, and then ``bswap room --for`` and the panel would answer the
+    same halves differently. Every pair of machine and quota halves goes through both: control's
+    own join is driven through ``start_another`` with its two halves stood in."""
+    from cc_usage_widget import control
+
+    machine_reason = {"yes": "", "tight": "few_left", "no": "no_headroom", "unknown": "machine_unknown"}
+    quota_reason = {"yes": "", "tight": "quota_switch", "no": "quota_full", "unknown": "quota_unknown"}
+    words = ("yes", "tight", "no", "unknown")
+    expected = {  # SPEC 13.4 as a table, written out: no, then unknown, then tight, then yes.
+        ("yes", "yes"): "yes", ("yes", "tight"): "tight", ("yes", "no"): "no", ("yes", "unknown"): "unknown",
+        ("tight", "yes"): "tight", ("tight", "tight"): "tight", ("tight", "no"): "no",
+        ("tight", "unknown"): "unknown",
+        ("no", "yes"): "no", ("no", "tight"): "no", ("no", "no"): "no", ("no", "unknown"): "no",
+        ("unknown", "yes"): "unknown", ("unknown", "tight"): "unknown", ("unknown", "no"): "no",
+        ("unknown", "unknown"): "unknown",
+    }
+    saved = (control._machine_half, control._quota_half)
+    seen = 0
+    try:
+        for m in words:
+            for q in words:
+                control._machine_half = lambda *_a, _m=m, **_k: (_m, machine_reason[_m], 2)  # type: ignore[assignment]
+                control._quota_half = lambda *_a, _q=q, **_k: (_q, quota_reason[_q])  # type: ignore[assignment]
+                theirs = control.start_another(None, None, now=1000.0, settings={}).verdict
+                ours = room._combined(m, q)
+                assert ours == theirs == expected[(m, q)], (m, q, ours, theirs)
+                seen += 1
+    finally:
+        control._machine_half, control._quota_half = saved  # type: ignore[assignment]
+    assert seen == 16
 
 
 def _tests() -> list[tuple[str, Any]]:

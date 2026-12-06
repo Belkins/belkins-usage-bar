@@ -1101,15 +1101,24 @@ def test_detect_session_interruptions_tail_only_and_privacy() -> None:
         Path.open = _wrapped_open  # type: ignore[assignment]
         try:
             res = fleet.detect_session_interruptions(sess_dir, [proj_root], max_age_s=180.0, now=now)
+            reads_detect = list(bytes_read_from_jsonl)
             with _sessions_dir(sess_dir):
                 snap = fleet.collect(backup_dir=None, active_slot=1)
+            reads_collect = bytes_read_from_jsonl[len(reads_detect):]
         finally:
             Path.open = orig_open  # type: ignore[assignment]
             fleet.LOGGER.removeHandler(sink)
             fleet.LOGGER.setLevel(prev_level)
 
         assert res.get(live_pid, {}).get("latched_credits") is True, res
-        assert bytes_read_from_jsonl and all(n <= 16 * 1024 for n in bytes_read_from_jsonl), bytes_read_from_jsonl
+        # The stop detection reads the tail only: never more than 16 KiB of the 2.5 MiB file.
+        assert reads_detect and all(n <= 16 * 1024 for n in reads_detect), reads_detect
+        # The fleet pass adds bounded reads of its own and nothing else: tails of at most
+        # 16 KiB, and one read of the file's first 32 KiB at most, which is where Claude Code
+        # writes the session a copy was made from (SPEC-CAPACITY 18.1). Never the whole file.
+        assert reads_collect and all(n <= 32 * 1024 for n in reads_collect), reads_collect
+        assert sum(1 for n in reads_collect if n > 16 * 1024) <= 1, reads_collect
+        assert sum(bytes_read_from_jsonl) <= 80 * 1024, bytes_read_from_jsonl
         # Strict privacy: canary never appears in result, SessionRow, or logs!
         assert canary not in json.dumps(res)
         assert canary not in repr(snap)

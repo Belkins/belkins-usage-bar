@@ -41,6 +41,8 @@ from typing import Any
 from .accounts import (  # noqa: F401  (re-exported)
     MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF,
     account_dialog_off_supported,
+    default_profile_sh,
+    is_default_profile_dir,
 )
 
 MARKS_FILENAME = ".compact_marks.jsonl"
@@ -138,14 +140,44 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
         raise
 
 
+MARK_PINNED = "pinned"
+"""A mark's ``config_dir`` for any profile but the default (which is ``""``). A
+mark never holds a path: a profile folder carries the home folder and the
+account's name. Marks an earlier build wrote hold the path there; the reader
+takes any non-default value as a pinned session and drops the path
+(``accounts._scrub_compact_mark``)."""
+
+
+def _mark_profile_sh() -> str:
+    """POSIX ``sh`` setting ``mc`` (the mark's ``config_dir``: ``""`` or
+    :data:`MARK_PINNED`) and ``ms`` (the mark's ``slot``: the leading digits of the
+    profile folder's own name, which claude-swap names ``<N>-<slug>``; ``""`` for
+    the default profile or a folder whose name starts with no digit) from ``cfg``,
+    after :func:`accounts.default_profile_sh`. ``cfg`` itself is left as it is for
+    the pinned advisory, which never writes it anywhere. No Python starts."""
+    return (
+        'mc=""; ms=""; '
+        'if [ -n "$cfg" ]; then '
+        f"mc={MARK_PINNED}; "
+        "ms=$(printf \"%s\" \"$cfg\" | sed -nE 's|/*$||; s|.*/||; s/^([0-9]+).*/\\1/p'); "
+        "fi; "
+    )
+
+
 def build_precompact_command(widget_home: Path | None = None) -> str:
     """Build the pure POSIX ``sh`` one-liner for the ``PreCompact`` hook.
 
     - Zero Python startup; zero transcript reads/writes; fail-open (``exit 0``).
     - Appends one bounded JSONL line to ``WIDGET_HOME/.compact_marks.jsonl``
       under ``umask 077`` (capped at 200 lines).
-    - When ``.compact_armed.json`` has ``"armed": true`` and ``CLAUDE_CONFIG_DIR``
-      is empty (follower) and not under ``claude -p``, prints concise
+    - ``CLAUDE_CONFIG_DIR`` unset, blank, ``~/.claude`` or ``~/.claude/`` (or the
+      same with the home folder written out) is the default profile, by
+      :func:`accounts.is_default_profile_dir`'s rule (:func:`accounts.default_profile_sh`),
+      and is written to the mark as ``""``. Any other profile is written as
+      :data:`MARK_PINNED` with its slot number in ``slot`` (:func:`_mark_profile_sh`):
+      a mark never holds a path.
+    - When ``.compact_armed.json`` has ``"armed": true`` and the session is on the
+      default profile (follower) and not under ``claude -p``, prints concise
       compaction-summary instructions to stdout.
     - When ``CLAUDE_CONFIG_DIR`` matches a slot in ``pinned_warn_slots``, prints
       a one-line advisory to stdout (silent under ``claude -p``).
@@ -163,9 +195,11 @@ def build_precompact_command(widget_home: Path | None = None) -> str:
         '[ -z "$src" ] && src=$(printf "%s" "$in" | sed -nE \'s/.*"source"[[:space:]]*:[[:space:]]*"([^"]*)".*/\\1/p\' | tr -d \'"\\\\\'); '
         '[ -z "$src" ] && src=compact; '
         'cfg=$(printf "%s" "${CLAUDE_CONFIG_DIR:-}" | tr -d \'"\\\\\\r\\n\'); '
-        'ts=$(date +%s 2>/dev/null || echo 0); '
+        + default_profile_sh("cfg")
+        + _mark_profile_sh()
+        + 'ts=$(date +%s 2>/dev/null || echo 0); '
         'mkdir -p "$(dirname "$m")" 2>/dev/null || true; '
-        'printf \'{"ts":%s,"event":"PreCompact","source":"%s","session_id":"%s","config_dir":"%s"}\\n\' "$ts" "$src" "$sid" "$cfg" >> "$m" 2>/dev/null || true; '
+        'printf \'{"ts":%s,"event":"PreCompact","source":"%s","session_id":"%s","config_dir":"%s","slot":"%s"}\\n\' "$ts" "$src" "$sid" "$mc" "$ms" >> "$m" 2>/dev/null || true; '
         f'tail -n {MAX_MARKS_LINES} "$m" > "$m.tmp.$$" 2>/dev/null && mv -f "$m.tmp.$$" "$m" 2>/dev/null || rm -f "$m.tmp.$$" 2>/dev/null; '
         'p=0; '
         'case "${CLAUDE_CODE_PRINT:-}:${CLAUDE_CODE_ENTRYPOINT:-}" in 1:*|*:print|*:sdk-cli) p=1 ;; esac; '
@@ -174,7 +208,7 @@ def build_precompact_command(widget_home: Path | None = None) -> str:
         '  case " $pa " in *" -p "*|*" --print "*) p=1 ;; esac; '
         'fi; '
         'if [ "$p" = 0 ] && [ -r "$a" ]; then '
-        '  if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then '
+        '  if [ -z "$cfg" ]; then '
         '    if grep -q \'"armed"[[:space:]]*:[[:space:]]*true\' "$a" 2>/dev/null; then '
         '      printf "%s\\n" "Belkins: preserve key decisions, current state of the tree, and exact next step in the compaction summary so a clean handoff or resume needs no rework."; '
         '    fi; '
@@ -204,9 +238,11 @@ def build_sessionstart_command(widget_home: Path | None = None) -> str:
         'src=$(printf "%s" "$in" | sed -nE \'s/.*"source"[[:space:]]*:[[:space:]]*"([^"]*)".*/\\1/p\' | tr -d \'"\\\\\'); '
         '[ -z "$src" ] && src=compact; '
         'cfg=$(printf "%s" "${CLAUDE_CONFIG_DIR:-}" | tr -d \'"\\\\\\r\\n\'); '
-        'ts=$(date +%s 2>/dev/null || echo 0); '
+        + default_profile_sh("cfg")
+        + _mark_profile_sh()
+        + 'ts=$(date +%s 2>/dev/null || echo 0); '
         'mkdir -p "$(dirname "$m")" 2>/dev/null || true; '
-        'printf \'{"ts":%s,"event":"SessionStart","source":"%s","session_id":"%s","config_dir":"%s"}\\n\' "$ts" "$src" "$sid" "$cfg" >> "$m" 2>/dev/null || true; '
+        'printf \'{"ts":%s,"event":"SessionStart","source":"%s","session_id":"%s","config_dir":"%s","slot":"%s"}\\n\' "$ts" "$src" "$sid" "$mc" "$ms" >> "$m" 2>/dev/null || true; '
         f'tail -n {MAX_MARKS_LINES} "$m" > "$m.tmp.$$" 2>/dev/null && mv -f "$m.tmp.$$" "$m" 2>/dev/null || rm -f "$m.tmp.$$" 2>/dev/null; '
         f"exit 0 {SESSIONSTART_MARKER}"
     )
@@ -226,6 +262,19 @@ def _group_contains_belkins_hook(group: Any) -> bool:
     if isinstance(inner, list):
         return any(_is_belkins_hook_entry(item) for item in inner)
     return _is_belkins_hook_entry(group)
+
+
+def _belkins_commands(groups: list[Any]) -> list[str]:
+    """Every command of ours under one event, in either layout (a group holding
+    ``hooks``, or a bare entry)."""
+    out: list[str] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        inner = group.get("hooks")
+        items = inner if isinstance(inner, list) else [group]
+        out.extend(item["command"] for item in items if _is_belkins_hook_entry(item))
+    return out
 
 
 def _strip_belkins_hooks(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -281,10 +330,19 @@ def hooks_status(
     *,
     widget_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Inspect *settings_path* with zero subprocesses and report installed Belkins hooks."""
+    """Inspect *settings_path* with zero subprocesses and report installed Belkins hooks.
+
+    ``installed`` is true for any text of ours, this build's or an earlier one:
+    an earlier hook still writes marks. ``older`` says that at least one of ours
+    is not the text this build writes (an earlier build's, which read the
+    default profile only from an empty ``CLAUDE_CONFIG_DIR``, or wrote a pinned
+    profile's path into the mark); ``bswap hooks on``
+    replaces it and ``off`` removes either. ``current`` is installed and not older.
+    """
     s_path = settings_path or default_settings_path()
     home = widget_home or default_widget_home()
     events: list[str] = []
+    older = False
     if s_path.is_file():
         try:
             raw = json.loads(s_path.read_text(encoding="utf-8"))
@@ -293,14 +351,20 @@ def hooks_status(
         if isinstance(raw, dict):
             hooks_obj = raw.get("hooks")
             if isinstance(hooks_obj, dict):
+                desired = _desired_hook_groups(home)
                 for event_name in ("PreCompact", "SessionStart"):
                     groups = hooks_obj.get(event_name)
                     if isinstance(groups, list) and any(
                         _group_contains_belkins_hook(g) for g in groups
                     ):
                         events.append(event_name)
+                        want = desired[event_name]["hooks"][0]["command"]
+                        older = older or any(cmd != want for cmd in _belkins_commands(groups))
+    installed = "PreCompact" in events and "SessionStart" in events
     return {
-        "installed": "PreCompact" in events and "SessionStart" in events,
+        "installed": installed,
+        "older": older,
+        "current": installed and not older,
         "events": events,
         "marks_path": str(marks_file_path(home)),
         "armed_path": str(armed_file_path(home)),

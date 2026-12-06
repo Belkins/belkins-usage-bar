@@ -10,7 +10,7 @@ What every caller may rely on:
 
 * **Counts and words only.** The file is built field by field from an allow-list
   (:data:`FIELDS`): the verdict and its two halves, the reason codes, the machine's
-  headroom, the wall share, two counts and the heavy-check queue's two counts. No session
+  headroom, the wall share, two counts and the heavy-check queue's three counts. No session
   name, no folder, no session id, no account alias: the file sits in a folder other tools
   read, and an agent that prints it must not print a person's projects.
 * **Never half-written.** It is written to a temporary file in the same folder and renamed
@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tempfile
 import time
 from typing import Any, Mapping
@@ -120,17 +121,51 @@ def _wall_pct(capacity: Any) -> int | None:
     return int(math.floor(min(1.0, used / limit) * 100))
 
 
-def _queue(queue: Any) -> dict[str, int] | None:
-    """The heavy-check queue's two counts, or ``None`` when there is no queue to count: not
-    read, not installed, switched off (checks run unqueued) or a lane that could not be read."""
-    if queue is None or not getattr(queue, "installed", False) or getattr(queue, "off", False):
+_UNREAD_QUEUE: Mapping[str, None] = {"running": None, "waiting": None, "free": None}
+
+
+def _free_slots(queue: Any) -> int | None:
+    """Free slots over the queue's lanes (each lane's size less its running checks, never
+    below zero), or ``None`` when any lane's size was not read: ``hq``'s folders do not say
+    how many checks a lane runs at once, so today every lane's size is unknown, and a figure
+    nobody read is never guessed (zero waiting is not a free lane: every slot may be held)."""
+    lanes = tuple(getattr(queue, "lanes", ()) or ())
+    if not lanes:
+        return None
+    free = 0
+    for lane in lanes:
+        slots, running = _count(getattr(lane, "slots", None)), _count(getattr(lane, "running", None))
+        if slots is None or running is None:
+            return None
+        free += max(0, slots - running)
+    return free
+
+
+def _queue(queue: Any) -> dict[str, int | None] | None:
+    """The heavy-check queue as ``{"running", "waiting", "free"}``, or ``None`` when there is no
+    queue: not installed, or switched off (checks run unqueued). A queue that is installed and
+    on but was not read (``None`` handed in, a lane that could not be read) is every count
+    ``None``: it may be full, so ``--for heavy`` answers unknown there, never the session's
+    yes (review R1)."""
+    if queue is None:
+        return dict(_UNREAD_QUEUE)
+    if not getattr(queue, "installed", False) or getattr(queue, "off", False):
         return None
     if getattr(queue, "unavailable", ""):
-        return None
+        return dict(_UNREAD_QUEUE)
     running, waiting = _count(getattr(queue, "running", None)), _count(getattr(queue, "waiting", None))
     if running is None or waiting is None:
+        return dict(_UNREAD_QUEUE)
+    return {"running": running, "waiting": waiting, "free": _free_slots(queue)}
+
+
+def _read_queue(value: Any) -> dict[str, int | None] | None:
+    """The queue object as :func:`read_room` keeps it: ``None`` (no queue) for anything but an
+    object; otherwise its three counts, each a whole number or ``None``. A file written before
+    ``free`` existed reads ``free`` as ``None`` (lanes' size not known)."""
+    if not isinstance(value, dict):
         return None
-    return {"running": running, "waiting": waiting}
+    return {key: _count(value.get(key)) for key in ("running", "waiting", "free")}
 
 
 def room_doc(control_room: Any, capacity: Any, queue: Any, *, now: float) -> dict[str, Any]:
@@ -229,12 +264,7 @@ def read_room(
     if machine not in VERDICTS:
         return None
     reasons = doc.get("reasons")
-    queue = doc.get("queue")
-    if isinstance(queue, dict):
-        running, waiting = _count(queue.get("running")), _count(queue.get("waiting"))
-        queue = None if running is None or waiting is None else {"running": running, "waiting": waiting}
-    else:
-        queue = None
+    queue = _read_queue(doc.get("queue"))
     return {
         "schema": ROOM_SCHEMA,
         "written_at": written,
@@ -251,6 +281,113 @@ def read_room(
     }
 
 
+SCOPES = ("session", "heavy", "fanout")
+"""What ``bswap room --for`` may ask about (SPEC 18.3): one more session, one more heavy check,
+or ``fanout:N`` more agents at once."""
+FANOUT_MAX = 64
+"""The largest fan-out ``--for fanout:N`` takes: a swarm larger than this is not one question."""
+_FANOUT_RE = re.compile(r"fanout:([1-9][0-9]?)")
+
+SCOPE_REASON_WORDS: Mapping[str, str] = {
+    "heavy_full": "a heavy check is already waiting for a lane",
+    "heavy_unread": "the heavy-check queue was not read",
+    "heavy_unsized": "checks are running and the heavy-check lanes' size is not known",
+}
+"""Words for the reason codes only a scoped answer adds. Kept apart from :data:`REASON_WORDS`,
+which mirrors the panel's own codes one for one (the gate's words are checked against it)."""
+
+
+def parse_scope(scope: Any) -> tuple[str, int]:
+    """``(kind, n)`` for a scope string, ``n`` the fan-out (1 for the other two kinds).
+
+    Raises ``ValueError`` for anything else, ``fanout:0``, ``fanout:65``, ``fanout:03`` and
+    ``fanout:+3`` included: a scope that was not understood must never be answered as another."""
+    if scope in ("session", "heavy"):
+        return str(scope), 1
+    match = _FANOUT_RE.fullmatch(scope) if isinstance(scope, str) else None
+    if match is None or int(match.group(1)) > FANOUT_MAX:
+        raise ValueError(f"scope must be session, heavy or fanout:N with N from 1 to {FANOUT_MAX}")
+    return "fanout", int(match.group(1))
+
+
+def _combined(*halves: str) -> str:
+    """SPEC 13.4's join: ``no`` if any part says no, else ``unknown`` if any is unknown, else
+    ``tight`` if any is tight, else ``yes``. The same join :func:`control.start_another` uses."""
+    for word in ("no", "unknown", "tight"):
+        if word in halves:
+            return word
+    return "yes"
+
+
+def answer_for(doc: Mapping[str, Any] | None, scope: str) -> dict[str, Any]:
+    """The answer of :func:`read_room` narrowed to *scope*, with one added key ``for``.
+
+    * ``session``: the answer as it stands (one more session).
+    * ``heavy`` (review R1): no queue (``null``: ``hq`` not installed or switched off) is the
+      session's answer. A queue whose counts were not read is ``unknown`` (``heavy_unread``).
+      ``waiting`` of at least one or ``free`` of zero is ``no`` (``heavy_full``). Running
+      checks in lanes whose size was not read (``free`` null) are ``unknown``
+      (``heavy_unsized``): zero waiting does not show a free lane. An idle queue (nothing
+      running, nothing waiting) and free slots are the session's answer.
+    * ``fanout:N``: ``yes`` when the headroom is at least N, ``tight`` when it is at least one,
+      else ``no``; an unread headroom is unknown, never a guess.
+
+    The scoped part is joined to the machine half by SPEC 13.4's rule, so a scope can only
+    narrow the answer, never lift a ``no`` the machine gave; the whole answer is joined again
+    with the accounts half. ``None`` (no fresh answer) stays unknown in every scope. Raises
+    ``ValueError`` for a scope :func:`parse_scope` refuses."""
+    kind, n = parse_scope(scope)
+    canonical = f"fanout:{n}" if kind == "fanout" else kind
+    if doc is None:
+        return {"schema": ROOM_SCHEMA, "machine": "unknown", "verdict": "unknown", "for": canonical}
+    out = dict(doc)
+    machine = str(out.get("machine") or "unknown")
+    if machine not in VERDICTS:
+        machine = "unknown"
+    reasons = [str(r) for r in out.get("reasons") or ()]
+    part = "yes"
+    added: str | None = None
+    if kind == "heavy":
+        queue = out.get("queue")
+        if isinstance(queue, Mapping):
+            running, waiting = _count(queue.get("running")), _count(queue.get("waiting"))
+            free = _count(queue.get("free"))
+            if running is None or waiting is None:
+                part, added = "unknown", "heavy_unread"
+            elif waiting >= 1 or free == 0:
+                part, added = "no", "heavy_full"
+            elif free is None and running > 0:
+                part, added = "unknown", "heavy_unsized"
+    elif kind == "fanout":
+        headroom = _count(out.get("headroom"))
+        if headroom is None:
+            part = "unknown"
+        elif headroom >= n:
+            part = "yes"
+        elif headroom >= 1:
+            part, added = "tight", "few_left"
+        else:
+            part, added = "no", "no_headroom"
+    scoped = _combined(machine, part)
+    if added and scoped == part and added not in reasons:
+        reasons.append(added)
+    out["machine"] = scoped
+    out["verdict"] = _combined(scoped, _word(out.get("quota")))
+    out["reasons"] = reasons
+    out["for"] = canonical
+    return out
+
+
+def scope_words(scope: str) -> str:
+    """One line naming what was asked, for ``bswap room --for``'s text."""
+    kind, n = parse_scope(scope)
+    if kind == "heavy":
+        return "  asked for: one more heavy check"
+    if kind == "fanout":
+        return f"  asked for: {n} more agent{'' if n == 1 else 's'} at once"
+    return "  asked for: one more session"
+
+
 def room_words(doc: Mapping[str, Any] | None, *, now: float) -> list[str]:
     """What ``bswap room`` prints: the machine's answer first (an agent acts on that half),
     then the whole answer, the counts, and how old it is. ``None`` says unknown and why."""
@@ -262,7 +399,7 @@ def room_words(doc: Mapping[str, Any] | None, *, now: float) -> list[str]:
         ]
     machine = str(doc.get("machine") or "unknown")
     reasons = [str(r) for r in doc.get("reasons") or ()]
-    words = ", ".join(REASON_WORDS.get(r, r) for r in reasons)
+    words = ", ".join(REASON_WORDS.get(r) or SCOPE_REASON_WORDS.get(r, r) for r in reasons)
     head = f"Room on this Mac: {machine}" + (f" ({words})" if words else "")
     figures = []
     headroom = doc.get("headroom")
@@ -282,10 +419,14 @@ def room_words(doc: Mapping[str, Any] | None, *, now: float) -> list[str]:
     if helpers is not None:
         counts.append(f"{helpers} helper{'' if helpers == 1 else 's'}")
     queue = doc.get("queue")
-    counts.append(
-        "heavy checks not counted" if queue is None
-        else f"heavy checks {queue['running']} running, {queue['waiting']} waiting"
-    )
+    if not isinstance(queue, Mapping):
+        counts.append("heavy checks not counted")
+    elif queue.get("running") is None or queue.get("waiting") is None:
+        counts.append("heavy checks not read")
+    else:
+        free = queue.get("free")
+        counts.append(f"heavy checks {queue['running']} running, {queue['waiting']} waiting"
+                      + ("" if free is None else f", {free} free"))
     lines.append("  " + " · ".join(counts))
     written = _finite(doc.get("written_at"))
     if written is not None:

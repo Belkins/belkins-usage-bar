@@ -679,6 +679,8 @@ def test_the_belkins_menu_attaches_show_more_as_a_native_submenu() -> None:
     with _app(True) as (app, submitted, _asked):
         with base._belkins_sandbox():
             belkins_theme.set_mac_page("wt:safe")
+            # The Mac tab is built when it is shown (SPEC-CAPACITY 19.5): show it, as the person does.
+            belkins_theme.set_active_tab("mac")
             try:
                 items = app._rebuild_themed(snap, "belkins")
             finally:
@@ -709,6 +711,16 @@ def test_the_default_title_is_unchanged_by_worktrees() -> None:
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
+
+
+def test_a_folder_kept_by_the_live_session_rule_names_that_reason() -> None:
+    """SPEC-CAPACITY 17.6: a merged folder kept because a live session of its repository made
+    it says so on the quiet line, in the view's own short words, never as the bare code."""
+    leased = _wt(41, "merged", MERGED, refusal="live_session")
+    view = themes.worktrees_view(_snap_wt(leased, INUSE))
+    assert view is not None and view.rest is not None
+    assert view.rest.what == "Also: 1 in use · 1 merged, kept (made in a live session)", view.rest.what
+    assert "live_session" not in view.rest.what
 
 
 def _tests() -> list[tuple[str, Any]]:

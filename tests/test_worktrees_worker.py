@@ -70,6 +70,7 @@ os.environ.update({
 
 from cc_usage_widget import app as app_mod  # noqa: E402
 from cc_usage_widget import worktrees_job  # noqa: E402
+from cc_usage_widget.worktrees_job import TrashAsk  # noqa: E402
 from cc_usage_widget.contracts import SETTINGS_DEFAULTS, normalize_settings  # noqa: E402
 from cc_usage_widget.procs import StaticTable  # noqa: E402
 from cc_usage_widget.worktrees import (  # noqa: E402
@@ -128,6 +129,7 @@ class _Engine:
         self.put_back: list[str] = []
         self.session_dirs: list[tuple[str, ...]] = []
         self.imported: list[tuple[Any, ...]] = []
+        self.created: dict[str, float | None] = {T1: 1_764_000_001.0, T2: 1_764_000_002.0, T3: 1_764_000_003.0}
 
     def _rec(self, name: str) -> None:
         self.calls.append((name, threading.current_thread().name))
@@ -157,6 +159,10 @@ class _Engine:
     def path_of(self, token: str) -> str | None:
         self._rec("path_of")
         return self.paths.get(token)
+
+    def created_of(self, token: str) -> float | None:
+        self._rec("created_of")
+        return self.created.get(token)
 
     def reveal_path_of(self, token: str) -> str | None:
         self._rec("reveal_path_of")
@@ -300,7 +306,7 @@ def test_a_slice_that_blocks_five_seconds_delays_no_worker_command() -> None:
         started = time.monotonic()
         worker._worktrees_sync()  # starts the job
         engine.entered.wait(2.0)
-        worker.submit(app_mod._CMD_REFRESH_CAPACITY, None)
+        worker.submit(app_mod._CMD_EXTERNAL_WAKE, ("capacity",))
         worker._loop_once(float("inf"), float("inf"))
         done["elapsed"] = time.monotonic() - started
 
@@ -429,7 +435,8 @@ def test_switching_the_setting_off_and_on() -> None:
     worker._worktrees_sync()
     old = worker._worktree_job
     assert _pump(worker, lambda: _shown(worker) is not None), "the first reading never arrived"
-    assert engine.discovered[0] == (("/work/orbit-7c",), ("/work/orbit",)), \
+    # The row carries no start, so the session goes with an unknown one (SPEC 17.6).
+    assert engine.discovered[0] == ((("/work/orbit-7c", None),), ("/work/orbit",)), \
         f"the first discovery did not have the sessions' folders: {engine.discovered[0]}"
     count = len(published)
     worker._set_setting("worktrees_enabled", False)
@@ -517,6 +524,37 @@ def test_each_token_reaches_the_trasher_once_and_a_refusal_does_not_stop_the_res
     assert _same_slice(published[-1].worktrees, after)
     assert (published[-1].worktrees.last_batch, published[-1].worktrees.last_batch_tier) == ((T1, T2, T3), "safe")
     assert engine.noted == [(T1, "/trash/1"), (T3, "/trash/2")]
+
+
+def test_one_folders_stamp_rides_the_ask_to_the_move() -> None:
+    """SPEC 18.2, a single folder's Move: the ask carries the stamp of the row that was drawn
+    (when its worktree was made) through the worker and the job to the move. A folder made
+    under the same token since has another time: refused as changed and told, nothing moved.
+    The same ask on the folder that was drawn moves it. A stamp on an ask of several tokens is
+    not an ask at all: a group's folders travel with their own rule."""
+    moved: list[str] = []
+    engine = _Engine(_snap(_row(T1, "lane-a")))
+    worker, _published, _roots = _worker(engine, trasher=lambda path: moved.append(path) or f"/trash/{len(moved)}")
+    lines, saved = _capture_log()
+    try:
+        _started(worker)
+        engine.created[T1] = 1_764_000_999.0  # a folder made since, under the same token
+        worker._handle_command((app_mod._CMD_WORKTREE_TRASH, TrashAsk((T1,), ("safe",), expect_created=1_764_000_001.0)))
+        assert _pump(worker, lambda: any(line.endswith("refused · changed") for line in lines)), lines
+        assert moved == [], moved
+        told = lambda: [t for t in worker._snapshot.wiring_errors if t.startswith("Could not move")]  # noqa: E731
+        assert _pump(worker, lambda: bool(told())), "the refusal was not told"
+        assert "lane-a" in told()[0], told()
+        engine.created[T1] = 1_764_000_001.0  # the folder that was drawn
+        worker._handle_command((app_mod._CMD_WORKTREE_TRASH, TrashAsk((T1,), ("safe",), expect_created=1_764_000_001.0)))
+        assert _pump(worker, lambda: moved == [engine.paths[T1]]), moved
+    finally:
+        app_mod._log = saved
+        _stop(worker)
+    assert worktrees_job.trash_ask(TrashAsk((T1, T2), ("safe",), expect_created=1_764_000_001.0)) is None
+    for bad in (True, "1764000001", float("nan"), -1.0, float("inf")):
+        assert worktrees_job.trash_ask(TrashAsk((T1,), ("safe",), expect_created=bad)) is None, bad
+    assert worktrees_job.trash_ask(TrashAsk((T1,), ("work",), expect_created=None)).expect_created is None
 
 
 def test_put_back_moves_the_folder_back_and_tells_a_refusal() -> None:
@@ -734,11 +772,16 @@ def test_reveal_resolves_on_the_job_thread_and_names_no_folder() -> None:
         helper_lines, helper_saved = _capture_log()
         try:
             assert app_mod._reveal_in_finder(folder) is False  # suppressed under the test switch
-            app_mod._reveal_in_finder(engine.paths[T1])  # the control: a bare path does print
+            # The control: the helper's line names the item by its own short name (SPEC-CAPACITY
+            # 18.1), so a folder whose OWN name is the canary does print it. This capture sees the
+            # helper's line, and a helper that put the path in its line would fail the check above.
+            app_mod._reveal_in_finder(f"/work/elsewhere/{CANARY}")
         finally:
             app_mod._log = helper_saved
+        assert CANARY in str(folder), "the canary was not in the folder handed to the helper"
         assert CANARY not in helper_lines[0], helper_lines[0]
-        assert CANARY in helper_lines[1], "the control failed: the helper's line would not show a path anyway"
+        assert "lane-a" in helper_lines[0], ("the helper's line does not name the worktree it shows", helper_lines[0])
+        assert CANARY in helper_lines[1], "the control failed: the capture would not see a canary in the helper's line"
         assert not any(CANARY in line for line in lines), lines
     finally:
         app_mod._log = saved
@@ -797,10 +840,12 @@ def test_no_path_or_branch_reaches_a_log_line_a_snapshot_or_a_note() -> None:
     worker = app_mod.BackgroundWorker(publish=published.append, snapshot=app_mod.UiSnapshot(settings=_settings()),
                                       sources=(), capacity=None)
     worker._worktree_engine_factory = factory
-    worker._worktree_process_dirs = lambda: []
+    # The repository is found through a process folder, not a session row: a registry session the
+    # stand-in process table does not show keeps every folder under 24 hours old (SPEC 17.6), and
+    # this test needs the fixture worktree offered.
+    worker._worktree_process_dirs = lambda: [str(main)]
     worker._worktree_trasher = trasher
     worker._worktree_mover = lambda src, dst: os.rename(src, dst)
-    worker._snapshot = app_mod.replace(worker._snapshot, sessions=(type("Row", (), {"cwd": str(main)})(),))
     lines, saved = _capture_log()
     try:
         worker._worktrees_sync()
@@ -838,14 +883,18 @@ def test_no_path_or_branch_reaches_a_log_line_a_snapshot_or_a_note() -> None:
 
 
 def test_the_two_settings() -> None:
-    """worktrees_enabled is on by default; worktree_root is an absolute, normalised path or
-    empty, never a guess, and never anything but a string."""
+    """worktrees_enabled is on by default; worktree_root is an absolute path read exactly as
+    it was stored (a folder's name may end in a space, and a strip would name its sibling) or
+    empty, never a guess, and never anything but a string. A hand-written ``~`` is the home
+    folder, as in 1.5.0."""
     base = normalize_settings({})
     assert base["worktrees_enabled"] is True and base["worktree_root"] == ""
     assert normalize_settings({"worktrees_enabled": False})["worktrees_enabled"] is False
     cases = {
-        "/work/../work/orbit/": "/work/orbit",
-        "  /work/orbit  ": "/work/orbit",
+        "/work/../work/orbit/": "/work/../work/orbit/",
+        "/work/orbit ": "/work/orbit ",
+        "/work/AI Products /orbit": "/work/AI Products /orbit",
+        "  /work/orbit  ": "",
         "work/orbit": "",
         "": "",
         "/work/\norbit": "",
@@ -858,6 +907,8 @@ def test_the_two_settings() -> None:
     assert normalize_settings({"worktree_root": 5})["worktree_root"] == ""
     assert normalize_settings({"worktree_root": "~/orbit"})["worktree_root"] == os.path.join(
         os.path.expanduser("~"), "orbit")
+    assert normalize_settings({"worktree_root": "~/orbit "})["worktree_root"] == os.path.join(
+        os.path.expanduser("~"), "orbit "), "the expansion keeps a trailing space too"
     assert "worktree_roots" not in normalize_settings({"worktree_roots": "/work"}), "unknown keys are dropped"
 
     # A new root is a new job built with it.
@@ -1011,6 +1062,48 @@ def test_the_sessions_of_now_reach_the_engine_before_a_move_and_a_slice() -> Non
     assert engine.session_dirs == [("/work/orbit-later",)], engine.session_dirs
 
 
+def test_each_sessions_start_reaches_the_engine_with_its_folder() -> None:
+    """SPEC 17.6 reads the session registry as well as the process table: a session sits in the
+    main checkout while its agent's worktree has no process inside, and the registry's start is
+    what says whether the session predates the folder. The job hands each ``(folder, start)`` on
+    to discovery, to the slice and to the move as it was given; a pair with no folder is dropped,
+    and a bare folder still passes (a session of unknown start)."""
+    engine = _Engine()
+    job = _job(engine, [], _Clock(0.0))
+    job.set_sessions([("/work/orbit", 1796500000.0), ("/work/comet", 0.0), (None, 1796500000.0), ("", 5.0),
+                      "/work/vega", None])
+    job.step(0.0)
+    sent = (("/work/orbit", 1796500000.0), ("/work/comet", 0.0), "/work/vega")
+    assert engine.discovered and engine.discovered[0][0] == sent, engine.discovered
+    assert engine.session_dirs and engine.session_dirs[-1] == sent, engine.session_dirs
+    engine.session_dirs.clear()
+    job.handle("trash", (T1,))
+    assert engine.session_dirs and engine.session_dirs[0] == sent, engine.session_dirs
+
+
+def test_the_worker_hands_the_job_each_fleet_rows_folder_with_its_start() -> None:
+    """The panel's one hand-off of the sessions to the worktrees job carries each fleet row's
+    ``started_at`` beside its ``cwd``, at the job's start and on every later tick: without the
+    start, the registry's session reads as one of unknown start (SPEC 17.6)."""
+    row = type("Row", (), {})
+    first = row()
+    first.cwd, first.started_at = "/work/orbit", 1796500000.0
+    later = row()
+    later.cwd, later.started_at = "/work/comet", 1796503600.0
+    worker, _published, _roots = _worker(_Engine())
+    worker._snapshot = app_mod.replace(worker._snapshot, sessions=(first,))
+    try:
+        worker._worktrees_sync()
+        job = worker._worktree_job
+        assert job is not None and job._sessions == (("/work/orbit", 1796500000.0),), job and job._sessions
+        worker._snapshot = app_mod.replace(worker._snapshot, sessions=(first, later))
+        worker._worktrees_sync()
+        assert worker._worktree_job is job, "the tick replaced the job"
+        assert job._sessions == (("/work/orbit", 1796500000.0), ("/work/comet", 1796503600.0)), job._sessions
+    finally:
+        _stop(worker)
+
+
 def test_put_back_outlives_the_job_that_moved_the_folder() -> None:
     """C21: the sheet says Put back works while the panel keeps running. Where the Trash put
     each folder lived only in one job's engine, so the switch off and on, a new root or a job
@@ -1100,7 +1193,9 @@ def test_a_record_from_a_job_replaced_mid_move_reaches_the_job_that_runs_now() -
         worker._set_setting("worktrees_enabled", False)
         worker._set_setting("worktrees_enabled", True)
         assert _pump(worker, lambda: len(engines) == 2 and bool(engines[1].imported)), "the second job never started"
-        late = ("a record of the replaced job",)
+        # One record in the stand-in's own shape (kind, token, where it landed): a malformed one made
+        # the stand-in raise inside the adopt, logging "worktrees job failed" and skipping the publish.
+        late = (("record", "wt:00000late", "/trash/late"),)
         worker._worktree_news(worktrees_job.WorktreeNews(old, None, publish=False, carry=late))
         assert worker._worktree_carry == late, worker._worktree_carry
         assert _pump(worker, lambda: late in engines[1].imported), engines[1].imported

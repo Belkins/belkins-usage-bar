@@ -435,6 +435,11 @@ EXPECTED_TOP_KEYS = [
     "notes",
     # SPEC-CAPACITY 13.7: one key added at the end, the control room; no existing key changes.
     "control",
+    # SPEC-CAPACITY 17.1 and 17.2: the needs-you answer and the other tools, right after control.
+    "needs",
+    "vendors",
+    # SPEC-CAPACITY 19.7: what each session's MCP servers hold, right after vendors (the contract).
+    "mcp",
     # SPEC-CAPACITY 15.7: root's and other users' processes of 1 GB or more, added at the end.
     "system_big",
 ]
@@ -459,6 +464,11 @@ EXPECTED_MACHINE_KEYS = [
     "wall_used",
     "wall_limit",
     "wall_share",
+    # SPEC-CAPACITY 19.5 as joined: the 15-minute load and the Mac's kinds of core under its own
+    # names, added at the end (cores_performance and cores_efficiency are gone: the build Mac
+    # calls its kinds Super and Performance).
+    "load15",
+    "core_kinds",
 ]
 EXPECTED_PROC_KEYS = ["pid", "start_us", "label", "footprint_bytes", "cpu_pct", "owner"]
 EXPECTED_SESSION_KEYS = [
@@ -517,7 +527,8 @@ def test_the_command_names_the_panel_to_the_engine_and_never_itself() -> None:
     assert rc == 0 and [k["self_pid"] for k in seen] == [PANEL_PID, PANEL_PID, PANEL_PID], seen
     assert [k["passes"] for k in seen] == [2, 1, 1], [k.get("passes") for k in seen]
     assert doc["self_footprint_bytes"] == 700 * MIB, doc["self_footprint_bytes"]
-    assert machine["panel"] == {"running": True, "pid": PANEL_PID, "footprint_bytes": 700 * MIB, "self_cap_mb": 1024, "over_cap": False}
+    assert machine["panel"] == {"running": True, "pid": PANEL_PID, "footprint_bytes": 700 * MIB, "self_cap_mb": 1024, "over_cap": False,
+                                "self_budget_mb": 150, "over_budget": True}
     # The two seats keep their children: this process was not pulled out of anything.
     assert [s["procs"] for s in doc["sessions"]] == [2, 2], doc["sessions"]
 
@@ -737,7 +748,8 @@ def test_the_doctor_carries_the_machine_section_and_counts_three_issues() -> Non
     # The all-clear names only what one sample can know: it must not vouch for "no runaway".
     assert "✓ No critical pressure, panel within its cap" in all_clear, all_clear
     assert "no runaway" not in all_clear.lower() and "watched by the running panel" in all_clear, all_clear
-    assert calm["machine"]["panel"] == {"running": True, "pid": PANEL_PID, "footprint_bytes": 90 * MIB, "self_cap_mb": 1024, "over_cap": False}
+    assert calm["machine"]["panel"] == {"running": True, "pid": PANEL_PID, "footprint_bytes": 90 * MIB, "self_cap_mb": 1024, "over_cap": False,
+                                        "self_budget_mb": 150, "over_budget": False}
     assert calm["machine"]["largest"] == {"label": "Orbit Browser", "kind": "app", "footprint_bytes": 3 * GIB}
     baseline = calm["issues_count"]
 
@@ -982,6 +994,56 @@ def test_the_wall_and_the_system_processes_reach_the_command() -> None:
 # Runner
 # ---------------------------------------------------------------------------
 
+
+# ---------------------------------------------------------------------------
+# Wave 6 (SPEC 18.4): the doctor's ownership issues and the SwiftBar plugin line
+# ---------------------------------------------------------------------------
+
+
+def test_the_doctor_counts_ownership_trouble_and_names_the_old_plugin_without_an_issue() -> None:
+    """A session that moved account, asks which account to use, or lost its thinking needs the
+    person: each kind is one issue and one line, counts and slot numbers only, in the text and in
+    the JSON's ownership section. The earlier SwiftBar plugin still works, so it gets a line that
+    names its file (never a folder: SPEC 18.4 as fixed, review D1) and raises no issue."""
+    flagged = (
+        fleet_mod.SessionRow(pid=100, cwd="/work/orbit", name="orbit-7c", status="busy", slot=2, pinned=True,
+                             account_shifted=True),
+        fleet_mod.SessionRow(pid=101, cwd="/work/vega", name="vega-2", status="busy", slot=3, pinned=True,
+                             awaiting_account_choice=True, thinking_dropped=True),
+    )
+    plugin = {"installed": True, "file": "claude-capacity.10s.sh"}
+    absent = {"installed": False, "file": None}
+    iso = dict(snapshot=_snapshot(), table=_table(panel_mb=90))
+    saved = bswap_cli._swiftbar_plugin_view
+    try:
+        bswap_cli._swiftbar_plugin_view = lambda home=None: absent  # type: ignore[assignment]
+        calm = _doctor_json(**iso)
+        bswap_cli._swiftbar_plugin_view = lambda home=None: plugin  # type: ignore[assignment]
+        with_plugin = _doctor_json(**iso)
+        bad = _doctor_json(fleet_rows=flagged, **iso)
+        with _isolated(fleet_rows=flagged, **iso):
+            _rc, text, _err = _run(["doctor"])
+    finally:
+        bswap_cli._swiftbar_plugin_view = saved  # type: ignore[assignment]
+    assert with_plugin["issues_count"] == calm["issues_count"], "the plugin raised an issue"
+    assert with_plugin["swiftbar_plugin"] == plugin and calm["swiftbar_plugin"] == absent
+    own = bad["ownership"]
+    assert own.get("account_shifted") == {"count": 1, "slots": [2]}, own
+    assert own.get("asking") == {"count": 1, "slots": [3]}, own
+    assert own.get("thinking_dropped") == {"count": 1, "slots": [3]}, own
+    assert calm["ownership"].get("asking") == {"count": 0, "slots": []}, calm["ownership"]
+    # The temporary folder's own issues (launchers, PATH) differ in path only: count, then compare ours.
+    assert bad["issues_count"] - calm["issues_count"] == 3, (bad["issues"], calm["issues"])
+    new = [i for i in bad["issues"] if re.match(r"\d+ sessions? ", i)]
+    assert new == ["1 session moved to another account (slot #2)",
+                   "1 session is asking which account to use (slot #3)",
+                   "1 session is running without their thinking (slot #3)"], new
+    plain = _plain(text)
+    for line in new:
+        assert f"⚠ {line}" in plain, (line, plain)
+    assert ("The earlier SwiftBar capacity plugin is still installed; the panel's Capacity replaces it. "
+            "Remove claude-capacity.10s.sh from SwiftBar's plugin folder (SwiftBar's menu opens it).") in plain, plain
+    assert "rm ~" not in plain and '"remove"' not in json.dumps(with_plugin), plain
 
 def _tests() -> list[tuple[str, Any]]:
     items = [(name, obj) for name, obj in globals().items() if name.startswith("test_") and callable(obj)]

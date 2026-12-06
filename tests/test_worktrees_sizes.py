@@ -334,6 +334,36 @@ def test_a_size_is_walked_again_when_its_key_moves_or_after_24_hours() -> None:
     assert row.size_min is not None and row.size_partial, row  # the old figure, marked partial
 
 
+def test_a_row_with_a_folder_that_could_not_be_listed_has_no_size_never_a_part_or_zero() -> None:
+    """A finished walk that met a listing it could not read measured part of the folder or none
+    of it. The row's size is then unknown: a part drawn as the whole would total its group as
+    exact, and a folder nobody could list would read 0. The row beside it, read whole, keeps
+    its figure (the control)."""
+    top, main, a = _canary_repo()
+    now = [time.time() + LATER]
+    eng = _engine(top, main, now)
+    real_scandir = os.scandir
+    blocked = str(a / "node_modules")
+
+    def scandir(path: Any = ".") -> Any:
+        if str(path) == blocked:
+            raise PermissionError(13, "Permission denied")
+        return real_scandir(path)
+
+    os.scandir = scandir  # type: ignore[assignment]
+    try:
+        for _ in range(20):
+            if eng.walk_sizes(100.0) == 0:
+                break
+    finally:
+        os.scandir = real_scandir  # type: ignore[assignment]
+    snap = eng.read_slice(1000.0)
+    assert snap.sizes_left == 0, snap.sizes_left
+    rows = {w.name: w for w in snap.items}
+    assert rows[a.name].size_min is None, rows[a.name]
+    assert rows["plain"].size_min is not None and rows["plain"].size_min > 0, rows["plain"]
+
+
 def test_walk_sizes_walks_only_the_rows_asked_for_and_counts_without_a_second_pass() -> None:
     """``bswap worktrees trash --tier`` sizes only the group it lists; the other rows stay due.
     The count a walk returns comes from the queue it started with: a second pass over every row

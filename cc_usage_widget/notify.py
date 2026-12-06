@@ -489,6 +489,7 @@ def _standing_conditions(
     if imminent_on:
         out.update(_codex_reset_credit_conditions(snapshot, now=now))
     out.update(_latched_session_conditions(snapshot))
+    out.update(_session_notice_conditions(snapshot))
     out.update(_fable_burn_conditions(snapshot))
     out.update(_update_available_conditions(snapshot))
     out.update(_capacity_conditions(snapshot))
@@ -1308,6 +1309,73 @@ def _latched_session_conditions(snapshot: Any) -> dict[str, Event]:
             subtitle=dir_name,
             message=msg,
         )
+    return out
+
+
+def _session_notice_conditions(snapshot: Any) -> dict[str, Event]:
+    """Two notices about a live session (SPEC-CAPACITY 17.8), each behind its own
+    setting (``notify_session_asking``, ``notify_thinking_dropped``; the
+    notifications switch gates both in :meth:`Notifier.notify`):
+
+    * ``asking:<pid>:<session_id>`` while the session waits for the person to
+      pick an account (``awaiting_account_choice``, Claude Code's refusal E3);
+    * ``thinking-dropped:<pid>:<session_id>`` while it goes on without its
+      thinking from another organization (``thinking_dropped``, E4).
+
+    The fleet clears each flag on the reply that answers it, so the ledger holds
+    the key for as long as that one ask or drop stands (one notice) and releases
+    it when a pass sees it ended (and :data:`THROTTLE_SECONDS` have gone by since
+    it was sent), which lets the next ask or drop of the same session notify
+    again. An ask answered and asked again between two passes is one notice: the
+    person was at that session. Named the way the latched-session notice names a session: the folder's
+    own name, never its path; no branch, command or id reaches the words."""
+    out: dict[str, Event] = {}
+    sessions = getattr(snapshot, "sessions", ()) or ()
+    if not sessions:
+        return out
+    settings = getattr(snapshot, "settings", None)
+    if not isinstance(settings, Mapping):
+        settings = SETTINGS_DEFAULTS
+    asking_on = bool(settings.get("notify_session_asking", SETTINGS_DEFAULTS["notify_session_asking"]))
+    thinking_on = bool(settings.get("notify_thinking_dropped", SETTINGS_DEFAULTS["notify_thinking_dropped"]))
+    if not asking_on and not thinking_on:
+        return out
+    for sess in sessions:
+        asking = asking_on and bool(getattr(sess, "awaiting_account_choice", False))
+        dropped = thinking_on and bool(getattr(sess, "thinking_dropped", False))
+        if not asking and not dropped:
+            continue
+        try:
+            pid = int(getattr(sess, "pid", 0) or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        sid = str(getattr(sess, "session_id", "") or "").strip()
+        dir_name = _session_dir_name(getattr(sess, "cwd", ""))
+        if asking:
+            key = f"asking:{pid}:{sid}"
+            out[key] = Event(
+                key=key,
+                kind="asking",
+                severity=SEVERITY_WARN,
+                scope=SCOPE_FLEET,
+                title=f"{APP_TITLE} · session asks for an account",
+                subtitle=dir_name,
+                message=f"Session {dir_name} is waiting for you to pick an account — answer it in that session",
+            )
+        if dropped:
+            key = f"thinking-dropped:{pid}:{sid}"
+            out[key] = Event(
+                key=key,
+                kind="thinking-dropped",
+                severity=SEVERITY_WARN,
+                scope=SCOPE_FLEET,
+                title=f"{APP_TITLE} · session lost its thinking",
+                subtitle=dir_name,
+                message=(
+                    f"Session {dir_name} cannot use its thinking from another organization "
+                    "and goes on without it"
+                ),
+            )
     return out
 
 

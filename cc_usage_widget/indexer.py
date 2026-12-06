@@ -54,7 +54,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Final
 
-from .attribution import AttributionCollector, AttributionPass, claude_scope
+from .attribution import AttributionCollector, AttributionPass, claude_scope, mcp_server
 from .contracts import (
     PROJECTS_DIR,
     SCAN_STATE_PATH,
@@ -92,6 +92,11 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Tuning constants
 # ---------------------------------------------------------------------------
+
+MCP_MARKER: Final[bytes] = b'"mcp__'
+"""The second pre-filter, used only while MCP calls are counted (SPEC-CAPACITY 19.1): a line
+holding an MCP tool's name (``"name": "mcp__<server>__<tool>"``) is parsed even when it
+carries no usage object, because its calls count whether or not it does (X8)."""
 
 USAGE_MARKER: Final[bytes] = b'"usage"'
 """SPEC 3.2 step 6 pre-filter. Kept as **bytes** so the 61% of lines that fail
@@ -1439,6 +1444,11 @@ class Indexer:
                 # request ids back, so the re-read can actually re-credit them.
                 self._forget_dedup_for_path(path)
             file_counters: dict[DayKey, dict[ModelKey, list[int]]] = {}
+            # MCP tool calls per day and server (SPEC-CAPACITY 19.1), counted only while
+            # attribution is on: the store that keeps them exists only then.
+            file_mcp: dict[DayKey, dict[str, int]] | None = (
+                {} if self._attribution is not None else None
+            )
             new_state, stopped_early = self._scan_file(
                 path,
                 size=size,
@@ -1450,6 +1460,7 @@ class Indexer:
                 stats=stats,
                 errors=errors,
                 deadline=deadline,
+                mcp_counts=file_mcp,
             )
             _fold_counters(counters, file_counters)
             if new_state is not None:
@@ -1472,6 +1483,11 @@ class Indexer:
                             hint=self._file_cwd,
                         )
                     self._attribution.add(path, file_counters, hint=self._file_cwd)
+                    if restarted:
+                        # Replaces, never adds to, what this file counted before.
+                        self._attribution.reset_mcp(path, hint=self._file_cwd)
+                    if file_mcp:
+                        self._attribution.add_mcp(path, file_mcp, hint=self._file_cwd)
                 if restarted and prev is not None and prev.ledger:
                     # A new inode or a shrink: everything this path put in
                     # before belonged to a file that no longer exists, and the
@@ -1662,6 +1678,7 @@ class Indexer:
         stats: _Stats,
         errors: list[str],
         deadline: float | None,
+        mcp_counts: dict[DayKey, dict[str, int]] | None = None,
     ) -> tuple[FileScanState | None, bool]:
         """Steps 4-7 for one transcript.
 
@@ -1787,7 +1804,10 @@ class Indexer:
                             oversize_hit = False
                         # STEP 7 - skips ~49% of parses, and does it without
                         # copying the line first.
-                        elif buf.find(USAGE_MARKER, start, newline) >= 0:
+                        elif buf.find(USAGE_MARKER, start, newline) >= 0 or (
+                            # A tool-use record without a usage object still holds calls (X8).
+                            mcp_counts is not None and buf.find(MCP_MARKER, start, newline) >= 0
+                        ):
                             self._consume_line(
                                 buf[start:end],
                                 fallback_day=fallback_day,
@@ -1798,6 +1818,7 @@ class Indexer:
                                 dedup_today=dedup_today,
                                 dedup_owned=dedup_owned,
                                 file_ids=file_ids,
+                                mcp_counts=mcp_counts,
                             )
                         start = end
 
@@ -1855,6 +1876,7 @@ class Indexer:
         dedup_today: dict[str, list[int]],
         dedup_owned: set[str],
         file_ids: dict[str, list[int]] | None,
+        mcp_counts: dict[DayKey, dict[str, int]] | None = None,
     ) -> None:
         """Parse one candidate line and fold it into the mutable counters.
 
@@ -1877,6 +1899,14 @@ class Indexer:
             # The marker matched inside some other payload (a tool result that
             # quotes the word "usage", for instance). Not malformed, not usage.
             return
+        if mcp_counts is not None:
+            # Before the request dedup on purpose: Claude Code writes one record per content
+            # block, every one with the request's usage, so the dedup below drops all but the
+            # first record of a request - and with it every later tool-use block. Within one
+            # file no tool-use id repeats (measured on 5 December 2026: 0 of 30,932 blocks).
+            # And before the usage check: a call is a tool-use block whether or not its
+            # record carries a usage object (X8 of the wave 7 fix round).
+            _count_mcp_calls(record, message, mcp_counts, fallback_day, window_start_key)
         usage = message.get("usage")
         if not isinstance(usage, dict):
             return  # TRAP 6 - no usage object: skip, never assume zeros
@@ -1964,6 +1994,35 @@ class Indexer:
             # belongs to a request already counted (and already tallied in
             # records_duplicate).
             stats.records_counted += 1
+
+
+def _count_mcp_calls(
+    record: Mapping[str, Any],
+    message: Mapping[str, Any],
+    mcp_counts: dict[DayKey, dict[str, int]],
+    fallback_day: DayKey,
+    window_start_key: DayKey,
+) -> None:
+    """Count one assistant record's MCP tool-use blocks per day and server (SPEC-CAPACITY 19.1).
+
+    Of a block only ``type`` and ``name`` are read - never its ``input`` - and of the name
+    only its server part is kept (``attribution.mcp_server``)."""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return
+    day: DayKey | None = None
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        server = mcp_server(block.get("name"))
+        if server is None:
+            continue
+        if day is None:
+            day = local_day_key_from_iso(record.get("timestamp")) or fallback_day
+            if day < window_start_key:
+                return
+        cell = mcp_counts.setdefault(day, {})
+        cell[server] = cell.get(server, 0) + 1
 
 
 TranscriptScanner = Indexer

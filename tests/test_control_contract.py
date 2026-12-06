@@ -61,8 +61,8 @@ def test_the_vocabularies_and_design_numbers_are_the_contract() -> None:
     assert control.VERDICTS == ("yes", "tight", "no", "unknown")
     assert control.REASONS == (
         "memory_critical", "quota_full", "swapping", "memory_wall", "no_headroom", "wall_near",
-        "pressure_warning", "few_left", "heat", "cpu", "quota_switch", "quota_unknown", "machine_unknown",
-        "machine_stale", "capacity_off",
+        "pressure_warning", "few_left", "heat", "cpu", "quota_switch", "quota_unknown", "quota_stale",
+        "machine_unknown", "machine_stale", "capacity_off",
     )  # fmt: skip  (wave 3 placed memory_wall and wall_near by how binding they are, SPEC 15.7)
     assert control.END_IDLE_SECONDS == 900.0  # SPEC 15.6
     assert control.SAVER_APP_FLOOR == 4 * 1024**3  # SPEC 15.7
@@ -78,12 +78,17 @@ def test_the_vocabularies_and_design_numbers_are_the_contract() -> None:
 
 def test_the_shapes_keep_their_fields_and_defaults() -> None:
     """Field names, order and defaults are what the drawing lanes read; all six are frozen."""
-    assert _fields(control.SessionSpend) == [("usd", "<required>"), ("tokens", 0), ("unpriced_tokens", 0), ("workflow_runs", 0)]
+    # SPEC-CAPACITY 18.1 adds top_model and workflow_usd LAST, with defaults; review O6 adds
+    # workflow_unpriced after them.
+    assert _fields(control.SessionSpend) == [
+        ("usd", "<required>"), ("tokens", 0), ("unpriced_tokens", 0), ("workflow_runs", 0),
+        ("top_model", ""), ("workflow_usd", None), ("workflow_unpriced", 0),
+    ]  # fmt: skip
     assert _fields(control.SpendToday) == [("day", "<required>"), ("by_session", "<required>")]
     assert _fields(control.QuotaGate) == [
         ("default_alias", ""), ("default_has_room", None), ("rooms", None), ("autoswitch", False),
-        ("window", ""), ("pct", None), ("next_reset", ""),
-    ]  # fmt: skip
+        ("window", ""), ("pct", None), ("next_reset", ""), ("usage_age", None),
+    ]  # fmt: skip  (usage_age: SPEC 17.3, the new last field)
     assert _fields(control.SessionLine) == [
         ("pid", "<required>"), ("start_us", 0), ("session_id", ""), ("name", ""), ("place", ""),
         ("slot", None), ("account", ""), ("pinned", False), ("next_account", ""),
@@ -92,6 +97,13 @@ def test_the_shapes_keep_their_fields_and_defaults() -> None:
         ("usd", None), ("tokens", None), ("unpriced_tokens", 0), ("spend_note", ""),
         ("workflow_runs", 0), ("hit_rate_limit", False), ("latched_credits", False),
         ("org_shifted", False), ("can_end", False), ("end_note", ""),
+        # SPEC-CAPACITY 18.1: the facts of a row, LAST and in this order.
+        ("model", ""), ("context_tokens", None), ("growth", None), ("children", ()),
+        ("workflow_usd", None), ("parent", ""), ("facts", ()),
+        # Review O6: the unpriced tokens of its workflow runs, LAST.
+        ("workflow_unpriced", 0),
+        # Y17 of the wave 7 fix round: the row a shared session id's spend is counted with, LAST.
+        ("spend_with", ""),
     ]  # fmt: skip
     assert _fields(control.Saver) == [
         ("key", "<required>"), ("title", "<required>"), ("figure", "<required>"), ("bytes", "<required>"),
@@ -153,9 +165,13 @@ def test_the_fleet_the_store_and_the_snapshot_carry_the_new_fields() -> None:
     constructor keeps working; the store gains ``session_index``; the snapshot ``control``."""
     names = [item.name for item in dataclasses.fields(fleet.SessionRow)]
     # Wave 1's fixes lane adds ``limit_since`` after them, with a default (SPEC-CAPACITY 13.10).
-    assert names[-4:] == ["status_since", "entrypoint", "proc_start", "limit_since"], names
+    # Wave 5's own lane adds ``context_tokens`` LAST, with a default (SPEC-CAPACITY 17.8).
+    # Wave 6's rows lane adds ``parent_session_id`` LAST, with a default (SPEC-CAPACITY 18.1).
+    assert names[-6:] == [
+        "status_since", "entrypoint", "proc_start", "limit_since", "context_tokens", "parent_session_id"], names
     plain = fleet.SessionRow(pid=1, cwd="/work/orbit")
     assert (plain.status_since, plain.entrypoint, plain.proc_start, plain.limit_since) == (None, "", None, None)
+    assert plain.context_tokens is None and plain.parent_session_id == ""
     assert _signature(AttributionStore.session_index) == [
         ("self", "POSITIONAL_OR_KEYWORD", "<required>"), ("day", "POSITIONAL_OR_KEYWORD", "<required>"),
         ("pricing", "POSITIONAL_OR_KEYWORD", None),
@@ -166,7 +182,13 @@ def test_the_fleet_the_store_and_the_snapshot_carry_the_new_fields() -> None:
     # Each wave added its field at the end, with a default: the control room, then the worktrees,
     # then the heavy-check queue (SPEC-CAPACITY 15.7, wave 3's wiring lane), then the offers to
     # quit or restart the big apps (16.3, wave 4's apps lane).
-    assert [item.name for item in dataclasses.fields(UiSnapshot)][-4:] == ["control", "worktrees", "queue", "apps"]
+    # Wave 5 then the needs-you answer and the vendor lines (SPEC-CAPACITY 17.1, 17.2), in that order.
+    # Wave 7 then what the MCP servers cost, the tuning report and the containers read (SPEC-CAPACITY
+    # 19.1 to 19.3), in that order: three lanes build them and the view lane reads them by name.
+    assert [item.name for item in dataclasses.fields(UiSnapshot)][-9:] == [
+        "control", "worktrees", "queue", "apps", "needs", "vendors", "mcp", "tuning", "containers"]
+    assert UiSnapshot().needs is None and UiSnapshot().vendors == ()
+    assert UiSnapshot().mcp is None and UiSnapshot().tuning is None and UiSnapshot().containers is None
     assert UiSnapshot().worktrees is None
     assert UiSnapshot().queue is None
     assert UiSnapshot().apps == ()
@@ -220,6 +242,10 @@ def test_the_json_keeps_its_schema_and_its_keys() -> None:
     assert list(out["sessions"][0]) == [
         "name", "place", "account", "pinned", "status", "state", "state_since", "footprint", "cpu_pct",
         "procs", "spend", "spend_note", "flags", "session_id", "can_end",
+        # SPEC-CAPACITY 18.1: six keys more, LAST.
+        "pid", "model", "tokens", "context_tokens", "growth_per_min", "parent",
+        # Y17 of the wave 7 fix round: one key more, LAST.
+        "spend_with",
     ]  # fmt: skip
     assert out["helpers"] == {"count": 1, "footprint": 150 * 1024 * 1024}, out["helpers"]
     assert control.to_json(None)["sessions"] == []

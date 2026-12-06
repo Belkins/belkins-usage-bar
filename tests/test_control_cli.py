@@ -67,7 +67,7 @@ ROWS = (
 TOP_KEYS = [
     "ok", "stale", "sampled_at", "token", "machine", "headroom", "headroom_now", "per_session_bytes", "state",
     "states", "reason", "sessions", "tools", "other_apps", "top_cpu", "runaways", "leftovers",
-    "self_footprint_bytes", "arithmetic", "notes", "control", "system_big",
+    "self_footprint_bytes", "arithmetic", "notes", "control", "needs", "vendors", "mcp", "system_big",
 ]
 """Every key `bswap capacity --json` printed before this wave, in order, then ``control`` (literals), then
 ``system_big`` (SPEC 15.7, wave 3): appended, so no reader of an older key moves."""

@@ -759,7 +759,7 @@ group/world-readable files are refused). Never stored in ``settings.json``."""
 APP_BRAND: Final[str] = "Belkins Usage Panel"
 """Canonical user-facing product name across CLI, menu-bar UI, and notifications."""
 
-WIDGET_VERSION: Final[str] = "1.5.0"
+WIDGET_VERSION: Final[str] = "1.6.0"
 """Canonical semantic version of this Belkins Usage Panel build."""
 
 APP_REPO: Final[str] = "Belkins/belkins-usage-bar"
@@ -2997,6 +2997,10 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     # --- session ownership (Claude Code 2.1.333+ account prompt) ----------
     "account_dialog_off": False,
     "compaction_early_window_pct": 10.0,
+    # Two notices under ``notifications_enabled`` (SPEC-CAPACITY 17.8): a live
+    # session waits for an account pick; a live session lost its thinking.
+    "notify_session_asking": True,
+    "notify_thinking_dropped": True,
     # --- smart fleet & ROI upgrades --------------------------------------
     "codex_autoswitch_enabled": False,
     "expiring_quota_alert_enabled": True,
@@ -3023,6 +3027,9 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "capacity_notifications_enabled": True,
     "capacity_notify_soft_states": False,
     "capacity_self_cap_mb": 1024,
+    # What `bswap doctor` compares the panel's own footprint with (SPEC-CAPACITY 19.5): one line
+    # when it is above, nothing done about it. The cap above is the restart; this is the warning.
+    "capacity_self_budget_mb": 150,
     # The control room's "+N" after the Antigravity chip (SPEC-CAPACITY 13.6).
     "title_show_capacity": False,
     # --- Worktrees (SPEC-CAPACITY 14) ----------------------------------------
@@ -3196,6 +3203,13 @@ Notification keys (roadmap item 7, ``notify.py``):
     unknown (Capacity off, a failed reading, a reading older than three
     intervals). Off by default so a quiet machine's title stays byte for byte.
 
+``notify_session_asking`` / ``notify_thinking_dropped``
+    Both default ``True`` (SPEC-CAPACITY 17.8). One notification when a live
+    Claude session waits for the person to pick an account, and one when a live
+    session can no longer use its thinking from another organization: once per
+    ask or drop, named by the folder's own name, never a path. Still gated by
+    ``notifications_enabled``.
+
 ``reset_imminent_alert_enabled``
     Defaults ``True``. Gates ledger-deduped imminent-unlock alerts (capped
     Claude Fable or Codex seat unlocking within 15 minutes) and high-usage
@@ -3234,6 +3248,7 @@ SETTINGS_BOUNDS: dict[str, tuple[int | float, int | float]] = {
     "capacity_reserve_gb": (0, 32),
     "capacity_notify_left": (0, 20),
     "capacity_self_cap_mb": (256, 8192),
+    "capacity_self_budget_mb": (32, 8192),
     "notification_threshold_pct": (50, 100),
     "unpriced_alert_min_tokens": (0, 1_000_000_000),
     "monthly_subscription_usd": (0, 100_000),
@@ -3282,21 +3297,26 @@ WORKTREE_ROOT_MAX_CHARS = 1024
 
 
 def normalize_worktree_root(value: Any) -> str:
-    """``worktree_root`` as an absolute, normalised path, or ``""``.
+    """``worktree_root`` exactly as stored, when it is an absolute path, or ``""``.
 
     The one free-text setting, and a path: it is handed to the worktrees engine and to no
-    label, sheet, log line or JSON. ``~`` is expanded; a relative path, a non-string, text
-    with a NUL or a line break, or one past :data:`WORKTREE_ROOT_MAX_CHARS` reads as empty
-    (no root walked), never as a guess at what was meant."""
+    label, sheet, log line or JSON. It is read exactly as the folder picker gave it: no strip
+    and no normalising (review O2). macOS allows a folder name that ends in a space, and the
+    owner's projects folder has one, so a strip would name its sibling, which the worktrees
+    read would then walk. One form is still expanded: a value written by hand that starts with
+    ``~``, which 1.5.0 took as the home folder. A picked folder is absolute and never starts
+    with ``~``, so the expansion changes none. A relative path, a non-string, text with a NUL
+    or a line break, or one past :data:`WORKTREE_ROOT_MAX_CHARS` reads as empty (no root
+    walked), never as a guess at what was meant."""
     if not isinstance(value, str):
         return ""
-    text = value.strip()
-    if not text or len(text) > WORKTREE_ROOT_MAX_CHARS or any(ch in text for ch in "\x00\n\r"):
+    if value.startswith("~"):
+        value = os.path.expanduser(value)
+    if not value or len(value) > WORKTREE_ROOT_MAX_CHARS or any(ch in value for ch in "\x00\n\r"):
         return ""
-    text = os.path.expanduser(text)
-    if not os.path.isabs(text):
+    if not os.path.isabs(value):
         return ""
-    return os.path.normpath(text)
+    return value
 
 
 def normalize_settings(raw: Mapping[str, Any] | None) -> dict[str, Any]:

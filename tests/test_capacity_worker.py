@@ -374,8 +374,9 @@ def test_the_capacity_deadline_is_in_the_min_of_deadlines() -> None:
 
 
 def test_refresh_commands_and_the_capacity_wake_force_a_pass() -> None:
-    """"Refresh now", the capacity command and a ``bswap`` wake with the capacity scope each run
-    one FORCED pass now (force skips the 60 s publish floor). A wake for another scope does not."""
+    """"Refresh now" and a ``bswap`` wake with the capacity scope each run one FORCED pass now
+    (force skips the 60 s publish floor). A wake for another scope does not. The capacity-only
+    refresh command is gone (SPEC-CAPACITY 19.5: nothing sent it), and is ignored as unknown."""
     monitor = _Monitor(_cap())
     worker, _published = _worker(monitor)
     worker._capacity_auto_wire = True
@@ -384,14 +385,15 @@ def test_refresh_commands_and_the_capacity_wake_force_a_pass() -> None:
     worker._force_sources_due = lambda: None  # type: ignore[assignment]
     worker._collect_quota_rows = lambda: ()  # type: ignore[assignment]
 
-    worker._handle_command((app_mod._CMD_REFRESH_CAPACITY, None))
-    assert [force for _s, force in monitor.calls] == [True], monitor.calls
+    assert not hasattr(app_mod, "_CMD_REFRESH_CAPACITY")
+    worker._handle_command(("refresh_capacity", None))
+    assert monitor.calls == [], "the deleted capacity-only command still runs a pass"
     worker._handle_command((app_mod._CMD_REFRESH, None))
-    assert [force for _s, force in monitor.calls] == [True, True], monitor.calls
+    assert [force for _s, force in monitor.calls] == [True], monitor.calls
     worker._handle_command((app_mod._CMD_EXTERNAL_WAKE, ("capacity",)))
-    assert [force for _s, force in monitor.calls] == [True, True, True], monitor.calls
+    assert [force for _s, force in monitor.calls] == [True, True], monitor.calls
     worker._handle_command((app_mod._CMD_EXTERNAL_WAKE, ("update",)))
-    assert len(monitor.calls) == 3, "a wake for another scope ran a capacity pass"
+    assert len(monitor.calls) == 2, "a wake for another scope ran a capacity pass"
     assert worker._next_capacity > time.monotonic() + 5, "a forced pass did not re-arm the pace"
 
 
