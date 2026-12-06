@@ -2466,14 +2466,14 @@ nothing). Where a runtime runs a script, the runtime is node, bun, deno or pytho
 (`codex`, `codex.js`, `codex.mjs`, `codex.cjs`); a word `codex` elsewhere in the arguments proves nothing. After its
 files and memory are read the process is read once more and must still be the one read first. The environment is
 read through `ProcTable.env_lookup`, which tells unread from unset: an environment that was not read is no row,
-never the default home (the kernel gives a platform binary its arguments and no environment, so an answer with no
-variable at all counts as unread). The row shows 13 characters of the thread id (the first 8 are a clock that two
-threads started together share). A session on the default home is named only when the default login's file is not
-newer than the process's start (`codex_accounts.default_login_changed_at`); a session on a home of its own carries
-that home's alias. The kept aliases are dropped by a wake for the Codex accounts or the settings and by the panel's
-own switch of the default login. An age under a minute reads `<1 min`. The worker calls `read_checked`, so a reader
-that fails is one log line by its error's type and not silence. After the fixes a real run was proven on the first
-pass, twice.
+never the default home (an answer with no variable at all counts as unread: the build Mac's kernel gives a platform
+binary its arguments and no environment, while GitHub's runner hands the environment over, which the release run
+found). The row shows 13 characters of the thread id (the first 8 are a clock that two threads started together
+share). A session on the default home is named only when the default login's file is not newer than the process's
+start (`codex_accounts.default_login_changed_at`); a session on a home of its own carries that home's alias. The
+kept aliases are dropped by a wake for the Codex accounts or the settings and by the panel's own switch of the
+default login. An age under a minute reads `<1 min`. The worker calls `read_checked`, so a reader that fails is one
+log line by its error's type and not silence. After the fixes a real run was proven on the first pass, twice.
 
 **The panel's own cost (19.5).** Only the shown tab is built (`belkins.TabBlocks`; `every_tab` for readers that are
 not the menu), and a tab clicked in the open menu has its items inserted there (`card_base._insert_shown_tabs`).

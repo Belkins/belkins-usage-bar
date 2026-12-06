@@ -606,10 +606,38 @@ def test_x5_the_live_table_tells_an_unread_environment_from_an_unset_variable() 
             child.wait()
 
     assert child_lookup([sys.executable, "-c", "import time; time.sleep(5)"]) == (True, "orbit-7c")
-    # The kernel gives a platform binary's argv but none of its environment (measured on
-    # 5 December 2026): no environment at all is not read, never "not set".
-    assert child_lookup(["/bin/sleep", "5"]) == (False, None)
+    # A platform binary: on the build Mac the kernel gives its argv and none of its environment
+    # (measured on 5 December 2026), while GitHub's runner hands the environment over. Either
+    # the variable is read or the environment is unread: for a process that holds the variable
+    # the answer is never "read, and not set". The rule itself is pinned without a live
+    # process in the test after this one.
+    assert child_lookup(["/bin/sleep", "5"]) in ((False, None), (True, "orbit-7c"))
     assert table.env_value(os.getpid(), "CODEX_SESSIONS_NOT_SET_9Q") is None
+
+
+def test_x5_an_answer_with_no_variable_at_all_is_unread_whatever_the_machine() -> None:
+    """The rule of ``LibprocTable.env_lookup`` on the kernel's own answer, with no live process:
+    whether a kernel withholds a platform binary's environment differs between machines (the
+    build Mac does, GitHub's runner does not), so the live test cannot pin it. An answer that
+    holds the arguments and not a single ``KEY=value`` is an environment that was not read,
+    never one in which the variable is not set; an answer the kernel refused is unread too."""
+    if sys.platform != "darwin":
+        return
+    table = procs.LibprocTable()
+    answers: dict[int, Any] = {
+        11: (2, [b"/bin/sleep", b"5"]),                                   # the arguments only
+        12: (2, [b"python", b"-c", b"CODEX_HOME=/work/acct", b"LANG=C"]),  # read, the key set
+        13: (2, [b"python", b"-c", b"LANG=C"]),                            # read, the key not set
+        14: None,                                                          # the kernel refused
+    }
+    table._procargs = lambda pid: answers[pid]  # type: ignore[method-assign]
+    assert table.env_lookup(11, "CODEX_HOME") == (False, None), "no variable at all read as not set"
+    assert table.env_lookup(12, "CODEX_HOME") == (True, "/work/acct")
+    assert table.env_lookup(13, "CODEX_HOME") == (True, None)
+    assert table.env_lookup(14, "CODEX_HOME") == (False, None)
+    # An argument that holds an equals sign is not the environment.
+    answers[15] = (2, [b"env", b"A=B"])
+    assert table.env_lookup(15, "A") == (False, None)
 
 
 def test_x11_a_tree_with_a_member_not_read_has_no_known_footprint() -> None:
