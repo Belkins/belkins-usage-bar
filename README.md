@@ -1569,7 +1569,7 @@ Measured against a 1.4 GB Claude corpus and a 15 GB Codex corpus:
 
 | | |
 |---|---|
-| Idle CPU | **~0%** before Capacity (August 2026) — unchanged files are never opened; with Capacity on, 4.0% of one core on average over 46 minutes of v1.6.0 and 2.3% from its start over three and a half hours of v1.6.1 (6 December 2026; the panel's log named ten sessions at every turn of its answer that day) |
+| Idle CPU | **~0%** before Capacity (August 2026) — unchanged files are never opened; with Capacity on, 4.0% of one core on average over 46 minutes of v1.6.0 and 2.3% from its start over three and a half hours of v1.6.1 (6 December 2026; that day, up to the last CPU reading at 16:11:56 UTC, the panel's log named ten sessions at every turn of its answer) |
 | Memory | ~55–85 MB before Capacity (August 2026); with Capacity and the control room on, 100 to 126 MB of footprint over three hour-long runs on 5 and 6 December 2026 (one reading every five minutes, 39 readings; one of them was 164 MB, and the next 115 MB) (`SPEC-CAPACITY.md` 20) |
 | Steady tick | ~19 ms |
 | First index | seconds to under a minute, in the background — the menu never blocks |

@@ -2648,8 +2648,9 @@ wave 7. A fourth run, on the release build, read 101 to 111 MB (13 readings, 02:
 panel's CPU with Capacity on was 4.0% of one core on average over 46 minutes of the same process (111.83 s of CPU
 in the 2,778 s between its readings at 02:39:24 and 03:25:42 UTC; 3.8% over the first 25 of those minutes, the
 figure v1.6.1 printed), and 2.3% from its start over the first three and a half hours of v1.6.1 (289.29 s in
-12,678 s, to 16:11:56 UTC). The panel's log names ten sessions at every turn of its answer that day; none of those
-turns falls inside the 46 minutes.
+12,678 s, to 16:11:56 UTC). On 6 December up to the 16:11:56 UTC reading, the panel's log names ten sessions at every
+turn of its answer; none of those turns falls inside the 46 minutes. (v1.6.2 said "that day": one later turn of
+6 December, at 21:42:31 UTC, names eleven sessions.)
 
 **A second check of this record (6 December 2026, after v1.6.1).** Three more readers who had not written it went
 through v1.6.1: the 78 statements its docs added, each against the code and the measurements; the fix's code and

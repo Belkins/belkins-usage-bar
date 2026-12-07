@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-07 — After v1.6.2: One Sentence Corrected
+
+Not in a release yet. README (the Idle CPU row) and SPEC-CAPACITY 20 said the panel's log named ten sessions at every turn of its answer "that day", 6 December. That held when it was written and checked that afternoon; the day went on, and of its 95 turns one, at 21:42:31 UTC, names eleven sessions. v1.6.2 was published the night after with the sentence unchanged. Both now bound it by the last CPU reading (16:11:56 UTC), where the later of the two CPU figures ends: up to then every turn of that day names ten. The figures themselves are unchanged.
+
 ## 2026-12-07 — Belkins Usage Panel v1.6.2: the Record After a Second Check, and the 24-Hour Audit
 
 - **This release:** no new behaviour. Three readers who had not written it went through v1.6.1: every statement its docs added, the code and tests of its fix, and the owner's list row by row; a fourth went through the corrections. One sentence the panel says is reworded, the worktree hold's tests are tightened, the record is corrected, and the 24-hour audit of the start-another answer is in (SPEC-CAPACITY 20).
