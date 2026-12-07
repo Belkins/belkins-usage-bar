@@ -104,6 +104,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 import hashlib
 import http.client
 import json
+import math
 import os
 import shutil
 import stat as stat_module
@@ -152,8 +153,14 @@ from .render import (
 )
 
 __all__ = [
+    "CODEX_AUTOSWITCH_COOLDOWN_SECONDS",
+    "CODEX_AUTOSWITCH_DEFAULT_THRESHOLD_PCT",
+    "CODEX_AUTOSWITCH_HARD_LIMIT_PCT",
+    "CODEX_AUTOSWITCH_HYSTERESIS_PCT",
     "CodexAccountsSource",
     "CodexAccountQuota",
+    "CodexAutoSwitchDecision",
+    "CodexAutoSwitchState",
     "WindowSample",
     "Credential",
     "CredentialStore",
@@ -165,7 +172,9 @@ __all__ = [
     "UrllibTransport",
     "best_codex_row",
     "coarse_duration",
+    "codex_autoswitch_summary",
     "decode_jwt_claims",
+    "evaluate_codex_autoswitch",
     "fleet_reset_label",
     "main",
     "pace_note",
@@ -4528,6 +4537,784 @@ def best_codex_row(rows: Sequence[AccountRow]) -> AccountRow | None:
 
     chosen = _pick(require_5h_room=True)
     return chosen if chosen is not None else _pick(require_5h_room=False)
+
+
+# ---------------------------------------------------------------------------
+# Multi-account Codex auto-rotation parity (perishable + banked credits + guard)
+# ---------------------------------------------------------------------------
+
+CODEX_AUTOSWITCH_DEFAULT_THRESHOLD_PCT: float = 85.0
+"""Default proactive rotation threshold (%) for Codex auto-rotation."""
+
+CODEX_AUTOSWITCH_HARD_LIMIT_PCT: float = 99.0
+"""Utilization floor (%) treated as a hard wall (bypasses hysteresis & live-session hold)."""
+
+CODEX_AUTOSWITCH_COOLDOWN_SECONDS: float = 120.0
+"""Minimum gap (seconds) between two automatic Codex account switches."""
+
+CODEX_AUTOSWITCH_HYSTERESIS_PCT: float = 10.0
+"""Minimum extra headroom (%) a candidate must hold over active during proactive rotation."""
+
+_CODEX_RESET_BUCKET_SECONDS: float = 3600.0
+"""1-hour bucketing for weekly reset timestamps to absorb minor API clock drift."""
+
+_CODEX_BANKED_CREDIT_BONUS_PCT: float = 15.0
+"""Effective utilization credit (%) per banked reset credit (capped at 3) within the same reset tier."""
+
+
+@dataclass
+class CodexAutoSwitchState:
+    """Mutable per-target cooldown tracker for :func:`evaluate_codex_autoswitch`."""
+
+    last_switch_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CodexAutoSwitchDecision:
+    """Privacy-safe verdict from :func:`evaluate_codex_autoswitch`.
+
+    Carries aliases/counts/percentages only — never tokens, emails, or filesystem paths.
+    """
+
+    switched: bool
+    reason: str
+    trigger: str = ""
+    from_alias: str = ""
+    target_alias: str | None = None
+    active_pct: float | None = None
+    target_pct: float | None = None
+    threshold_pct: float = CODEX_AUTOSWITCH_DEFAULT_THRESHOLD_PCT
+    live_sessions_holding: int = 0
+
+
+_DEFAULT_AUTOSWITCH_STATES_LOCK = threading.Lock()
+_DEFAULT_AUTOSWITCH_STATES: dict[str, CodexAutoSwitchState] = {}
+
+
+def _default_autoswitch_state(auth_path: Path) -> CodexAutoSwitchState:
+    key = os.path.normpath(str(auth_path))
+    with _DEFAULT_AUTOSWITCH_STATES_LOCK:
+        st = _DEFAULT_AUTOSWITCH_STATES.get(key)
+        if st is None:
+            st = CodexAutoSwitchState()
+            _DEFAULT_AUTOSWITCH_STATES[key] = st
+        return st
+
+
+def _trim_codex_alias(text: str) -> str:
+    """The privacy-safe form of a Codex alias text: the part after `` · `` when the
+    left part is an address, the part before ``@``, the last path component, 48
+    characters. Shared by :func:`_safe_codex_alias` and the live-session guard."""
+    raw = str(text or "").strip()
+    if " · " in raw:
+        left, right = raw.split(" · ", 1)
+        if "@" in left:
+            raw = right.strip() or left.split("@", 1)[0].strip()
+    if "@" in raw:
+        raw = raw.split("@", 1)[0].strip()
+    if "/" in raw or "\\" in raw:
+        raw = os.path.basename(raw.rstrip("/\\")).strip()
+    return raw[:48]
+
+
+def _safe_codex_alias(row: AccountRow | None) -> str:
+    """Privacy-safe Codex row alias (never returns a raw email address or path)."""
+    if row is None:
+        return ""
+    raw = _trim_codex_alias(str(getattr(row, "alias", "") or ""))
+    if raw:
+        return raw
+    slot = getattr(row, "slot", None)
+    if isinstance(slot, int) and not isinstance(slot, bool) and slot < 0:
+        return f"codex-{abs(slot)}"
+    return ""
+
+
+def _codex_effective_windows(
+    row: AccountRow,
+) -> tuple[float | None, float | None, float | None, float | None, set[str]]:
+    """Return ``(primary_pct, sd_live, fh_live, binding_pct, expired_set)`` for *row*."""
+    expired = {str(w).strip().lower() for w in (getattr(row, "expired_windows", ()) or ()) if w}
+    sd_raw = getattr(row, "seven_day_pct", None)
+    fh_raw = getattr(row, "five_hour_pct", None)
+    sd_live: float | None = None
+    if isinstance(sd_raw, (int, float)) and not isinstance(sd_raw, bool) and math.isfinite(float(sd_raw)):
+        sd_live = 0.0 if ("seven_day" in expired or "7d" in expired) else float(sd_raw)
+    fh_live: float | None = None
+    if isinstance(fh_raw, (int, float)) and not isinstance(fh_raw, bool) and math.isfinite(float(fh_raw)):
+        fh_live = 0.0 if ("five_hour" in expired or "5h" in expired) else float(fh_raw)
+
+    scoped_live: list[float] = []
+    for name, sp in getattr(row, "scoped_windows", ()) or ():
+        if (
+            isinstance(sp, (int, float))
+            and not isinstance(sp, bool)
+            and math.isfinite(float(sp))
+            and str(name).strip().lower() not in expired
+        ):
+            scoped_live.append(float(sp))
+
+    primary = sd_live if sd_live is not None else fh_live
+    parts = [v for v in (sd_live, fh_live, *scoped_live) if v is not None]
+    binding = max(parts) if parts else None
+    return primary, sd_live, fh_live, binding, expired
+
+
+def _codex_banked_credits(row: AccountRow) -> int:
+    """Non-negative count of banked reset credits on *row* (0 when unknown or withheld)."""
+    if getattr(row, "attention_kind", "") == KIND_WARN:
+        return 0
+    raw = getattr(row, "reset_credits_available", None)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0
+    val = int(raw)
+    return val if val > 0 else 0
+
+
+def _codex_weekly_reset_epoch(row: AccountRow, now: float) -> float | None:
+    """Future weekly reset epoch (strictly ``> now``) for perishable ranking, else ``None``."""
+    expired = {str(w).strip().lower() for w in (getattr(row, "expired_windows", ()) or ()) if w}
+    if "seven_day" not in expired and "7d" not in expired:
+        label = getattr(row, "seven_day_resets_at", None)
+        if isinstance(label, str) and label.strip():
+            iso_ep = _parse_iso8601(label)
+            if iso_ep is not None and iso_ep > now:
+                return iso_ep
+            try:
+                from .resets import parse_reset_epoch
+
+                parsed = parse_reset_epoch(label, now=now)
+                if parsed is not None and parsed > now:
+                    return float(parsed)
+            except Exception:
+                pass
+    soonest = getattr(row, "soonest_reset_at", None)
+    if (
+        isinstance(soonest, (int, float))
+        and not isinstance(soonest, bool)
+        and math.isfinite(float(soonest))
+        and float(soonest) > now
+    ):
+        # When seven_day has already expired, its past reset is not "soonest".
+        if "seven_day" not in expired and "7d" not in expired:
+            return float(soonest)
+    return None
+
+
+def _lookup_fetch_state(
+    row: AccountRow,
+    fetch_states: Mapping[str, Any] | None,
+    slot_to_id: Mapping[int, str],
+) -> Any | None:
+    if not fetch_states:
+        return None
+    acct_id = slot_to_id.get(row.slot)
+    if acct_id and acct_id in fetch_states:
+        return fetch_states[acct_id]
+    alias = str(getattr(row, "alias", "") or "").strip()
+    if alias and alias in fetch_states:
+        return fetch_states[alias]
+    return None
+
+
+def _codex_row_is_relogin_needed(row: AccountRow, fetch_state: Any | None = None) -> bool:
+    """True when *row* (or its *fetch_state*) represents a dead/re-login/401-tripped seat."""
+    if fetch_state is not None:
+        if getattr(fetch_state, "dead_refresh_sig", None) is not None:
+            return True
+        st_kind = str(getattr(fetch_state, "note_kind", "") or "").strip().lower()
+        st_note = str(getattr(fetch_state, "note", "") or "").strip().lower()
+        if st_kind == KIND_WARN and (
+            NOTE_RELOGIN in st_note or "re-login" in st_note or st_note == NOTE_NO_CREDENTIAL
+        ):
+            return True
+    kind = str(getattr(row, "attention_kind", "") or "").strip().lower()
+    note = str(getattr(row, "attention_note", "") or "").strip().lower()
+    if kind == KIND_WARN:
+        return (
+            NOTE_RELOGIN in note
+            or "re-login" in note
+            or "401" in note
+            or note == NOTE_NO_CREDENTIAL
+        )
+    if not kind and note:
+        return note in (NOTE_RELOGIN, "re-login needed", NOTE_NO_CREDENTIAL)
+    return False
+
+
+def _codex_row_is_unhealthy_candidate(row: AccountRow, fetch_state: Any | None = None) -> bool:
+    """True when *row* must never be selected as a rotation target."""
+    if getattr(row, "vendor", VENDOR_CODEX) != VENDOR_CODEX or getattr(row, "slot", 0) >= 0:
+        return True
+    if bool(getattr(row, "disabled", False)):
+        return True
+    kind = str(getattr(row, "attention_kind", "") or "").strip().lower()
+    if kind in (KIND_WARN, KIND_CRIT):
+        return True
+    if _codex_row_is_relogin_needed(row, fetch_state):
+        return True
+    if fetch_state is not None:
+        st_kind = str(getattr(fetch_state, "note_kind", "") or "").strip().lower()
+        if st_kind in (KIND_WARN, KIND_CRIT):
+            return True
+    age = getattr(row, "usage_age_seconds", None)
+    if (
+        isinstance(age, (int, float))
+        and not isinstance(age, bool)
+        and math.isfinite(float(age))
+        and float(age) > CODEX_FETCH_EXPIRE_SECONDS
+    ):
+        return True
+    return False
+
+
+def _codex_autoswitch_threshold(
+    settings: Mapping[str, Any] | None,
+    explicit: float | None = None,
+) -> float:
+    """Resolve Codex autoswitch threshold (%): explicit -> ``codex_autoswitch_threshold_pct``
+    -> ``notification_threshold_pct`` -> 85.0, clamped to ``[50, 100]``."""
+    raw: Any = explicit
+    if raw is None and isinstance(settings, Mapping):
+        if "codex_autoswitch_threshold_pct" in settings:
+            raw = settings.get("codex_autoswitch_threshold_pct")
+        elif "notification_threshold_pct" in settings:
+            raw = settings.get("notification_threshold_pct")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return CODEX_AUTOSWITCH_DEFAULT_THRESHOLD_PCT
+    val = float(raw)
+    if not math.isfinite(val):
+        return CODEX_AUTOSWITCH_DEFAULT_THRESHOLD_PCT
+    return min(100.0, max(50.0, val))
+
+
+def _select_codex_rotation_candidate(
+    live_rows: Sequence[AccountRow],
+    *,
+    now: float,
+    active_binding_pct: float | None = None,
+    hard_limit: bool = False,
+    threshold_pct: float = CODEX_AUTOSWITCH_DEFAULT_THRESHOLD_PCT,
+    hysteresis_pct: float = CODEX_AUTOSWITCH_HYSTERESIS_PCT,
+    exclude_active: bool = True,
+    fetch_states: Mapping[str, Any] | None = None,
+    slot_to_id: Mapping[int, str] | None = None,
+) -> tuple[AccountRow, float] | None:
+    """Choose the best healthy Codex rotation target using perishable soonest-reset
+    and banked reset-credit awareness.
+
+    Never selects disabled, re-login, 401-tripped, capped, stale-expired, or
+    ``>= 100%`` rows. Under proactive rotation (``hard_limit=False``), enforces
+    candidate ``< threshold_pct`` and ``hysteresis_pct`` headroom margin over active.
+    Under hard-limit escape (``hard_limit=True``), bypasses hysteresis and accepts
+    any healthy candidate with remaining headroom (preferring ``5h < 95%``).
+    """
+    s2i = slot_to_id or {}
+    eligible: list[tuple[int, AccountRow, float, float, float, float | None, int]] = []
+    for idx, row in enumerate(live_rows):
+        if exclude_active and bool(getattr(row, "is_active", False)):
+            continue
+        fstate = _lookup_fetch_state(row, fetch_states, s2i)
+        if _codex_row_is_unhealthy_candidate(row, fstate):
+            continue
+        primary, sd_live, fh_live, binding, _expired = _codex_effective_windows(row)
+        if primary is None or binding is None or binding >= 100.0:
+            continue
+        if sd_live is not None and sd_live >= 100.0:
+            continue
+        if fh_live is not None and fh_live >= 100.0:
+            continue
+        if not hard_limit:
+            if binding >= threshold_pct:
+                continue
+            if active_binding_pct is not None:
+                # Candidate headroom must exceed active headroom by >= hysteresis_pct.
+                active_headroom = max(0.0, 100.0 - active_binding_pct)
+                cand_headroom = max(0.0, 100.0 - binding)
+                if cand_headroom + 1e-9 < active_headroom + float(hysteresis_pct):
+                    continue
+        reset_ep = _codex_weekly_reset_epoch(row, now)
+        banked = _codex_banked_credits(row)
+        fh_val = 0.0 if fh_live is None else fh_live
+        eligible.append((idx, row, primary, fh_val, binding, reset_ep, banked))
+
+    if not eligible:
+        return None
+
+    comfortable = [item for item in eligible if item[3] < 95.0]
+    pool = comfortable if comfortable else eligible
+
+    def _rank_key(
+        item: tuple[int, AccountRow, float, float, float, float | None, int],
+    ) -> tuple[int, int, float, int, float, float, int]:
+        idx, _row, primary, fh_val, _binding, reset_ep, banked = item
+        if reset_ep is not None and reset_ep > now:
+            has_no_reset = 0
+            reset_bucket = int((reset_ep - now) // _CODEX_RESET_BUCKET_SECONDS)
+        else:
+            has_no_reset = 1
+            reset_bucket = 10**9
+        effective_pct = max(0.0, primary - min(banked, 3) * _CODEX_BANKED_CREDIT_BONUS_PCT)
+        return (
+            has_no_reset,
+            reset_bucket,
+            effective_pct,
+            -banked,
+            primary,
+            fh_val,
+            idx,
+        )
+
+    chosen = min(pool, key=_rank_key)
+    return chosen[1], chosen[4]
+
+
+def _registry_slot_map(registry_path: Path | None) -> tuple[dict[int, str], dict[str, str]]:
+    """Best-effort ``({negative_slot: account_id}, {lower_alias: account_id})`` map."""
+    if registry_path is None:
+        return {}, {}
+    try:
+        entries = Registry(registry_path).enabled_entries()
+    except Exception:
+        return {}, {}
+    slot_map: dict[int, str] = {}
+    alias_map: dict[str, str] = {}
+    for index, entry in enumerate(entries):
+        slot_map[-(index + 1)] = entry.account_id
+        if entry.alias:
+            alias_map[entry.alias.strip().lower()] = entry.account_id
+    return slot_map, alias_map
+
+
+def _resolve_codex_switch_target(
+    candidate: AccountRow,
+    slot_to_id: Mapping[int, str],
+    alias_to_id: Mapping[str, str],
+) -> str:
+    """Resolve the identifier to hand to :func:`safe_switch_codex_auth`."""
+    raw_alias = str(getattr(candidate, "alias", "") or "").strip()
+    if raw_alias and raw_alias.lower() in alias_to_id:
+        return alias_to_id[raw_alias.lower()]
+    if candidate.slot in slot_to_id:
+        return slot_to_id[candidate.slot]
+    if " · " in raw_alias:
+        suffix = raw_alias.split(" · ", 1)[1].strip()
+        if suffix and "@" not in suffix:
+            return suffix
+    return raw_alias
+
+
+def _session_field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _norm_home_forms(path: str) -> frozenset[str]:
+    norm = os.path.normpath(os.path.expanduser(path))
+    try:
+        real = os.path.realpath(norm)
+    except (OSError, ValueError):
+        real = norm
+    return frozenset((norm, real))
+
+
+def _count_default_home_codex_sessions(
+    live_sessions: Iterable[Any] | int,
+    *,
+    active_alias: str,
+    default_home_path: Path,
+) -> int:
+    """Count active Codex sessions sharing the default ``CODEX_HOME``.
+
+    *active_alias* is the active seat's alias as the registry holds it: a session
+    that names its account is on the active seat when that account equals it, case
+    ignored, in raw form or in the trimmed form :func:`_trim_codex_alias` gives.
+    Used for this comparison only; the count carries no alias out.
+    """
+    if isinstance(live_sessions, bool):
+        return 1 if live_sessions else 0
+    if isinstance(live_sessions, int):
+        return max(0, live_sessions)
+    default_forms = _norm_home_forms(str(default_home_path))
+    active_forms = {
+        form.strip().lower()
+        for form in (active_alias, _trim_codex_alias(active_alias))
+        if form and form.strip()
+    }
+    count = 0
+    for sess in live_sessions:
+        status = str(_session_field(sess, "status", "") or "").strip().lower()
+        busy = _session_field(sess, "busy", None)
+        if status == "idle" or busy is False:
+            continue
+        explicit_default = _session_field(sess, "is_default_home", None)
+        if explicit_default is None:
+            explicit_default = _session_field(sess, "default_home", None)
+        if isinstance(explicit_default, bool):
+            if explicit_default:
+                count += 1
+            continue
+        codex_home = _session_field(sess, "codex_home", None)
+        if codex_home is not None:
+            home_str = str(codex_home).strip()
+            if not home_str or bool(_norm_home_forms(home_str) & default_forms):
+                count += 1
+            continue
+        tip = str(_session_field(sess, "tip", "") or "")
+        account = str(_session_field(sess, "account", "") or "").strip().lower()
+        if "on the default codex home" in tip.lower():
+            count += 1
+        elif account:
+            if not active_forms or account in active_forms:
+                count += 1
+        elif "on a codex home" not in tip.lower():
+            count += 1
+    return count
+
+
+def _probe_default_home_codex_processes(auth_path: Path) -> int:
+    """In-process (zero-subprocess) count of live Codex CLI processes using *auth_path*'s home."""
+    try:
+        from . import codex_sessions as cs_mod
+        from . import procs as procs_mod
+
+        table = procs_mod.default_table()
+        if table is None:
+            return 0
+        env_lookup = getattr(table, "env_lookup", None)
+        if not callable(env_lookup):
+            return 0
+        me = os.getuid()
+        default_forms = _norm_home_forms(str(auth_path.parent))
+        count = 0
+        for pid in tuple(table.pids()):
+            info = table.info(pid)
+            if info is None or info.uid != me or info.ruid != me:
+                continue
+            path = table.path(pid) or ""
+            if not cs_mod._maybe_codex(path):
+                continue
+            argv = table.argv(pid)
+            if argv is None or not cs_mod._session_process(argv, path, table.path(info.ppid)):
+                continue
+            was_read, value = env_lookup(pid, cs_mod.CODEX_HOME_KEY)
+            if not was_read:
+                continue
+            if value is None or not str(value).strip():
+                count += 1
+            elif os.path.isabs(str(value)) and bool(_norm_home_forms(str(value)) & default_forms):
+                count += 1
+        return count
+    except Exception:
+        return 0
+
+
+def codex_autoswitch_summary(
+    rows: Sequence[AccountRow],
+    *,
+    settings: Mapping[str, Any] | None = None,
+    enabled: bool | None = None,
+    now: float | None = None,
+    fetch_states: Mapping[str, Any] | None = None,
+    registry_path: os.PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Return a privacy-safe Codex auto-rotation fleet summary (zero emails/tokens/paths).
+
+    Keys: ``enabled``, ``ready_count``, ``relogin_count``, ``active_alias``,
+    ``best_candidate``, ``banked_credits_total``.
+    """
+    moment = time.time() if now is None else float(now)
+    if enabled is not None:
+        is_enabled = bool(enabled)
+    elif isinstance(settings, Mapping):
+        is_enabled = bool(
+            settings.get("codex_autoswitch_enabled", SETTINGS_DEFAULTS["codex_autoswitch_enabled"])
+        )
+    else:
+        is_enabled = False
+
+    live = [
+        r
+        for r in (rows or ())
+        if getattr(r, "vendor", VENDOR_CODEX) == VENDOR_CODEX and getattr(r, "slot", 0) < 0
+    ]
+    slot_to_id, _alias_to_id = _registry_slot_map(
+        Path(registry_path) if registry_path is not None else None
+    )
+
+    ready_count = 0
+    relogin_count = 0
+    banked_total = 0
+    active_row: AccountRow | None = None
+
+    for row in live:
+        if bool(getattr(row, "is_active", False)) and active_row is None:
+            active_row = row
+        if bool(getattr(row, "disabled", False)):
+            continue
+        fstate = _lookup_fetch_state(row, fetch_states, slot_to_id)
+        if _codex_row_is_relogin_needed(row, fstate):
+            relogin_count += 1
+        banked_total += _codex_banked_credits(row)
+        if not _codex_row_is_unhealthy_candidate(row, fstate):
+            primary, sd_live, fh_live, binding, _expired = _codex_effective_windows(row)
+            if (
+                primary is not None
+                and binding is not None
+                and binding < 100.0
+                and (sd_live is None or sd_live < 100.0)
+                and (fh_live is None or fh_live < 100.0)
+            ):
+                ready_count += 1
+
+    picked = _select_codex_rotation_candidate(
+        live,
+        now=moment,
+        active_binding_pct=None,
+        hard_limit=True,  # show best healthy standby regardless of active pct
+        exclude_active=active_row is not None,
+        fetch_states=fetch_states,
+        slot_to_id=slot_to_id,
+    )
+    best_alias = _safe_codex_alias(picked[0]) if picked is not None else None
+    return {
+        "enabled": is_enabled,
+        "ready_count": ready_count,
+        "relogin_count": relogin_count,
+        "active_alias": _safe_codex_alias(active_row),
+        "best_candidate": best_alias or None,
+        "banked_credits_total": banked_total,
+    }
+
+
+def evaluate_codex_autoswitch(
+    rows: Sequence[AccountRow],
+    *,
+    settings: Mapping[str, Any] | None = None,
+    accounts_dir: os.PathLike[str] | str = CODEX_ACCOUNTS_DIR,
+    auth_path: os.PathLike[str] | str = CODEX_AUTH_PATH,
+    registry_path: os.PathLike[str] | str | None = CODEX_ACCOUNTS_REGISTRY_PATH,
+    live_sessions: Iterable[Any] | int | None = None,
+    check_live_processes: bool = False,
+    session_probe: Callable[[Path], int] | None = None,
+    fetch_states: Mapping[str, Any] | None = None,
+    state: CodexAutoSwitchState | None = None,
+    last_switch_at: float | None = None,
+    cooldown_seconds: float = CODEX_AUTOSWITCH_COOLDOWN_SECONDS,
+    hysteresis_pct: float = CODEX_AUTOSWITCH_HYSTERESIS_PCT,
+    threshold_pct: float | None = None,
+    now: float | None = None,
+    dry_run: bool = False,
+    switch_fn: Callable[..., tuple[bool, str]] | None = None,
+) -> CodexAutoSwitchDecision:
+    """Evaluate and (when eligible) execute a safe multi-account Codex rotation.
+
+    Policy parity with Claude autoswitch:
+    1. Gated on ``codex_autoswitch_enabled`` (default ``False``).
+    2. Rotates proactively when active live ``7d``/``5h``/scoped usage crosses
+       ``codex_autoswitch_threshold_pct`` (falling back to ``notification_threshold_pct``,
+       default ``85%``), or immediately on hard limit (``>= 99%``, ``crit``, or dead login).
+    3. Ranks healthy candidates by **perishable soonest weekly reset** + **banked reset
+       credits** while strictly excluding disabled, re-login, 401-tripped, capped, or
+       stale-expired seats.
+    4. Enforces cooldown (default ``120s``) and anti-flap hysteresis (default ``10%``
+       extra headroom over active; bypassed at ``>= 99%`` hard limit).
+    5. Protects live Codex sessions sharing the default ``CODEX_HOME`` from mid-turn
+       disruption while below the hard limit (``< 99%``), switching cleanly at idle
+       or hard-limit escape. Never leaks tokens, emails, or paths; zero subprocesses.
+    """
+    moment = time.time() if now is None else float(now)
+    cfg = settings if isinstance(settings, Mapping) else {}
+    threshold = _codex_autoswitch_threshold(cfg, threshold_pct)
+
+    if not bool(cfg.get("codex_autoswitch_enabled", SETTINGS_DEFAULTS["codex_autoswitch_enabled"])):
+        return CodexAutoSwitchDecision(
+            switched=False,
+            reason="disabled",
+            threshold_pct=threshold,
+        )
+
+    live = [
+        r
+        for r in (rows or ())
+        if getattr(r, "vendor", VENDOR_CODEX) == VENDOR_CODEX and getattr(r, "slot", 0) < 0
+    ]
+    active_row = next((r for r in live if bool(getattr(r, "is_active", False))), None)
+    if active_row is None:
+        return CodexAutoSwitchDecision(
+            switched=False,
+            reason="no-active",
+            threshold_pct=threshold,
+        )
+
+    reg_path = Path(registry_path) if registry_path is not None else None
+    slot_to_id, alias_to_id = _registry_slot_map(reg_path)
+    from_alias = _safe_codex_alias(active_row)
+    active_fstate = _lookup_fetch_state(active_row, fetch_states, slot_to_id)
+    _primary, _sd_live, _fh_live, active_binding, _expired = _codex_effective_windows(active_row)
+
+    active_crit = str(getattr(active_row, "attention_kind", "") or "").strip().lower() == KIND_CRIT
+    active_dead = _codex_row_is_relogin_needed(active_row, active_fstate)
+    at_hard_limit = (
+        active_crit
+        or active_dead
+        or (active_binding is not None and active_binding >= CODEX_AUTOSWITCH_HARD_LIMIT_PCT)
+    )
+    proactive_due = (
+        not at_hard_limit
+        and active_binding is not None
+        and active_binding >= threshold
+    )
+
+    if not at_hard_limit and not proactive_due:
+        return CodexAutoSwitchDecision(
+            switched=False,
+            reason="below-threshold",
+            from_alias=from_alias,
+            active_pct=active_binding,
+            threshold_pct=threshold,
+        )
+
+    trigger = "relogin-failover" if active_dead else ("hard-limit" if at_hard_limit else "proactive")
+    auth_target = Path(auth_path)
+    tracker = state if state is not None else _default_autoswitch_state(auth_target)
+    prev_switch_at = last_switch_at if last_switch_at is not None else tracker.last_switch_at
+    if (
+        prev_switch_at is not None
+        and cooldown_seconds > 0.0
+        and (moment - float(prev_switch_at)) < float(cooldown_seconds)
+    ):
+        return CodexAutoSwitchDecision(
+            switched=False,
+            reason="cooldown",
+            trigger=trigger,
+            from_alias=from_alias,
+            active_pct=active_binding,
+            threshold_pct=threshold,
+        )
+
+    # Protect live Codex sessions on default CODEX_HOME from mid-turn disruption below hard limit.
+    if not at_hard_limit:
+        live_count = 0
+        if live_sessions is not None:
+            live_count = _count_default_home_codex_sessions(
+                live_sessions,
+                active_alias=str(getattr(active_row, "alias", "") or "").strip() or from_alias,
+                default_home_path=auth_target.parent,
+            )
+        elif session_probe is not None:
+            try:
+                live_count = max(0, int(session_probe(auth_target)))
+            except Exception:
+                live_count = 0
+        elif check_live_processes or (
+            os.path.normpath(str(auth_target)) == os.path.normpath(str(CODEX_AUTH_PATH))
+            and threading.current_thread() is not threading.main_thread()
+        ):
+            live_count = _probe_default_home_codex_processes(auth_target)
+        if live_count > 0:
+            return CodexAutoSwitchDecision(
+                switched=False,
+                reason="live-session-hold",
+                trigger=trigger,
+                from_alias=from_alias,
+                active_pct=active_binding,
+                threshold_pct=threshold,
+                live_sessions_holding=live_count,
+            )
+
+    picked = _select_codex_rotation_candidate(
+        live,
+        now=moment,
+        active_binding_pct=active_binding,
+        hard_limit=at_hard_limit,
+        threshold_pct=threshold,
+        hysteresis_pct=hysteresis_pct,
+        exclude_active=True,
+        fetch_states=fetch_states,
+        slot_to_id=slot_to_id,
+    )
+    if picked is None:
+        return CodexAutoSwitchDecision(
+            switched=False,
+            reason="no-viable-target",
+            trigger=trigger,
+            from_alias=from_alias,
+            active_pct=active_binding,
+            threshold_pct=threshold,
+        )
+
+    candidate, target_pct = picked
+    safe_target = _safe_codex_alias(candidate)
+    if dry_run:
+        return CodexAutoSwitchDecision(
+            switched=False,
+            reason="dry-run",
+            trigger=trigger,
+            from_alias=from_alias,
+            target_alias=safe_target,
+            active_pct=active_binding,
+            target_pct=target_pct,
+            threshold_pct=threshold,
+        )
+
+    switch_id = _resolve_codex_switch_target(candidate, slot_to_id, alias_to_id)
+    if not switch_id:
+        return CodexAutoSwitchDecision(
+            switched=False,
+            reason="no-viable-target",
+            trigger=trigger,
+            from_alias=from_alias,
+            active_pct=active_binding,
+            threshold_pct=threshold,
+        )
+
+    try:
+        if switch_fn is None:
+            ok, _detail = safe_switch_codex_auth(
+                switch_id,
+                accounts_dir=Path(accounts_dir),
+                auth_path=auth_target,
+                registry_path=reg_path,
+            )
+        else:
+            ok, _detail = switch_fn(
+                switch_id,
+                accounts_dir=Path(accounts_dir),
+                auth_path=auth_target,
+                registry_path=reg_path,
+            )
+    except Exception:
+        ok = False
+
+    if ok:
+        tracker.last_switch_at = moment
+        _log(
+            f"codex autoswitch ({trigger}): {from_alias or 'active'} -> "
+            f"{safe_target or 'target'}"
+        )
+        return CodexAutoSwitchDecision(
+            switched=True,
+            reason="switched",
+            trigger=trigger,
+            from_alias=from_alias,
+            target_alias=safe_target,
+            active_pct=active_binding,
+            target_pct=target_pct,
+            threshold_pct=threshold,
+        )
+
+    return CodexAutoSwitchDecision(
+        switched=False,
+        reason="switch-failed",
+        trigger=trigger,
+        from_alias=from_alias,
+        target_alias=safe_target,
+        active_pct=active_binding,
+        target_pct=target_pct,
+        threshold_pct=threshold,
+    )
 
 
 def _cmd_best(

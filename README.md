@@ -87,6 +87,7 @@ cd ~/.claude/cc-usage-widget
 export PATH="$HOME/.local/bin:$PATH"
 
 # 4. Day-1 commands (every CLI/TUI change wakes the running panel in <250ms)
+bswap setup           # One-command onboarding: prints the plan, then asks (shims, hooks, memory gate, /handoff, weekly-first & Fable Guard)
 bswap                 # Interactive Mission Control TUI (Fleet, Panel & Policy, Vault, Boss Raid)
 bswap status          # Unified Claude + Codex + Reset Radar + Antigravity + Panel status (--json supported)
 bswap login           # Non-disruptive scratch-profile Claude account sign-in (claude-swap v1.3+)
@@ -96,6 +97,31 @@ bswap doctor --fix    # Self-heal LaunchAgent/plist 0600, state perms, temp orph
 bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refresh launchers & reload
 ```
 
+#### One-Command Onboarding (Individual & Belkins Team Rollout)
+
+Run `bswap setup` after `./install.sh` to preview or apply the recommended protection stack in one idempotent step:
+
+```bash
+bswap setup                                # In a terminal: print the planned changes, then ask before changing anything
+bswap setup --dry-run                      # Preview readiness checklist & planned actions (no writes; --json supported)
+bswap setup --apply                        # Apply the recommended set without asking: shims, hooks, memory gate, /handoff, weekly-first & Fable Guard
+bswap setup --apply --strategy consume-first  # Override auto-switch strategy (weekly-first | consume-first | best | priority-consume-first)
+bswap setup --apply --no-memory-gate       # Skip installing the memory gate (a gate already installed stays in place)
+bswap setup --apply --with-codex-auto      # Also turn on Codex auto-switch (optional; --no-codex-auto turns it off)
+bswap setup --apply --skip-runtime-update  # Leave the claude-swap runtime as it is
+bswap setup --apply --with-dialog-off      # Opt into account_dialog_off (only applies on Claude Code >= 2.1.337; prints caveat)
+```
+
+In a terminal, a plain `bswap setup` first prints `Planned changes:`, one line per change, and changes nothing before you answer. It then asks `Apply N recommended setup change(s) now? [Y/n]`: Enter, `y` or `yes` applies them, N leaves out Codex auto-switch and the runtime upgrade, and the question is skipped when N is 0; a no changes nothing and asks nothing more. After that it asks `Also turn on Codex auto-switch? The panel then replaces the Codex login (~/.codex/auth.json) by itself when a seat fills. [y/N]` when Codex auto-switch is off and no Codex flag was given, and `Also upgrade the account runtime now (uv tool upgrade claude-swap, a network download)? [y/N]` when the installed claude-swap is older than 1.5.0; for these two only `y` or `yes` means yes. A `--with-codex-auto` or `--no-codex-auto` typed on the command line stands in for the second question. Outside a terminal, and with `--json` alone, `bswap setup` only previews, as `--dry-run` does.
+
+`bswap setup --apply` (or `--yes`) applies the recommended set without a question, and also upgrades claude-swap with `uv tool upgrade claude-swap` (or pipx), a network download, when the installed version is older than 1.5.0, unless `--skip-runtime-update` is given. It changes Codex auto-switch only when `--with-codex-auto` or `--no-codex-auto` is given: Codex auto-switch is optional, is not one of the recommended protections, and is off by default. The `bswap` menu's `Apply recommended setup` entry runs `bswap setup --apply --skip-runtime-update` in one click, with no question.
+
+What it changes on your Mac: it adds the compaction hooks and the memory gate to `~/.claude/settings.json` and keeps your own hooks there (a `PreToolUse` entry of your own whose command names `agent_memory_gate.py` counts as the gate already installed and is left as it is); it installs the `/handoff` skill and leaves a custom one untouched (SHA-256 checked); it sets claude-swap's `autoswitch.strategy` to `weekly-first`, replacing whatever strategy was set, unless `--strategy` names another; it turns `belkins_fable_guard` back on if it was off; and it removes `cachedExtraUsageDisabledReason` from `~/.claude.json` (or the Claude config file claude-swap points at) whenever the key is present, whatever its value, unless that file is a symlink, rewriting it (re-indented) with every other key kept. Every run, the dry run included, also runs `claude --version` (and `claude-swap --version` when the runtime cannot be imported) and reads your accounts through claude-swap, which may fetch fresh usage over the network when its own cache is due. It lists any Claude/Codex seats needing browser re-login (slot/alias only, zero emails), inspects Codex's memory-gate trust status **read-only** (never writes `~/.codex/config.toml`), wakes the running panel on every run that applies (`--apply` or a yes), and prints a **Before → After** readiness table.
+
+Before its first edit of `~/.claude/settings.json`, the hook code saves a copy beside it (`settings.json.belkins.bak` for the compaction hooks, `settings.json.belkins-gate.bak` for the memory gate, both mode `0600`), and it holds a lock file, `.settings.json.belkins.lock`, in the same folder while it edits. A `settings.json` it cannot parse, a lock another `bswap` holds, or a file that keeps changing while it edits makes it stop with an error and write nothing to `settings.json`.
+
+The readiness score counts six recommended protections: CLI shims, compaction hooks, the memory gate, the `/handoff` skill, the `weekly-first` strategy and Fable Guard; any other strategy counts as missing. `bswap setup`, `bswap doctor` (text and `--json`), the `bswap` menu's `Guided setup`, the readiness line in the Belkins layout's Settings and the Command Center dashboard all show this one score, and the panel and the dashboard say `All protections active` only when all six are on; when some are missing, `bswap doctor` says `Run 'bswap setup' to enable N recommended protections` (`protection` when N is 1). The shim item wants both the `claude` and the `codex` shim, on every one of these surfaces. Codex auto-switch never counts toward the score: `bswap setup`, `bswap doctor` and the menu show it on a line of its own marked optional, the dashboard as a `Codex Auto (optional)` badge, and the panel keeps its own `CdxAuto` switch.
+
 > **Note:** Do not install `--launch-agent` inside macOS TCC-protected folders (`~/Desktop`, `~/Documents`, `~/Downloads`) — launchd can fail with exit `126`. Use `~/.claude/cc-usage-widget`.
 
 ### Updating & Uninstalling Belkins Usage Panel
@@ -103,7 +129,7 @@ bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refres
 Check your installed **Belkins Usage Panel** and runtime versions anytime:
 
 ```bash
-bswap version          # e.g. Belkins Usage Panel v1.6.3 (runtime v1.5.0)
+bswap version          # e.g. Belkins Usage Panel v1.7.0 (runtime v1.5.0)
 bswap --version        # or: bswap -V
 bswap version --json   # structured JSON (never prints update notices on stderr)
 ```
@@ -157,7 +183,7 @@ The bar draws five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`. `Evo` and `V
   - **`🎨 Skins & Bots`**: `Solar Forge Pad`, `Emerald Grove Pad`, `Void Nebula Pad`, `Cyber Halo Aura`, `Mini-Drone Sidekick`, and `Cyber Arcade UI Skin` (reskins all menu cards into a Gold Arcade Console!).
 - **`Settings` Tab (Compact 2-Sub-Tab Control Center: `Display` | `Engine & Updates`)**:
   - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`), **`THEME`** 6-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Glance`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller, `Sprite`, `Bolt` default, `Crown`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
-  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, `Slim: ON/OFF` (`belkins_slim_hero`), `Tail: ON/OFF` (`belkins_native_tail`, the classic menu tail at the bottom of the dropdown), a compact **Version & Update Row** (`Belkins Usage Panel v1.6.3` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
+  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, `Slim: ON/OFF` (`belkins_slim_hero`), `Tail: ON/OFF` (`belkins_native_tail`, the classic menu tail at the bottom of the dropdown), a compact **Version & Update Row** (`Belkins Usage Panel v1.7.0` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
 
 ### `bswap` / `belkins` Interactive TUI & CLI Reference
 
@@ -181,8 +207,11 @@ bswap codex [list|status|switch|login|add|enable|disable|alias|adopt|best|probe|
                             # First-class Codex fleet manager (atomic switch, browser login & auto-adopt, enable/disable, alias, probe, best, link)
 bswap watch                 # Launch live multi-account Watch monitor in TUI (Claude + Codex + AGY)
 bswap roi [monthly_usd]     # Print 30d notional API value, subscription ROI multiple & cache savings
+bswap setup [--apply|--yes|--dry-run] [--json] [--strategy weekly-first|consume-first|best|priority-consume-first] [--with-memory-gate|--no-memory-gate] [--with-codex-auto|--no-codex-auto] [--with-dialog-off|--no-dialog-off] [--skip-runtime-update]
+                            # One-command guided onboarding: shims, hooks, memory gate, /handoff, strategy, Fable Guard & readiness table; Codex auto-switch only when asked
 bswap shim [on|off|status]  # Install/remove optional shell wrapper routing `claude` -> `bswap claude`
-bswap hooks [on|off|status] # Install/remove opt-in Claude Code PreCompact & SessionStart(compact) hooks
+bswap hooks [on|off|status] [--with-memory-gate]
+                            # Install/remove opt-in Claude Code PreCompact, SessionStart(compact) & PreToolUse memory-gate hooks
 bswap handoff <session> [--note <path>] [--slot <N>] [--install-skill]
                             # Hand off a session cleanly to a fresh pinned slot (or print latched recovery options)
 bswap account-dialog [on|off|status]
@@ -250,10 +279,11 @@ Starting with Claude Code `2.1.333+`, each transcript records its owning account
 ### Three Ways Forward
 
 1. **Answer the prompt directly** in Claude Code (*Change login*, *Copy to &lt;account&gt; and continue*, or *Continue, and don't ask again*): Belkins keeps Anthropic's ownership guard enabled by default, shows `ASKING` / `THINKING` badges in `bswap sessions`, and only offers `[Restore #N]` / `bswap fix-thinking` when all live followers unanimously share owner `#N`.
-2. **Pin & hand off cleanly (recommended)**:
+2. **Pin & hand off cleanly (recommended — or run `bswap setup` to set up the shim, the hooks and the `/handoff` skill in one step)**:
    - Run `bswap shim on` so every new `claude` terminal starts pinned to an admissible slot.
-   - Run `bswap hooks on` to install lightweight pure-POSIX `PreCompact` & `SessionStart` (`compact`) hooks in `~/.claude/settings.json` (backed up first; `bswap hooks off` restores byte-identical original bytes).
+   - Run `bswap hooks on` (or `bswap hooks on --with-memory-gate`) to install lightweight pure-POSIX `PreCompact` & `SessionStart` (`compact`) hooks — and optionally the `PreToolUse` (`Agent|Task|Workflow`) memory gate — in `~/.claude/settings.json` (backed up first). `bswap hooks off` removes the compaction hooks and leaves the memory gate in place; `bswap hooks off --with-memory-gate` removes both. `bswap hooks off --with-memory-gate`, or `bswap hooks off` when the gate was never installed, puts back the file's original bytes when nothing else in it changed.
    - Optionally install the `/handoff` skill with `bswap handoff --install-skill`, then run `bswap handoff <session>` to launch a fresh pinned successor from the handoff note. It takes the session's own note from the repository's git folder, then the session's own note from `~/.claude/handoffs/`, then the newest note in the git folder named by time alone, and never a note named for another session. For latched/spent sessions that cannot call the model, `bswap handoff` and `bswap sessions` print both exact recovery paths (owner resume after reset, or explicit `--cross-account` continuation with its reread/thinking cost).
+   - **`active-stale` follower protection** (on by default, `active_stale_hold_under_followers`): when `/api/oauth/usage` keeps answering HTTP `429` for the active account, so that its reading is more than 300 s old, and no trusted reading shows that account at or over its switch line, Belkins keeps the default login on that account instead of moving it on the stale reading while live followers that `account_dialog_off` does not protect are present (with it off, every live follower counts), so the login does not move under them. In the Belkins layout, the active account's card on the `Claude` tab and its tooltip then read `Usage API 429 — holding switch for N followers`. The hold lasts at most two hours from when the reading went stale (a settings change that rebuilds the engine, or turning auto-switch off and on, starts that time afresh); after that the panel logs `active-stale hold on <account> ended after N min (cap); normal failover resumes` and the normal switch on a stale reading resumes. It ends sooner when the `429` clears, the account reaches its switch line, another account becomes active, or no such follower is live. With auto-switch on, a live session that hits a real rate limit wakes the switch at once, past the hold, and while that session stays limited and the hold applies, the panel wakes the switch again whenever 300 s have passed since the last wake. A stop at a limit counts against the active account only when it was written after the panel saw that account become active (for a switch by another tool, at the panel's next pass): a session that stopped on the previous account does not wake the switch on the new one, whoever moved the login. The account the panel finds active when it starts is the exception: an older stop there still wakes the switch once and is not repeated. A stop record that carries no time wakes the switch once on each account it is seen on and is never repeated. Simultaneous asking or thinking-drop alerts across two or more sessions coalesce into one notification per kind (asking, thinking dropped).
 3. **Opt into `account_dialog_off` (Claude Code `>= 2.1.337`)**:
    - Run `bswap account-dialog on` to export `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` on `bswap claude` / `bswap shim` launches.
    - **Caveat:** Continuing a session under another account shares its history with that account and does **not** prevent cross-org thinking drops. Check status anytime with `bswap doctor`.
@@ -532,8 +562,8 @@ It notifies on:
 | a Codex **reset credit** becoming usable | `Codex reset available · vlad: 1 reset credit usable now — weekly 87%` |
 | **all accounts exhausted** or an **unmanaged login** blocking auto-switch | standing alert verdict (`all accounts exhausted · soonest …` / `… isn't in the pool`) |
 | **Use-It-Or-Lose-It** (`expiring_quota_alert_enabled`, on by default) | a weekly window resetting within 12 h with ≥ 35 % unused capacity |
-| a live Claude Code session **asks which account to use** (`notify_session_asking`, on), once per ask | `… · session asks for an account`: `Session <folder> is waiting for you to pick an account — answer it in that session` |
-| a live session **lost its thinking** to an account change (`notify_thinking_dropped`, on), once per drop | `… · session lost its thinking`: `Session <folder> cannot use its thinking from another organization and goes on without it` |
+| a live Claude Code session **asks which account to use** (`notify_session_asking`, on), once per ask; two or more sessions asking at the same moment arrive as one notification, `… · sessions ask for an account`: `N Claude sessions waiting for account choice (…)` | `… · session asks for an account`: `Session <folder> is waiting for you to pick an account — answer it in that session` |
+| a live session **lost its thinking** to an account change (`notify_thinking_dropped`, on), once per drop; two or more at the same moment arrive as one notification, `… · sessions lost their thinking`: `N Claude sessions lost preserved thinking (…)` | `… · session lost its thinking`: `Session <folder> cannot use its thinking from another organization and goes on without it` |
 | **Belkins Usage Panel update ready** (`update_check_enabled`, once per release; skipped for `BELKINS_MOCK_UPDATE_VERSION` previews) | `Belkins Usage Panel vX.Y.Z ready · New version available · Run bswap update or click Update in Belkins Usage Panel` |
 
 Once per transition, not once per tick: a standing condition notifies once and
@@ -692,9 +722,21 @@ The panel's indexers automatically discover and scan `codex-accounts/*/sessions`
 both quota rows and cost rollups stay accurate across every isolated home. If you
 prefer switching `~/.codex/auth.json` directly instead of per-shell `CODEX_HOME`,
 run `bswap codex switch <alias>` (or opt in to proactive switching via
-`codex_autoswitch_enabled`), which runs under an exclusive lock, syncs any
+`codex_autoswitch_enabled`, `bswap setup --apply --with-codex-auto` or a yes to
+`bswap setup`'s Codex question), which runs under an exclusive lock, syncs any
 CLI-rotated token back into `codex-accounts/<id>/auth.json`, and backs up
-untracked logins before atomically replacing `~/.codex/auth.json`.
+untracked logins before atomically replacing `~/.codex/auth.json`. When
+`codex_autoswitch_enabled` is on, the panel looks for another seat once the active seat's 7d,
+5h or scoped usage reaches `codex_autoswitch_threshold_pct` (default 85, from 50
+to 100, set in `settings.json`), and at once at the hard limit (`≥ 99 %`, a
+critical seat, or a login that needs signing in again). It picks by perishable
+soonest reset with banked reset-credit awareness and skips disabled or
+401/re-login seats. Below the hard limit the new seat must itself be under the
+threshold and have at least 10 percentage points more headroom than the active
+one, and the panel does not switch while a Codex session that is not idle uses
+the default `CODEX_HOME`. At the hard limit those three checks are skipped; the
+120 s cooldown after its last switch always applies. Rotation runs only while
+`codex_tracking_enabled` is on (the default).
 
 ## Capacity: how full this Mac is
 
@@ -1279,9 +1321,18 @@ every 5 s (plus up to 2 s of random spread), for at most `AMG_WAIT_S` seconds
 call goes on with one line of context saying how long it waited and why. It never
 denies a call and never answers the permission prompt for you. A missing,
 unreadable or stale answer (older than 60 s) lets the call go on at once and
-silently. It is not installed for you; add it to `~/.claude/settings.json`, with
-a timeout above the wait and a `test -f` so that a removed install never fails a
-call:
+silently. Install it with `bswap setup` or `bswap hooks on --with-memory-gate`
+(which also installs the compaction hooks); both back up `~/.claude/settings.json`
+first and add an entry like the one below, pointing at this install's script.
+`bswap hooks off --with-memory-gate` removes the gate and the compaction hooks
+together, and puts back the file's original bytes when nothing else in it
+changed; plain `bswap hooks off` leaves the gate in place.
+Any `PreToolUse` entry whose command names `agent_memory_gate.py`, one added by
+hand included, counts as this gate: `bswap setup` leaves it as it is,
+`bswap hooks on --with-memory-gate` replaces it with its own entry (matcher
+`Agent|Task|Workflow`, timeout 120), and `bswap hooks off --with-memory-gate`
+deletes it. Or add it by hand to `~/.claude/settings.json` with a timeout above
+the wait and a `test -f` so that a removed install never fails a call:
 
 ```json
 {

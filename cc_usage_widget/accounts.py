@@ -1708,6 +1708,121 @@ shifts the weekly threshold down and shrinks busy hold caps."""
 _FABLE_PREDICTIVE_FLOOR: Final[float] = 75.0
 """Floor (%) for burn-shifted proactive weekly thresholds."""
 
+_ACTIVE_STALE_OK_S: Final[float] = 300.0
+"""Matches ``claude_swap.usage_store.STALE_OK_S``: age past which a 429-refused
+active usage reading becomes blind to ``AutoSwitchEngine``."""
+
+_ACTIVE_STALE_HOLD_MAX_S: Final[float] = 7200.0
+"""Matches ``claude_swap.usage_store.RATE_LIMIT_TRUST_MAX_AGE_S``: the longest the
+active-stale follower hold keeps the default login on one account after its
+reading first went 429-blind below its switch line; past it the engine's own
+stale-reading failover resumes."""
+
+
+def _entry_is_429_blind(entry: Any, now: float) -> bool:
+    """True when *entry* matches ``claude_swap.autoswitch._active_reading_blind``
+    on a usage-API 429 refusal (no sentinel, not held by an adopted reading,
+    ``last_error`` is ``http-429``, and ``age_s`` is missing or ``> 300s``)."""
+    if entry is None:
+        return False
+    if getattr(entry, "sentinel", None) is not None:
+        return False
+    err = str(getattr(entry, "last_error", "") or "").strip().lower()
+    if not (err == "http-429" or err.startswith("http-429,") or err.startswith("http-429 ")):
+        return False
+    held_fn = getattr(entry, "held", None)
+    if callable(held_fn):
+        try:
+            if held_fn(now):
+                return False
+        except Exception:
+            pass
+    else:
+        held_until = getattr(entry, "held_until", None)
+        if (
+            isinstance(held_until, (int, float))
+            and not isinstance(held_until, bool)
+            and now < float(held_until)
+        ):
+            return False
+    age_s = getattr(entry, "age_s", None)
+    if age_s is None:
+        return True
+    if isinstance(age_s, bool) or not isinstance(age_s, (int, float)):
+        return True
+    return float(age_s) > _ACTIVE_STALE_OK_S
+
+
+def _entry_over_switch_line(
+    entry: Any,
+    *,
+    five_line: float,
+    weekly_line: float,
+    models: Collection[str],
+    exclude_scoped: Collection[str],
+    now: float,
+    backend: Any | None = None,
+) -> bool:
+    """True when *entry*'s decision-trusted reading is already at/over its switch line
+    (or rejected/at-limit), so ``AutoSwitchEngine`` runs ``proactive``/``at-limit``
+    rather than ``active-stale``."""
+    if entry is None:
+        return False
+    dec_fn = getattr(entry, "decision_value", None)
+    val = dec_fn() if callable(dec_fn) else None
+    if not isinstance(val, Mapping):
+        last_good = getattr(entry, "last_good", None)
+        age_s = getattr(entry, "age_s", None)
+        trust_ext = bool(getattr(entry, "trust_extended", False))
+        if isinstance(last_good, Mapping) and (
+            trust_ext
+            or (
+                isinstance(age_s, (int, float))
+                and not isinstance(age_s, bool)
+                and float(age_s) <= _ACTIVE_STALE_OK_S
+            )
+        ):
+            val = last_good
+        else:
+            return False
+    rejected = val.get("rejected")
+    if isinstance(rejected, Mapping) and not _window_reset_passed(rejected, now, backend):
+        return True
+    fh = val.get("five_hour")
+    if isinstance(fh, Mapping) and not _window_reset_passed(fh, now, backend):
+        pct = fh.get("pct")
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(float(pct)):
+            if float(pct) >= five_line or float(pct) >= 99.0:
+                return True
+    sd = val.get("seven_day")
+    if isinstance(sd, Mapping) and not _window_reset_passed(sd, now, backend):
+        pct = sd.get("pct")
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(float(pct)):
+            if float(pct) >= weekly_line or float(pct) >= 99.0:
+                return True
+    wanted_low = {str(m).strip().lower() for m in models if m and str(m).strip()}
+    excluded_low = {str(m).strip().lower() for m in exclude_scoped if m and str(m).strip()}
+    if wanted_low:
+        match_all = "all" in wanted_low
+        scoped = val.get("scoped")
+        if isinstance(scoped, (list, tuple)):
+            for item in scoped:
+                if not isinstance(item, Mapping):
+                    continue
+                name = item.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                low = name.strip().lower()
+                if low in excluded_low or (not match_all and low not in wanted_low):
+                    continue
+                if _window_reset_passed(item, now, backend):
+                    continue
+                pct = item.get("pct")
+                if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(float(pct)):
+                    if float(pct) >= weekly_line or float(pct) >= 99.0:
+                        return True
+    return False
+
 _FABLE_JUMP_RELEASE_DELTA: Final[float] = 3.0
 """Single-interval Fable percentage jump that triggers immediate release."""
 
@@ -2778,6 +2893,12 @@ class SwapAccountSource:
         self._guard_hold_started_at: float = 0.0
         self._manual_hold_until: float = 0.0
         self._bypass_guard_once: bool = False
+        self._active_stale_held_count: int = 0
+        self._active_stale_hold_logged_key: str | None = None
+        # (active account, wall time its reading first went 429-blind below its
+        # switch line); the hold's cap is measured from it.
+        self._active_stale_blind_since: tuple[str, float] | None = None
+        self._active_stale_cap_logged_key: str | None = None
         self._scoped_fallback_excluded: tuple[str, ...] = ()
         self._fable_burn: dict[int, _FableBurnSample] = {}
         # Session ownership (F6/F8). Registry records the worker last read for the
@@ -4278,6 +4399,8 @@ class SwapAccountSource:
                 self._handoff_armed = False
                 self._guard_hold_started_at = 0.0
                 self._bypass_guard_once = False
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
             self._note_switch_wall()
             # Reflect the new active row now without immediately re-triggering autoswitch.
             self._refresh_after_switch()
@@ -4568,6 +4691,8 @@ class SwapAccountSource:
                 self._handoff_armed = False
                 self._guard_hold_started_at = 0.0
                 self._bypass_guard_once = False
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
             self._refresh_after_switch()
             if moved:
                 self._after_real_switch(overall.alias, slot=overall.slot)
@@ -5067,6 +5192,12 @@ class SwapAccountSource:
         if stash is not None:
             return count_live_followers(stash[1])
         return 0
+
+    def active_stale_held_followers(self) -> int:
+        """Live unprotected default-profile followers currently protected by an
+        ``active-stale`` (usage-API 429) hold, or ``0`` when not holding. Zero I/O."""
+        with self._lock:
+            return max(0, int(getattr(self, "_active_stale_held_count", 0) or 0))
 
     def _follower_contexts(self) -> tuple[Any, ...]:
         """``context_tokens`` of the live interactive followers in the fleet rows last
@@ -5760,6 +5891,10 @@ class SwapAccountSource:
 
         import dataclasses
 
+        with self._lock:
+            bypass_once = bool(getattr(self, "_bypass_guard_once", False))
+            self._bypass_guard_once = False
+
         orig_policy = getattr(engine, "settings", None)
         orig_models = self._engine_models(engine, orig_policy)
         fallback_models, exhausted_names = self._resolve_scoped_fallback(
@@ -5773,22 +5908,58 @@ class SwapAccountSource:
         def _build_tick_policy(
             models_override: tuple[str, ...] | None,
             excluded_names: tuple[str, ...],
-        ) -> Any | None:
+        ) -> tuple[Any | None, bool, bool]:
             guarded = self._thinking_guard_policy(
-                engine, orig_policy, exclude_scoped=excluded_names
+                engine,
+                orig_policy,
+                exclude_scoped=excluded_names,
+                bypass_guard_once=bypass_once,
             )
             base = guarded if guarded is not None else orig_policy
             if models_override is not None and base is not None and dataclasses.is_dataclass(base):
                 model_str = ",".join(models_override) if models_override else None
                 try:
-                    return dataclasses.replace(base, model=model_str)
+                    base = dataclasses.replace(base, model=model_str)
                 except Exception:
-                    return base
-            return guarded
+                    pass
+            effective_models = (
+                models_override if models_override is not None else orig_models
+            )
+            hold_stale, bypass_stale_429 = self._evaluate_active_stale_follower_guard(
+                engine,
+                policy=base if base is not None else orig_policy,
+                effective_models=effective_models,
+                excluded_scoped=excluded_names,
+                wall_now=wall_now,
+                backend=backend_now,
+                bypass_once=bypass_once,
+            )
+            policy_out = base if (guarded is not None or models_override is not None) else None
+            if base is not None and dataclasses.is_dataclass(base) and hasattr(base, "unhealthy_ticks"):
+                if hold_stale:
+                    cur_ut = _safe_int(getattr(base, "unhealthy_ticks", 3), default=3)
+                    try:
+                        policy_out = dataclasses.replace(
+                            base,
+                            unhealthy_ticks=max(cur_ut + 1000, 9999),
+                        )
+                    except Exception:
+                        pass
+                elif bypass_stale_429:
+                    try:
+                        replace_kw: dict[str, Any] = {"unhealthy_ticks": 1}
+                        if hasattr(base, "cooldown_seconds"):
+                            replace_kw["cooldown_seconds"] = 0.0
+                        policy_out = dataclasses.replace(base, **replace_kw)
+                    except Exception:
+                        pass
+            return policy_out, hold_stale, bypass_stale_429
 
         def _run_tick_with_override(
             policy_override: Any | None,
             models_override: tuple[str, ...] | None,
+            *,
+            hold_active_stale: bool = False,
         ) -> Any:
             has_models_attr = hasattr(engine, "_models")
             saved_models = getattr(engine, "_models", None) if has_models_attr else None
@@ -5796,6 +5967,7 @@ class SwapAccountSource:
             saved_check = (
                 getattr(engine, "_model_check_done", None) if has_check_attr else None
             )
+            has_unhealthy_attr = hasattr(engine, "_unhealthy_ticks")
             try:
                 if policy_override is not None:
                     engine.settings = policy_override
@@ -5803,6 +5975,8 @@ class SwapAccountSource:
                     engine._models = tuple(models_override)
                     if has_check_attr:
                         engine._model_check_done = True
+                if hold_active_stale and has_unhealthy_attr:
+                    engine._unhealthy_ticks = 0
                 # tick() documents that it never raises; wrapped anyway, because a
                 # raising tick must not kill the widget's worker thread.
                 return engine.tick()
@@ -5810,6 +5984,11 @@ class SwapAccountSource:
                 self._record_error("autoswitch tick failed", exc)
                 return None
             finally:
+                if hold_active_stale and has_unhealthy_attr:
+                    try:
+                        engine._unhealthy_ticks = 0
+                    except Exception:
+                        pass
                 if policy_override is not None and orig_policy is not None:
                     try:
                         engine.settings = orig_policy
@@ -5833,8 +6012,12 @@ class SwapAccountSource:
         else:
             pre_event_count = len(getattr(self, "_events", ()) or ())
 
-        tick_policy = _build_tick_policy(fallback_models, exhausted_names)
-        outcome = _run_tick_with_override(tick_policy, fallback_models)
+        tick_policy, hold_active_stale, _bypass_stale = _build_tick_policy(
+            fallback_models, exhausted_names
+        )
+        outcome = _run_tick_with_override(
+            tick_policy, fallback_models, hold_active_stale=hold_active_stale
+        )
 
         # Boundary tick: if the pre-tick store did not yet show universal scoped
         # exhaustion, but this tick's escalation refresh just discovered that
@@ -5871,8 +6054,22 @@ class SwapAccountSource:
                         else:
                             del events_list[pre_event_count:]
                     self._record_scoped_fallback_state(post_exhausted, orig_models)
-                    retry_policy = _build_tick_policy(post_models, post_exhausted)
-                    outcome = _run_tick_with_override(retry_policy, post_models)
+                    retry_policy, retry_hold, _retry_bypass = _build_tick_policy(
+                        post_models, post_exhausted
+                    )
+                    hold_active_stale = retry_hold
+                    outcome = _run_tick_with_override(
+                        retry_policy, post_models, hold_active_stale=retry_hold
+                    )
+
+        if hold_active_stale:
+            # If the tick itself refreshed the active entry cleanly (429 cleared),
+            # drop the standing hold counter right away rather than waiting a tick.
+            _post_num, post_entry = self._active_entry_for_guard(engine)
+            if post_entry is not None and not _entry_is_429_blind(post_entry, wall_now):
+                with self._lock:
+                    self._active_stale_held_count = 0
+                    self._active_stale_hold_logged_key = None
 
         delay = self._tick_delay(engine, outcome)
         with self._lock:
@@ -6484,12 +6681,198 @@ class SwapAccountSource:
     """Maximum wall-clock hold for an over-threshold busy turn before releasing
     for proactive switch while ample Fable runway still remains."""
 
+    def _active_entry_for_guard(self, engine: Any) -> tuple[str | None, Any | None]:
+        """Return ``(active_slot_str, UsageEntry)`` from the engine's store (zero network),
+        falling back to the cached snapshot when the switcher lacks store access."""
+        switcher = getattr(engine, "switcher", None)
+        cur_fn = getattr(switcher, "current_account_number", None)
+        entries_fn = getattr(switcher, "usage_entries_by_account", None)
+        if callable(cur_fn) and callable(entries_fn):
+            try:
+                current_raw = cur_fn()
+                current = str(current_raw) if current_raw is not None else None
+                if current is None:
+                    return None, None
+                entries = entries_fn(fetch=set())
+                if isinstance(entries, Mapping):
+                    return current, entries.get(current)
+            except Exception:
+                pass
+        with self._lock:
+            snap = getattr(self, "_snapshot", None)
+        if snap is None:
+            return None, None
+        active_num = getattr(snap, "active_number", None)
+        if active_num is None:
+            return None, None
+        active_str = str(active_num)
+        for acc in getattr(snap, "accounts", ()) or ():
+            if str(getattr(acc, "number", "")) == active_str:
+                return active_str, getattr(acc, "usage", None)
+        return active_str, None
+
+    def _unprotected_live_followers(self, settings_map: Mapping[str, Any]) -> int:
+        """Count live interactive default-profile followers NOT protected by
+        ``follower_dialog_off`` (moving the default login would prompt them)."""
+        dialog_off = settings_map.get("account_dialog_off", False) is True
+        records = self._fresh_registry_records()
+        if count_live_followers(records) > 0:
+            env_reader = self._follower_env_reader() if dialog_off else None
+            return count_asking_followers(
+                records,
+                account_dialog_off=dialog_off,
+                env_value=env_reader,
+            )
+        from . import fleet
+
+        with self._lock:
+            sessions = tuple(getattr(self, "_fleet_sessions", ()) or ())
+        if not sessions:
+            return 0
+        interactive = [row for row in sessions if fleet.is_interactive_follower(row)]
+        if not interactive:
+            return 0
+        if not dialog_off:
+            return len(interactive)
+        env_reader = self._follower_env_reader()
+        unprotected = 0
+        for row in interactive:
+            rec = {
+                "pid": getattr(row, "pid", None),
+                "version": getattr(row, "version", None),
+            }
+            if not follower_dialog_off(rec, env_reader):
+                unprotected += 1
+        return unprotected
+
+    def _evaluate_active_stale_follower_guard(
+        self,
+        engine: Any,
+        *,
+        policy: Any,
+        effective_models: Collection[str],
+        excluded_scoped: Collection[str],
+        wall_now: float,
+        backend: Any | None,
+        bypass_once: bool,
+    ) -> tuple[bool, bool]:
+        """Decide whether to hold an ``active-stale`` (usage-API 429) failover to
+        protect live unprotected default-profile followers.
+
+        Returns ``(hold_active_stale, bypass_active_stale_429)``.
+        """
+        settings_map = _as_mapping(getattr(self, "_settings_obj", None)) or {}
+        active_num, active_entry = self._active_entry_for_guard(engine)
+
+        five_line = _float_or(getattr(policy, "threshold", None), 90.0)
+        switcher = getattr(engine, "switcher", None)
+        policies_fn = getattr(switcher, "account_policies", None)
+        if active_num is not None and callable(policies_fn):
+            try:
+                pol_map = policies_fn()
+                acct_pol = pol_map.get(active_num) if isinstance(pol_map, Mapping) else None
+                acct_thr = getattr(acct_pol, "threshold", None)
+                if isinstance(acct_thr, (int, float)) and not isinstance(acct_thr, bool):
+                    five_line = float(acct_thr)
+            except Exception:
+                pass
+        raw_weekly = getattr(policy, "weekly_threshold", None)
+        weekly_line = (
+            float(raw_weekly)
+            if isinstance(raw_weekly, (int, float)) and not isinstance(raw_weekly, bool)
+            else five_line
+        )
+
+        is_blind_429 = _entry_is_429_blind(active_entry, wall_now) and not _entry_over_switch_line(
+            active_entry,
+            five_line=five_line,
+            weekly_line=weekly_line,
+            models=effective_models,
+            exclude_scoped=excluded_scoped,
+            now=wall_now,
+            backend=backend,
+        )
+
+        # When this account's reading first went 429-blind below its line: kept
+        # while the same account stays so (a limit-hit bypass tick included),
+        # forgotten when it recovers, crosses its line, or another account is active.
+        episode_key = active_num or "*"
+        with self._lock:
+            since_rec = getattr(self, "_active_stale_blind_since", None)
+            if not is_blind_429:
+                since_rec = None
+                self._active_stale_cap_logged_key = None
+            elif since_rec is None or since_rec[0] != episode_key:
+                since_rec = (episode_key, float(wall_now))
+                self._active_stale_cap_logged_key = None
+            self._active_stale_blind_since = since_rec
+
+        if not is_blind_429:
+            with self._lock:
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
+            return False, False
+
+        if bypass_once:
+            with self._lock:
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
+            return False, True
+
+        if not bool(settings_map.get("active_stale_hold_under_followers", True)):
+            with self._lock:
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
+            return False, False
+
+        unprotected = self._unprotected_live_followers(settings_map)
+        if unprotected <= 0:
+            with self._lock:
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
+            return False, False
+
+        slot_int = _safe_int(active_num, default=-1)
+        with self._lock:
+            alias = self._alias_by_slot.get(slot_int) if slot_int >= 0 else None
+        if alias and "@" in alias:
+            alias = None  # an address never reaches the log: the slot stands in
+        label = alias or (f"#{active_num}" if active_num else "active")
+
+        held_s = float(wall_now) - since_rec[1] if since_rec is not None else 0.0
+        if held_s >= _ACTIVE_STALE_HOLD_MAX_S:
+            with self._lock:
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
+                cap_logged = getattr(self, "_active_stale_cap_logged_key", None) == episode_key
+                self._active_stale_cap_logged_key = episode_key
+            if not cap_logged:
+                getattr(self, "_log", LOGGER).info(
+                    "accounts: active-stale hold on %s ended after %d min (cap); normal failover resumes",
+                    label,
+                    int(held_s // 60),
+                )
+            return False, False
+
+        with self._lock:
+            prev_key = getattr(self, "_active_stale_hold_logged_key", None)
+            self._active_stale_held_count = unprotected
+            self._active_stale_hold_logged_key = active_num or "*"
+        if prev_key != (active_num or "*"):
+            getattr(self, "_log", LOGGER).info(
+                "accounts: holding active-stale switch on %s (usage-API 429) to protect %d live follower(s); local limit-hit wakeup remains armed",
+                label,
+                unprotected,
+            )
+        return True, False
+
     def _thinking_guard_policy(
         self,
         engine: Any,
         orig_policy: Any,
         *,
         exclude_scoped: Collection[str] = (),
+        bypass_guard_once: bool | None = None,
     ) -> Any | None:
         """Return a temporary ``AutoSwitchSettings`` override when Preserved-Thinking Guard is active.
 
@@ -6522,7 +6905,8 @@ class SwapAccountSource:
             with self._lock:
                 self._handoff_armed = False
                 self._guard_hold_started_at = 0.0
-                self._bypass_guard_once = False
+                if bypass_guard_once is None:
+                    self._bypass_guard_once = False
             return None
 
         try:
@@ -6536,8 +6920,11 @@ class SwapAccountSource:
             with self._lock:
                 sentinels = dict(getattr(self, "_sentinels", None) or {})
                 hold_started = float(getattr(self, "_guard_hold_started_at", 0.0) or 0.0)
-                bypass_once = bool(getattr(self, "_bypass_guard_once", False))
-                self._bypass_guard_once = False
+                if bypass_guard_once is None:
+                    bypass_once = bool(getattr(self, "_bypass_guard_once", False))
+                    self._bypass_guard_once = False
+                else:
+                    bypass_once = bool(bypass_guard_once)
 
             active = next((r for r in rows_cache if r.is_active), None)
             armed = False
@@ -6832,6 +7219,10 @@ class SwapAccountSource:
             self._handoff_armed = False
             self._guard_hold_started_at = 0.0
             self._bypass_guard_once = False
+            self._active_stale_held_count = 0
+            self._active_stale_hold_logged_key = None
+            self._active_stale_blind_since = None
+            self._active_stale_cap_logged_key = None
             self._scoped_fallback_excluded = ()
             prev_pub = getattr(self, "_armed_published", None)
             if isinstance(prev_pub, Mapping) and (
@@ -7029,6 +7420,8 @@ class SwapAccountSource:
                 self._guard_hold_started_at = 0.0
                 self._handoff_armed = False
                 self._bypass_guard_once = False
+                self._active_stale_held_count = 0
+                self._active_stale_hold_logged_key = None
             self._note_switch_wall()
             self._refresh_after_switch()
         return alias

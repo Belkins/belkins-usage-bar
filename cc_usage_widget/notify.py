@@ -1312,6 +1312,75 @@ def _latched_session_conditions(snapshot: Any) -> dict[str, Event]:
     return out
 
 
+def _asking_session_conditions(snapshot: Any) -> dict[str, Event]:
+    """Per-session ``asking:<pid>:<session_id>`` standing conditions (SPEC-CAPACITY 17.8)."""
+    out: dict[str, Event] = {}
+    sessions = getattr(snapshot, "sessions", ()) or ()
+    if not sessions:
+        return out
+    settings = getattr(snapshot, "settings", None)
+    if not isinstance(settings, Mapping):
+        settings = SETTINGS_DEFAULTS
+    if not bool(settings.get("notify_session_asking", SETTINGS_DEFAULTS["notify_session_asking"])):
+        return out
+    for sess in sessions:
+        if not bool(getattr(sess, "awaiting_account_choice", False)):
+            continue
+        try:
+            pid = int(getattr(sess, "pid", 0) or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        sid = str(getattr(sess, "session_id", "") or "").strip()
+        dir_name = _session_dir_name(getattr(sess, "cwd", ""))
+        key = f"asking:{pid}:{sid}"
+        out[key] = Event(
+            key=key,
+            kind="asking",
+            severity=SEVERITY_WARN,
+            scope=SCOPE_FLEET,
+            title=f"{APP_TITLE} · session asks for an account",
+            subtitle=dir_name,
+            message=f"Session {dir_name} is waiting for you to pick an account — answer it in that session",
+        )
+    return out
+
+
+def _thinking_dropped_conditions(snapshot: Any) -> dict[str, Event]:
+    """Per-session ``thinking-dropped:<pid>:<session_id>`` standing conditions (SPEC-CAPACITY 17.8)."""
+    out: dict[str, Event] = {}
+    sessions = getattr(snapshot, "sessions", ()) or ()
+    if not sessions:
+        return out
+    settings = getattr(snapshot, "settings", None)
+    if not isinstance(settings, Mapping):
+        settings = SETTINGS_DEFAULTS
+    if not bool(settings.get("notify_thinking_dropped", SETTINGS_DEFAULTS["notify_thinking_dropped"])):
+        return out
+    for sess in sessions:
+        if not bool(getattr(sess, "thinking_dropped", False)):
+            continue
+        try:
+            pid = int(getattr(sess, "pid", 0) or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        sid = str(getattr(sess, "session_id", "") or "").strip()
+        dir_name = _session_dir_name(getattr(sess, "cwd", ""))
+        key = f"thinking-dropped:{pid}:{sid}"
+        out[key] = Event(
+            key=key,
+            kind="thinking-dropped",
+            severity=SEVERITY_WARN,
+            scope=SCOPE_FLEET,
+            title=f"{APP_TITLE} · session lost its thinking",
+            subtitle=dir_name,
+            message=(
+                f"Session {dir_name} cannot use its thinking from another organization "
+                "and goes on without it"
+            ),
+        )
+    return out
+
+
 def _session_notice_conditions(snapshot: Any) -> dict[str, Event]:
     """Two notices about a live session (SPEC-CAPACITY 17.8), each behind its own
     setting (``notify_session_asking``, ``notify_thinking_dropped``; the
@@ -1329,53 +1398,73 @@ def _session_notice_conditions(snapshot: Any) -> dict[str, Event]:
     again. An ask answered and asked again between two passes is one notice: the
     person was at that session. Named the way the latched-session notice names a session: the folder's
     own name, never its path; no branch, command or id reaches the words."""
-    out: dict[str, Event] = {}
-    sessions = getattr(snapshot, "sessions", ()) or ()
-    if not sessions:
-        return out
-    settings = getattr(snapshot, "settings", None)
-    if not isinstance(settings, Mapping):
-        settings = SETTINGS_DEFAULTS
-    asking_on = bool(settings.get("notify_session_asking", SETTINGS_DEFAULTS["notify_session_asking"]))
-    thinking_on = bool(settings.get("notify_thinking_dropped", SETTINGS_DEFAULTS["notify_thinking_dropped"]))
-    if not asking_on and not thinking_on:
-        return out
-    for sess in sessions:
-        asking = asking_on and bool(getattr(sess, "awaiting_account_choice", False))
-        dropped = thinking_on and bool(getattr(sess, "thinking_dropped", False))
-        if not asking and not dropped:
+    out = _asking_session_conditions(snapshot)
+    out.update(_thinking_dropped_conditions(snapshot))
+    return out
+
+
+def _format_coalesced_dirs(events: Sequence[Event]) -> str:
+    """Format up to two unique folder basenames plus a ``+N`` overflow counter."""
+    unique_names: list[str] = []
+    for ev in events:
+        name = (ev.subtitle or "").strip() or "session"
+        if name not in unique_names:
+            unique_names.append(name)
+    head = unique_names[:2]
+    extra = len(events) - len(head)
+    return ", ".join(head) + (f" +{extra}" if extra > 0 else "")
+
+
+def _coalesce_session_events(events: Sequence[Event]) -> list[Event]:
+    """Collapse ``>= 2`` simultaneous ``asking`` or ``thinking-dropped`` events
+    into one calm summary banner per kind while leaving single-session events
+    byte-for-byte unchanged."""
+    asking = [ev for ev in events if ev.kind == "asking"]
+    dropped = [ev for ev in events if ev.kind == "thinking-dropped"]
+    coalesce_asking = len(asking) >= 2
+    coalesce_dropped = len(dropped) >= 2
+    if not coalesce_asking and not coalesce_dropped:
+        return list(events)
+
+    out: list[Event] = []
+    emitted_asking = False
+    emitted_dropped = False
+    for ev in events:
+        if ev.kind == "asking" and coalesce_asking:
+            if not emitted_asking:
+                emitted_asking = True
+                shown = _format_coalesced_dirs(asking)
+                count = len(asking)
+                out.append(
+                    Event(
+                        key="asking:coalesced",
+                        kind="asking",
+                        severity=SEVERITY_WARN,
+                        scope=SCOPE_FLEET,
+                        title=f"{APP_TITLE} · sessions ask for an account",
+                        subtitle=f"{count} sessions ({shown})",
+                        message=f"{count} Claude sessions waiting for account choice ({shown})",
+                    )
+                )
             continue
-        try:
-            pid = int(getattr(sess, "pid", 0) or 0)
-        except (TypeError, ValueError):
-            pid = 0
-        sid = str(getattr(sess, "session_id", "") or "").strip()
-        dir_name = _session_dir_name(getattr(sess, "cwd", ""))
-        if asking:
-            key = f"asking:{pid}:{sid}"
-            out[key] = Event(
-                key=key,
-                kind="asking",
-                severity=SEVERITY_WARN,
-                scope=SCOPE_FLEET,
-                title=f"{APP_TITLE} · session asks for an account",
-                subtitle=dir_name,
-                message=f"Session {dir_name} is waiting for you to pick an account — answer it in that session",
-            )
-        if dropped:
-            key = f"thinking-dropped:{pid}:{sid}"
-            out[key] = Event(
-                key=key,
-                kind="thinking-dropped",
-                severity=SEVERITY_WARN,
-                scope=SCOPE_FLEET,
-                title=f"{APP_TITLE} · session lost its thinking",
-                subtitle=dir_name,
-                message=(
-                    f"Session {dir_name} cannot use its thinking from another organization "
-                    "and goes on without it"
-                ),
-            )
+        if ev.kind == "thinking-dropped" and coalesce_dropped:
+            if not emitted_dropped:
+                emitted_dropped = True
+                shown = _format_coalesced_dirs(dropped)
+                count = len(dropped)
+                out.append(
+                    Event(
+                        key="thinking-dropped:coalesced",
+                        kind="thinking-dropped",
+                        severity=SEVERITY_WARN,
+                        scope=SCOPE_FLEET,
+                        title=f"{APP_TITLE} · sessions lost their thinking",
+                        subtitle=f"{count} sessions ({shown})",
+                        message=f"{count} Claude sessions lost preserved thinking ({shown})",
+                    )
+                )
+            continue
+        out.append(ev)
     return out
 
 
@@ -1773,6 +1862,35 @@ def rearms(key: str) -> bool:
     return key.startswith(f"attention:{VENDOR_CODEX}:") and key.endswith(f":{SEVERITY_WARN}")
 
 
+def _detect_raw(
+    previous: Any,
+    current: Any,
+    *,
+    threshold: float | None = None,
+    now: float | None = None,
+    unpriced_min_tokens: int | None = None,
+    reset_imminent_alert_enabled: bool | None = None,
+) -> list[Event]:
+    """Uncoalesced transition events keyed individually for ledger tracking."""
+    limit = _threshold_of({"notification_threshold_pct": threshold} if threshold is not None else None)
+    floor = _unpriced_floor_of(
+        {"unpriced_alert_min_tokens": unpriced_min_tokens} if unpriced_min_tokens is not None else None
+    )
+    events = _pct_events(previous, current, threshold=limit)
+    options = {
+        "now": now,
+        "threshold": limit,
+        "unpriced_min_tokens": floor,
+        "reset_imminent_alert_enabled": reset_imminent_alert_enabled,
+    }
+    before = _standing_conditions(previous, **options)
+    standing = _standing_conditions(current, **options)
+    for key in sorted(standing):
+        if key not in before:
+            events.append(standing[key])
+    return events
+
+
 def detect(
     previous: Any,
     current: Any,
@@ -1801,26 +1919,20 @@ def detect(
 
     Returns:
         Events in a stable order: percentage transitions first, then standing
-        conditions sorted by key, so two runs over the same pair of snapshots
-        produce the same list.
+        conditions sorted by key (with ``>= 2`` simultaneous ``asking`` or
+        ``thinking-dropped`` session notices coalesced into one calm summary),
+        so two runs over the same pair of snapshots produce the same list.
     """
-    limit = _threshold_of({"notification_threshold_pct": threshold} if threshold is not None else None)
-    floor = _unpriced_floor_of(
-        {"unpriced_alert_min_tokens": unpriced_min_tokens} if unpriced_min_tokens is not None else None
+    return _coalesce_session_events(
+        _detect_raw(
+            previous,
+            current,
+            threshold=threshold,
+            now=now,
+            unpriced_min_tokens=unpriced_min_tokens,
+            reset_imminent_alert_enabled=reset_imminent_alert_enabled,
+        )
     )
-    events = _pct_events(previous, current, threshold=limit)
-    options = {
-        "now": now,
-        "threshold": limit,
-        "unpriced_min_tokens": floor,
-        "reset_imminent_alert_enabled": reset_imminent_alert_enabled,
-    }
-    before = _standing_conditions(previous, **options)
-    standing = _standing_conditions(current, **options)
-    for key in sorted(standing):
-        if key not in before:
-            events.append(standing[key])
-    return events
 
 
 def retained_keys(
@@ -2482,13 +2594,20 @@ class Notifier:
             )
         )
         now = float(self._clock())
-        events = self.observe(previous, current, now=now)
-        fresh = [event for event in events if not self._ledger.suppressed(event.key)]
+        raw_events = _detect_raw(
+            previous,
+            current,
+            threshold=threshold,
+            now=now,
+            unpriced_min_tokens=floor,
+            reset_imminent_alert_enabled=reset_imminent,
+        )
+        fresh_raw = [event for event in raw_events if not self._ledger.suppressed(event.key)]
         # Per-kind re-arm (CX-6): a standing Codex warn that has been held for
         # ATTENTION_REARM_SECONDS is sent again. `detect` cannot see it - the
         # condition was already true of `previous` - so it is read from the
         # standing set directly, and committing it below restamps its age.
-        sent = {event.key for event in fresh}
+        sent = {event.key for event in fresh_raw}
         standing = _standing_conditions(
             current,
             now=now,
@@ -2501,12 +2620,12 @@ class Notifier:
                 continue
             age = self._ledger.age(key, now)
             if age is not None and age >= ATTENTION_REARM_SECONDS:
-                fresh.append(standing[key])
-        # Reconcile on every publish, fired or not: releasing a key whose
-        # condition just went false is what lets the same account notify again
-        # the next time it walls, and that release happens on a quiet tick.
+                fresh_raw.append(standing[key])
+        # Reconcile on every publish, fired or not: commit individual session keys
+        # even when dispatched as one coalesced banner so partial resolution or a
+        # restart never re-notifies sessions already announced in the batch.
         self._ledger.commit(
-            fresh,
+            fresh_raw,
             retained_keys(
                 current,
                 threshold=threshold,
@@ -2517,8 +2636,9 @@ class Notifier:
             observed_scopes(current),
             now=now,
         )
-        if not fresh:
+        if not fresh_raw:
             return []
+        fresh = _coalesce_session_events(fresh_raw)
         telegram_on = bool(
             settings.get(
                 "telegram_notifications_enabled",

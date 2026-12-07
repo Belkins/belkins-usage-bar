@@ -100,6 +100,7 @@ _LAST_CFG_NOTE: str = ""
 _LAST_AGY_NOTE: str = ""
 _LIVE_SETTINGS: dict[str, Any] = {}
 _LIVE_AUTOSWITCH: bool = True
+_LIVE_CODEX_AUTOSWITCH: bool = False
 _LIVE_AUTOSWITCH_THRESHOLD: float = 85.0
 _LIVE_AUTOSWITCH_STRATEGY: str = "best"
 _HUB_VIEWS: tuple[str, ...] = ("luxury", "detailed", "bento", "cleanmymac")
@@ -133,6 +134,18 @@ def _toggle_autoswitch_ui(actions: ThemeActions) -> None:
     _LAST_CFG_NOTE = f"Auto-Switch: {'ON ✓' if _LIVE_AUTOSWITCH else 'OFF'}"
     if callable(actions.toggle_autoswitch):
         actions.toggle_autoswitch()
+
+
+def _toggle_codex_autoswitch_ui(actions: ThemeActions) -> None:
+    global _LIVE_CODEX_AUTOSWITCH, _LAST_CFG_NOTE
+    _LIVE_CODEX_AUTOSWITCH = not _LIVE_CODEX_AUTOSWITCH
+    _LIVE_SETTINGS["codex_autoswitch_enabled"] = _LIVE_CODEX_AUTOSWITCH
+    _LAST_CFG_NOTE = f"Codex Auto: {'ON ✓' if _LIVE_CODEX_AUTOSWITCH else 'OFF'}"
+    toggle_fn = getattr(actions, "toggle_codex_autoswitch", None)
+    if callable(toggle_fn):
+        toggle_fn()
+    elif callable(actions.set_setting):
+        actions.set_setting("codex_autoswitch_enabled", _LIVE_CODEX_AUTOSWITCH)
 
 
 def get_active_tab() -> str:
@@ -1876,6 +1889,29 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
             )
             if fable_pct is not None:
                 meta_override.append(f"Fable {format_pct(fable_pct)}")
+        raw_held = getattr(snap, "active_stale_held_followers", 0)
+        held_followers = (
+            raw_held
+            if (isinstance(raw_held, int) and not isinstance(raw_held, bool) and raw_held > 0)
+            else 0
+        )
+        stale_hold_caption = (
+            f"Usage API 429 — holding switch for {held_followers} "
+            f"{'follower' if held_followers == 1 else 'followers'}"
+            if held_followers > 0
+            else ""
+        )
+        hero_tip = _claude_tip(
+            A,
+            active,
+            now,
+            note,
+            accounts,
+            fable_eta_min=fable_eta,
+            fable_rate_ppm=fable_rate,
+        )
+        if stale_hold_caption:
+            hero_tip = f"{hero_tip}\n{stale_hold_caption}"
         hero = {
             "name": A._display_name(active),
             "slot": active.slot,
@@ -1899,18 +1935,11 @@ def _claude_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) -
             "bars": [] if note else _claude_bars(A, active, now),
             "captions": captions,
             "burn_eta_caption": burn_eta_caption,
+            "stale_hold_caption": stale_hold_caption,
             "priority": int(getattr(active, "priority", 0) or 0),
             "plan_expired": bool(getattr(active, "plan_expired", False)),
             "relogin_in": _format_relogin_in(getattr(active, "login_expires_at", None), now),
-            "tip": _claude_tip(
-                A,
-                active,
-                now,
-                note,
-                accounts,
-                fable_eta_min=fable_eta,
-                fable_rate_ppm=fable_rate,
-            ),
+            "tip": hero_tip,
             "action": None,
         }
     from .. import accounts as _accounts_mod
@@ -2110,11 +2139,15 @@ def _codex_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) ->
     right = []
     if parts:
         right.append(f"{parts.room}/{parts.total} room")
+        if _LIVE_CODEX_AUTOSWITCH:
+            right.append("AUTO")
         mark = R.reset_mark(parts.next_at, now)
         if mark:
             right.append(f"next {mark}" + (f" ({parts.next_alias})" if parts.next_alias else ""))
         if parts.resets:
             right.append(parts.resets)
+    elif _LIVE_CODEX_AUTOSWITCH:
+        right.append("AUTO")
     active = next((r for r in live if r.is_active), None)
     best_of = getattr(A, "best_codex_row", None)
     best = best_of(live) if best_of is not None else None
@@ -2199,7 +2232,14 @@ def _codex_spec(A: Any, R: Any, snap: Any, now: float, actions: ThemeActions) ->
             }
         )
 
-    header_pills: list[tuple[str, str, str, Callable[[], Any]]] = []
+    header_pills: list[tuple[Any, Any, Any, Callable[[], Any]]] = [
+        (
+            lambda: "⚡ Auto" if _LIVE_CODEX_AUTOSWITCH else "Auto OFF",
+            lambda: "good_text" if _LIVE_CODEX_AUTOSWITCH else "belkins_cmm_sub",
+            lambda: "belkins_good_pill" if _LIVE_CODEX_AUTOSWITCH else "belkins_plan_pill",
+            lambda: _toggle_codex_autoswitch_ui(actions),
+        ),
+    ]
     best_alias = A._quota_alias(best) if (best is not None and not best.is_active) else ""
     if best_alias and callable(actions.switch_codex):
         header_pills.append(
@@ -2447,7 +2487,7 @@ def _hero(hero: dict[str, Any], *, compact: bool = False) -> Callable[[Any, floa
             "label",
             nx,
             b1,
-            maxw=max(48.0, (name_max - act_w) * (0.72 if plan_raw else 1.0)),
+            maxw=max(48.0, name_max - act_w),
         )
         cur_x = nx + nw
         if nw + act_w <= name_max + 4.0:
@@ -2602,6 +2642,14 @@ def _hero(hero: dict[str, Any], *, compact: bool = False) -> Callable[[Any, floa
             rb = ink + 13.5
             text(pen, f"⏱ {relogin_in}", "caption_med", "warn_text", px0 + 2.0, rb, maxw=px1 - px0 - 4.0)
             ink = rb + 3.0
+
+        stale_hold = str(hero.get("stale_hold_caption") or "").strip()
+        if stale_hold and not compact:
+            sy = ink + 6.0
+            pen.rrect(px0, sy, px1 - px0, 20.0, 6.0, "belkins_plan_pill")
+            symbol(pen, "shield.lefthalf.filled", px0 + 6.5, sy + 10.0, 9.0, "belkins_cmm_aqua", "semibold")
+            text(pen, stale_hold, "caption", "belkins_cmm_sub", px0 + 19.0, sy + 13.5, maxw=px1 - px0 - 24.0)
+            ink = sy + 20.0
 
         return ink + 11.5
 
@@ -3307,6 +3355,97 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
     unpin_fn = getattr(actions, "unpin_session_dir", None) if actions is not None else None
     switch_to_fn = getattr(actions, "switch_to", None) if actions is not None else None
 
+    shifted_sess = sum(1 for s in sessions if not getattr(s, "pinned", False) and _is_shifted(s))
+    asking_sess = sum(1 for s in sessions if getattr(s, "awaiting_account_choice", False))
+    thinking_sess = sum(1 for s in sessions if getattr(s, "thinking_dropped", False))
+    affected_sess = sum(
+        1
+        for s in sessions
+        if getattr(s, "awaiting_account_choice", False)
+        or getattr(s, "thinking_dropped", False)
+        or (not getattr(s, "pinned", False) and _is_shifted(s))
+    )
+    calm_alerts = affected_sess >= 3
+    can_calm_restore = False
+    unanimous_owner: int | None = None
+    if calm_alerts:
+        owners_list = list(summary.get("owners") or ())
+        unanimous_owner = owners_list[0][0] if len(owners_list) == 1 else None
+        can_calm_restore = bool(
+            unanimous_owner is not None
+            and _restore_allowed(unanimous_owner, sessions, getattr(snapshot, "fleet_notes", ()))
+            and callable(switch_to_fn)
+        )
+        if can_calm_restore:
+            from .. import accounts as _acc_mod
+
+            own_r = next((a for a in (snapshot.accounts or ()) if a.slot == unanimous_owner), None)
+            fg_on = bool(snapshot.settings.get("belkins_fable_guard", True))
+            if (
+                own_r is not None
+                and fg_on
+                and _acc_mod.fleet_has_fable_accounts(snapshot.accounts or ())
+                and _acc_mod.row_lacks_fable_quota(own_r)
+            ):
+                can_calm_restore = False
+
+        c_parts: list[str] = []
+        if shifted_sess:
+            c_parts.append(f"{shifted_sess} shifted")
+        if asking_sess:
+            c_parts.append(f"{asking_sess} asking")
+        if thinking_sess:
+            c_parts.append(f"{thinking_sess} thinking")
+        counts_str = " · ".join(c_parts)
+        hint_str = (
+            f"click Restore #{unanimous_owner} or run bswap setup"
+            if can_calm_restore
+            else "run bswap setup to isolate sessions"
+        )
+        banner_pill_lbl = f"Restore #{unanimous_owner}" if can_calm_restore else "bswap setup"
+        banner_pill_bg = "belkins_plan_pill"
+
+        def draw_calm_banner(
+            pen: Any,
+            y0: float,
+            cnts: str = counts_str,
+            hint: str = hint_str,
+            plbl: str = banner_pill_lbl,
+            pbg: str = banner_pill_bg,
+        ) -> float:
+            pen.rrect(X0, y0 + 4.0, 2.5, 25.0, 1.25, "belkins_warn_fill")
+            b1 = y0 + 15.0
+            b2 = y0 + 27.5
+            pw = _pill_w(pen, plbl)
+            pen.pill(plbl, X1 - pw, b1 - 0.5, F["tag"][0], role="belkins_cmm_aqua", bg=pbg, weight="semibold")
+            left_x = X0 + 8.5
+            avail_top = max(60.0, (X1 - pw - 6.0) - left_x)
+            text(pen, cnts, "caption_med", "warn_text", left_x, b1, maxw=avail_top)
+            text(pen, hint, "caption", "belkins_cmm_sub", left_x, b2, maxw=max(60.0, X1 - left_x))
+            return y0 + 34.0
+
+        def _calm_banner_act(
+            do_restore: bool = can_calm_restore,
+            target_s: int | None = unanimous_owner,
+        ) -> None:
+            global _LAST_CFG_NOTE
+            if do_restore and target_s is not None and callable(switch_to_fn):
+                switch_to_fn(int(target_s))
+            else:
+                _copy_text("bswap setup", actions)
+                _LAST_CFG_NOTE = "Copied `bswap setup` ✓"
+
+        banner_tip = f"{counts_str} — {hint_str}"
+        card.add(
+            draw_calm_banner,
+            key="belkins-claude-sessions-calm-banner",
+            ax=_ax(banner_tip),
+            tooltip=banner_tip,
+            action=_calm_banner_act,
+            keep_open=not can_calm_restore,
+            **ROW_HL,
+        )
+
     for idx, (short_dir, items) in enumerate(by_dir.items()):
         full_cwd = items[0][0] or short_dir
         has_abs_cwd = full_cwd.startswith("/")
@@ -3355,19 +3494,34 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
         restore_ok = _restore_allowed(owner_slot, sessions, getattr(snapshot, "fleet_notes", ()))
         sess_block_ref: list[Block] = []
 
-        # One status badge per row (priority order in the docstring).
+        # One status badge per row (priority order in the docstring; muted when calm_alerts is active).
         if any_latched:
             status_badge: tuple[str, str, str] | None = ("\u26a1 LATCHED", "belkins_flame_text", "belkins_flame_pill")
             dot_role = "belkins_cmm_coral"
         elif any_asking:
-            status_badge = ("ASKING", "warn_text", "belkins_warn_pill")
-            dot_role = "belkins_warn_fill"
+            if calm_alerts:
+                lbl_c = f"asking · #{owner_slot}" if owner_slot is not None else "asking"
+                status_badge = (lbl_c, "belkins_cmm_sub", "belkins_plan_pill")
+                dot_role = "belkins_warn_fill"
+            else:
+                status_badge = ("ASKING", "warn_text", "belkins_warn_pill")
+                dot_role = "belkins_warn_fill"
         elif any_thinking:
-            status_badge = ("THINKING", "crit_text", "belkins_crit_pill")
-            dot_role = "belkins_cmm_coral"
+            if calm_alerts:
+                lbl_c = f"thinking · #{owner_slot}" if owner_slot is not None else "thinking"
+                status_badge = (lbl_c, "belkins_cmm_sub", "belkins_plan_pill")
+                dot_role = "belkins_warn_fill"
+            else:
+                status_badge = ("THINKING", "crit_text", "belkins_crit_pill")
+                dot_role = "belkins_cmm_coral"
         elif any_shifted:
-            status_badge = ("\u26a0 ORG SHIFTED", "crit_text", "belkins_crit_pill")
-            dot_role = "belkins_cmm_coral"
+            if calm_alerts:
+                lbl_c = f"shifted · #{owner_slot}" if owner_slot is not None else "shifted"
+                status_badge = (lbl_c, "belkins_cmm_sub", "belkins_plan_pill")
+                dot_role = "belkins_warn_fill"
+            else:
+                status_badge = ("\u26a0 ORG SHIFTED", "crit_text", "belkins_crit_pill")
+                dot_role = "belkins_cmm_coral"
         elif any_pinned:
             status_badge = (f"PINNED #{pinned_slot}" if pinned_slot is not None else "PINNED",
                             "belkins_cmm_aqua", "belkins_plan_pill")
@@ -3387,6 +3541,8 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
             abs_c: bool = has_abs_cwd,
             can_restore: bool = restore_ok,
             own_cmd: str = owner_resume_cmd,
+            is_calm: bool = calm_alerts,
+            banner_restores: bool = can_calm_restore,
         ) -> list[tuple[str, str, str]]:
             from .. import accounts as _acc_mod
 
@@ -3409,14 +3565,19 @@ def _claude_sessions_card(snapshot: Any, actions: ThemeActions | None = None) ->
                 if abs_c and callable(unpin_fn):
                     out_p.append(("Unpin", "belkins_cmm_sub", "belkins_badge_off"))
             elif (is_ask or is_think or is_shift) and own_s is not None and not own_ineligible:
-                if can_restore and callable(switch_to_fn):
-                    out_p.append(restore_pill)
-                elif is_think and abs_c and callable(pin_fn):
-                    out_p.append((f"Pin #{own_s}", "belkins_cmm_sub", "belkins_badge_off"))
-                elif own_cmd:
-                    out_p.append(resume_pill)
-                if is_shift and abs_c and callable(pin_fn):
-                    out_p.append(("\U0001f4cc", "good_text", "belkins_good_pill"))
+                if is_calm:
+                    # Summary banner owns the fleet-wide Restore #N action; keep rows calm.
+                    if not banner_restores and own_cmd:
+                        out_p.append(resume_pill)
+                else:
+                    if can_restore and callable(switch_to_fn):
+                        out_p.append(restore_pill)
+                    elif is_think and abs_c and callable(pin_fn):
+                        out_p.append((f"Pin #{own_s}", "belkins_cmm_sub", "belkins_badge_off"))
+                    elif own_cmd:
+                        out_p.append(resume_pill)
+                    if is_shift and abs_c and callable(pin_fn):
+                        out_p.append(("\U0001f4cc", "good_text", "belkins_good_pill"))
             elif not (is_ask or is_think or is_shift) and abs_c and pin_t is not None and callable(pin_fn):
                 out_p.append((f"Pin #{pin_t}", "belkins_cmm_sub", "belkins_badge_off"))
             return out_p
@@ -8771,10 +8932,12 @@ def _cfg_make_helpers(snapshot: Any, actions: ThemeActions) -> dict[str, Any]:
         _LAST_CFG_NOTE = f"Icon → {label} ✓"
 
     def _toggle_key(k: str, label: str, default: bool = True) -> None:
-        global _LAST_CFG_NOTE
+        global _LAST_CFG_NOTE, _LIVE_CODEX_AUTOSWITCH
         cur = bool(_get_s(k, default))
         new_val = not cur
         _put_s(k, new_val)
+        if k == "codex_autoswitch_enabled":
+            _LIVE_CODEX_AUTOSWITCH = new_val
         if k.startswith("title_show_"):
             _put_s("title_view", "standard")
             _put_s("title_compact", False)
@@ -8810,6 +8973,7 @@ def _add_cfg_segmented_bar(
     *,
     keep_open: bool = True,
     close_on_indices: tuple[int, ...] = (),
+    compact: bool = False,
 ) -> None:
     """Compact horizontal segmented bar with keyboard/VoiceOver cycling and safe structural close."""
     n = len(items)
@@ -8819,13 +8983,13 @@ def _add_cfg_segmented_bar(
 
     def draw_seg(pen: Any, y0: float, seg_items: list = items) -> float:
         if sec_label:
-            lbl_b = y0 + 11.0
+            lbl_b = y0 + (10.0 if compact else 11.0)
             text(pen, sec_label, "tag", "belkins_cmm_sub", X0, lbl_b)
-            bar_y = lbl_b + 3.0
+            bar_y = lbl_b + (2.5 if compact else 3.0)
         else:
-            bar_y = y0 + 1.5
-        bar_h = 22.5
-        b_txt = bar_y + 15.0
+            bar_y = y0 + (1.0 if compact else 1.5)
+        bar_h = 20.5 if compact else 22.5
+        b_txt = bar_y + (13.8 if compact else 15.0)
         for idx, (raw_lbl, sf_ic, is_on_fn, _act_fn, _tip) in enumerate(seg_items):
             lbl = str(raw_lbl() if callable(raw_lbl) else raw_lbl)
             sx = X0 + idx * (seg_w + gap_s)
@@ -8848,7 +9012,7 @@ def _add_cfg_segmented_bar(
             else:
                 fk_plain = "tag" if len(seg_items) >= 4 else "caption_med"
                 text(pen, lbl, fk_plain, txt_r, sx + seg_w / 2.0, b_txt, center=True, maxw=seg_w - 4.0)
-        return bar_y + bar_h + 2.0
+        return bar_y + bar_h + (1.5 if compact else 2.0)
 
     def _invoke_idx(idx: int, seg_items: list = items) -> None:
         if blk_ref and close_on_indices:
@@ -9206,6 +9370,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                 ("90%", None, lambda: _cur_thresh() == 90, lambda: _set_auto_thresh(90), "Auto-switch & warn at 90% quota utilization"),
                 ("95%", None, lambda: _cur_thresh() == 95, lambda: _set_auto_thresh(95), "Auto-switch & warn at 95% quota utilization"),
             ],
+            compact=True,
         )
 
         def _cur_strategy() -> str:
@@ -9229,6 +9394,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                 ("Consume", None, lambda: _cur_strategy() == "consume-first", lambda: _set_strategy("consume-first", "Consume"), "Proactively drain soonest-expiring quota windows"),
                 ("Prio", None, lambda: _cur_strategy() == "priority-consume-first", lambda: _set_strategy("priority-consume-first", "Priority"), "Prefer higher-priority accounts (bswap priority) before reset order"),
             ],
+            compact=True,
         )
 
         def _cur_agy_plan() -> str:
@@ -9245,6 +9411,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                 ("Ultra", None, lambda: _cur_agy_plan() == "ultra", lambda: _set_val("antigravity_plan", "ultra", "AGY Plan → Ultra ✓"), "Google AI Ultra plan (highest quota limits)"),
                 ("Ent", None, lambda: _cur_agy_plan() == "enterprise", lambda: _set_val("antigravity_plan", "enterprise", "AGY Plan → Ent ✓"), "Google Cloud / Antigravity Enterprise plan"),
             ],
+            compact=True,
         )
 
         def _cur_poll() -> int:
@@ -9267,6 +9434,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                 ("10m", None, lambda: _cur_poll() == 600, lambda: _set_val("codex_quota_interval_seconds", 600, "Codex Poll → 10m ✓"), "Poll live Codex quotas every 10 minutes"),
                 ("15m", None, lambda: _cur_poll() == 900, lambda: _set_val("codex_quota_interval_seconds", 900, "Codex Poll → 15m ✓"), "Poll live Codex quotas every 15 minutes"),
             ],
+            compact=True,
         )
 
         _add_cfg_segmented_bar(
@@ -9289,6 +9457,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                     "Notify once when a capped seat unlocks in <=15m or a Codex seat >=90% has usable reset credits",
                 ),
             ],
+            compact=True,
         )
 
         _add_cfg_segmented_bar(
@@ -9325,6 +9494,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                     "Enable Antigravity & Gemini Models Availability tab and background probe",
                 ),
             ],
+            compact=True,
         )
         _add_cfg_segmented_bar(
             card,
@@ -9361,6 +9531,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                 ),
             ],
             close_on_indices=(2, 3),
+            compact=True,
         )
         _add_cfg_segmented_bar(
             card,
@@ -9396,6 +9567,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                     "Enable global hotkeys (⌃⌥B Switch Best, ⌃⌥U Refresh Now)",
                 ),
             ],
+            compact=True,
         )
 
         # SPEC-CAPACITY 18.2: the Mac row, a fourth MODULES row. Capacity and the two notices of
@@ -9447,6 +9619,7 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                 ),
             ],
             close_on_indices=(3,),
+            compact=True,
         )
 
         # OWNERSHIP & ISOLATION: the three switches that decide what happens when a session's
@@ -9498,6 +9671,56 @@ def _config_card(snapshot: Any, actions: ThemeActions, subtab: str = "display") 
                     + "; it never restores thinking lost across organizations",
                 ),
             ],
+            compact=True,
+        )
+
+        # Compact 1-line setup readiness summary (fits inside Settings <= 580pt): the score of
+        # hooks.setup_readiness, carried on the snapshot, so it reads as `bswap doctor` does.
+        # Codex Auto is optional and keeps its own ON/OFF switch (CdxAuto) above.
+        rd_score = int(getattr(snapshot, "setup_readiness_score", 0) or 0)
+        rd_total = int(getattr(snapshot, "setup_readiness_total", 0) or 0)
+        all_ready_0 = rd_total > 0 and rd_score >= rd_total
+
+        def draw_setup_readiness(pen: Any, y0: float) -> float:
+            b = y0 + 13.0
+            if all_ready_0:
+                symbol(pen, "checkmark.shield.fill", X0 + 1.0, b - 3.6, 9.5, "belkins_good_fill", "semibold")
+                text(pen, "✓ All protections active", "caption_med", "good_text", X0 + 15.0, b, maxw=W_INNER - 64.0)
+                score_lbl = f"{rd_score}/{rd_total}"
+                pw = _pill_w(pen, score_lbl)
+                pen.pill(score_lbl, X1 - pw, b - 0.5, F["tag"][0], role="good_text", bg="belkins_good_pill", weight="semibold")
+                return y0 + 18.0
+            hint_lbl = "bswap setup"
+            pw = _pill_w(pen, hint_lbl)
+            pen.pill(hint_lbl, X1 - pw, b - 0.5, F["tag"][0], role="belkins_cmm_aqua", bg="belkins_plan_pill", weight="semibold")
+            x = X0 + text(pen, "Setup:", "tag", "belkins_cmm_sub", X0, b) + 5.0
+            detail = f"{rd_score}/{rd_total} recommended active" if rd_total > 0 else "not checked yet"
+            text(pen, detail, "tag", "belkins_cmm_sub", x, b, maxw=X1 - pw - 6.0 - x)
+            return y0 + 18.0
+
+        readiness_tip = (
+            f"✓ All protections active ({rd_score}/{rd_total} recommended)"
+            if all_ready_0
+            else (
+                f"Setup readiness: {rd_score}/{rd_total} recommended protections active\n"
+                if rd_total > 0
+                else "Setup readiness: not checked yet\n"
+            )
+            + "Click to copy `bswap setup`"
+        )
+
+        def _on_setup_readiness_click() -> None:
+            if not all_ready_0:
+                _copy_cli("bswap setup")
+
+        card.add(
+            draw_setup_readiness,
+            key="belkins-cfg-setup-readiness",
+            ax=_ax(readiness_tip),
+            tooltip=readiness_tip,
+            action=(None if all_ready_0 else _on_setup_readiness_click),
+            keep_open=True,
+            **(ROW_HL if not all_ready_0 else {}),
         )
 
     card.add(_gap(5.0), key=f"belkins-cfg-foot-{sub}")
@@ -9872,7 +10095,7 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
     from .. import app as A
     from .. import render as R
 
-    global _LIVE_AUTOSWITCH, _LIVE_AUTOSWITCH_THRESHOLD, _LIVE_AUTOSWITCH_STRATEGY, _CONTAINERS_ASK, _MAC_BUILT
+    global _LIVE_AUTOSWITCH, _LIVE_CODEX_AUTOSWITCH, _LIVE_AUTOSWITCH_THRESHOLD, _LIVE_AUTOSWITCH_STRATEGY, _CONTAINERS_ASK, _MAC_BUILT
     _ensure_roles()
     # Only a Mac tab built from this snapshot may set what an opening of its Memory page asks.
     _CONTAINERS_ASK, _MAC_BUILT = None, False
@@ -9881,6 +10104,11 @@ def build(snapshot: Any, now: float, actions: ThemeActions | None = None) -> lis
     if isinstance(getattr(snapshot, "settings", None), dict):
         _LIVE_SETTINGS.update(snapshot.settings)
     _LIVE_AUTOSWITCH = bool(getattr(snapshot, "autoswitch_enabled", False))
+    _LIVE_CODEX_AUTOSWITCH = bool(
+        getattr(snapshot, "codex_autoswitch_enabled", False)
+        or _LIVE_SETTINGS.get("codex_autoswitch_enabled", False)
+    )
+    _LIVE_SETTINGS["codex_autoswitch_enabled"] = _LIVE_CODEX_AUTOSWITCH
     raw_thr = getattr(snapshot, "autoswitch_threshold", None)
     _LIVE_AUTOSWITCH_THRESHOLD = float(
         raw_thr if raw_thr is not None else (_LIVE_SETTINGS.get("notification_threshold_pct", 85.0) or 85.0)

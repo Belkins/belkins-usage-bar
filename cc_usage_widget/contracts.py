@@ -759,7 +759,7 @@ group/world-readable files are refused). Never stored in ``settings.json``."""
 APP_BRAND: Final[str] = "Belkins Usage Panel"
 """Canonical user-facing product name across CLI, menu-bar UI, and notifications."""
 
-WIDGET_VERSION: Final[str] = "1.6.3"
+WIDGET_VERSION: Final[str] = "1.7.0"
 """Canonical semantic version of this Belkins Usage Panel build."""
 
 APP_REPO: Final[str] = "Belkins/belkins-usage-bar"
@@ -2996,6 +2996,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "belkins_slim_hero": True,
     # --- session ownership (Claude Code 2.1.333+ account prompt) ----------
     "account_dialog_off": False,
+    "active_stale_hold_under_followers": True,
     "compaction_early_window_pct": 10.0,
     # Two notices under ``notifications_enabled`` (SPEC-CAPACITY 17.8): a live
     # session waits for an account pick; a live session lost its thinking.
@@ -3003,6 +3004,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "notify_thinking_dropped": True,
     # --- smart fleet & ROI upgrades --------------------------------------
     "codex_autoswitch_enabled": False,
+    "codex_autoswitch_threshold_pct": 85,
     "expiring_quota_alert_enabled": True,
     "reset_imminent_alert_enabled": True,
     "telegram_commands_enabled": False,
@@ -3250,6 +3252,7 @@ SETTINGS_BOUNDS: dict[str, tuple[int | float, int | float]] = {
     "capacity_self_cap_mb": (256, 8192),
     "capacity_self_budget_mb": (32, 8192),
     "notification_threshold_pct": (50, 100),
+    "codex_autoswitch_threshold_pct": (50, 100),
     "unpriced_alert_min_tokens": (0, 1_000_000_000),
     "monthly_subscription_usd": (0, 100_000),
     "pinned_admission_max_pct": (40.0, 99.0),

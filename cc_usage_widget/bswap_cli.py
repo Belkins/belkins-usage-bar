@@ -134,6 +134,7 @@ _PROMPT_INTERACTIVE_FLAGS: frozenset[str] = frozenset(
 )
 _UPDATE_NOTICE_SKIP_COMMANDS: frozenset[str] = frozenset(
     {
+        "setup",
         "update",
         "upgrade",
         "self-update",
@@ -166,6 +167,7 @@ _ALL_KNOWN_COMMANDS: tuple[str, ...] = tuple(
             "antigravity",
             "gemini",
             "best",
+            "setup",
             "doctor",
             "diag",
             "diagnose",
@@ -947,6 +949,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             Binding("a", "open_agy", "AGY"),
             Binding("u", "open_resets", "Resets"),
             Binding("d", "open_doctor", "Doctor"),
+            Binding("S", "open_setup", "Setup", show=False),
             Binding("M", "open_capacity", "Capacity", show=False),
             Binding("p", "open_panel", "Panel", show=False),
             Binding("o", "open_dashboard", "Command Center", show=False),
@@ -1091,6 +1094,24 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
             except Exception:
                 pass
 
+            setup_label = "Guided setup & readiness…"
+            try:
+                from . import hooks as _hooks_mod
+
+                rd = _hooks_mod.setup_readiness(
+                    home=Path.home(),
+                    widget_home=_data_home(),
+                    settings=_widget_settings_store().as_dict(),
+                    shims_dir=_resolved_shims_dir(),
+                    backup_dir=_backup_dir(),
+                )
+                if rd.get("ready"):
+                    setup_label = f"Guided setup ({rd['score']}/{rd['total']} ready)…"
+                else:
+                    setup_label = f"Guided setup ({rd['score']}/{rd['total']} — {len(rd['missing'])} off)…"
+            except Exception:
+                pass
+
             return [
                 ("FLEET", "__section__:fleet"),
                 ("[s] Switch account…", "switch"),
@@ -1100,6 +1121,7 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                 ("[u] Reset Radar & credits…", "belkins-resets"),
                 ("[g] Auto-switch view", "auto"),
                 ("PANEL & TOOLS", "__section__:panel"),
+                (f"[S] {setup_label}", "belkins-setup"),
                 ("[d] Doctor & Fable Guard…", "belkins-doctor"),
                 ("[M] Capacity · this Mac…", "belkins-capacity"),
                 ("[p] Menu-bar panel control…", "belkins-panel"),
@@ -1205,6 +1227,53 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                     )
             entries.append(("ACTIONS", "__section__:agy-actions"))
             entries.append(("Force live probe (Gemini API + GCP Health)", "agy-live-probe"))
+            entries.append(_BACK)
+            return entries
+
+        def _setup_entries(self) -> MenuEntries:
+            from . import hooks as _hooks_mod
+
+            rd = _hooks_mod.setup_readiness(
+                home=Path.home(),
+                widget_home=_data_home(),
+                settings=_widget_settings_store().as_dict(),
+                shims_dir=_resolved_shims_dir(),
+                backup_dir=_backup_dir(),
+            )
+            items = rd["items"]
+            codex_gate = _hooks_mod.codex_gate_status(home=Path.home())
+            labels = (
+                ("shim", "CLI Shims (pinned claude & codex)"),
+                ("hooks", "Compaction Hooks (PreCompact / SessionStart)"),
+                ("memory_gate", "Memory Gate Hook (Agent|Task|Workflow)"),
+                ("handoff_skill", "/handoff Skill"),
+                ("strategy_weekly_first", "Auto-Switch Strategy (weekly-first)"),
+                ("fable_guard", "Fable Guard"),
+            )
+            entries: MenuEntries = [
+                (
+                    f"Setup Readiness: {rd['score']}/{rd['total']} recommended protections active",
+                    "setup-refresh",
+                ),
+            ]
+            for key, title in labels:
+                mark = "✓ ON " if items.get(key) else "✗ OFF"
+                entries.append((f"  {mark}  {title}", "setup-refresh"))
+            cdx_mark = "ON" if rd.get("optional", {}).get("codex_autoswitch") else "OFF"
+            entries.append((f"  · {cdx_mark:<12} Codex Auto-Switch (optional)", "setup-refresh"))
+            dlg_mark = "ON (opt-in)" if items.get("account_dialog_off") else "OFF (default)"
+            entries.append((f"  · {dlg_mark:<12} Account Dialog Off", "setup-refresh"))
+            cg_mark = (
+                "TRUSTED"
+                if codex_gate.get("trusted")
+                else ("UNTRUSTED" if codex_gate.get("hooks_configured") else "NOT SET")
+            )
+            entries.append((f"  · Codex Gate: {cg_mark} (read-only)", "setup-refresh"))
+            entries.append(("ACTIONS", "__section__:setup-actions"))
+            entries.append(
+                ("Apply recommended setup (`bswap setup --apply`)", "setup-run-apply")
+            )
+            entries.append(("Refresh readiness", "setup-refresh"))
             entries.append(_BACK)
             return entries
 
@@ -1416,6 +1485,11 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                 self._menu_stack.pop()
             await self._push_menu("doctor & fable guard", self._doctor_entries())
 
+        async def action_open_setup(self) -> None:
+            while len(self._menu_stack) > 1:
+                self._menu_stack.pop()
+            await self._push_menu("guided setup", self._setup_entries())
+
         async def action_open_capacity(self) -> None:
             while len(self._menu_stack) > 1:
                 self._menu_stack.pop()
@@ -1530,6 +1604,23 @@ def _build_belkins_tui_app(switcher: object, *, start: str = "dashboard", detect
                 except Exception as exc:
                     self.app.notify(f"Live probe failed: {exc}", severity="warning")
                 await self._refresh_current_menu(self._agy_entries())
+                return
+
+            if action_id == "belkins-setup":
+                await self._push_menu("guided setup", self._setup_entries())
+                return
+            if action_id == "setup-refresh":
+                await self._refresh_current_menu(self._setup_entries())
+                return
+            if action_id == "setup-run-apply":
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = _cmd_setup(["--apply", "--skip-runtime-update"])
+                self.app.notify(
+                    "Guided setup applied & woke panel" if rc == 0 else "Guided setup reported issues",
+                    severity="information" if rc == 0 else "warning",
+                )
+                await self._refresh_current_menu(self._setup_entries())
                 return
 
             if action_id == "belkins-doctor":
@@ -4027,18 +4118,31 @@ def _resume_command(
     return resume_part
 
 
+def _resolved_shims_dir() -> Path:
+    """Resolve the active CLI shims directory (honoring test overrides and ``CC_USAGE_WIDGET_HOME``)."""
+    if SHIMS_DIR != _INSTALL_DIR / "shims":
+        return SHIMS_DIR
+    if WIDGET_DIR != _INSTALL_DIR:
+        return WIDGET_DIR / "shims"
+    env_home = (os.environ.get("CC_USAGE_WIDGET_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "shims"
+    return SHIMS_DIR
+
+
 def _shim_status() -> dict[str, Any]:
-    claude_shim = SHIMS_DIR / "claude"
-    codex_shim = SHIMS_DIR / "codex"
+    shims_dir = _resolved_shims_dir()
+    claude_shim = shims_dir / "claude"
+    codex_shim = shims_dir / "codex"
     c_ok = claude_shim.is_file()
     x_ok = codex_shim.is_file()
-    in_path = str(SHIMS_DIR) in (os.environ.get("PATH") or "").split(":")
+    in_path = str(shims_dir) in (os.environ.get("PATH") or "").split(":")
     return {
         "claude_installed": c_ok,
         "codex_installed": x_ok,
         "installed": c_ok and x_ok,
         "in_path": in_path,
-        "shims_dir": SHIMS_DIR,
+        "shims_dir": shims_dir,
     }
 
 
@@ -5434,6 +5538,17 @@ def _cmd_doctor(args: list[str]) -> int:
     dialog_off_supported = _accounts_gate.account_dialog_off_supported(claude_ver)
     dialog_off_enabled = _account_dialog_off_enabled()
     hooks_info = _hooks_mod.hooks_status(widget_home=home)
+    readiness = _hooks_mod.setup_readiness(
+        home=Path.home(),
+        widget_home=home,
+        settings=_widget_settings_store().as_dict(),
+        strategy=str(policy.get("strategy") or "best"),
+        claude_version=claude_ver,
+        shims_dir=_resolved_shims_dir(),
+        backup_dir=bdir,
+        shim_installed=bool(shims["installed"]),
+        hooks_installed=bool(hooks_info["installed"]),
+    )
     codex_rows = _collect_codex_quota_rows(now=now_ts)
     codex_relogin_rows = [
         r
@@ -5748,6 +5863,7 @@ def _cmd_doctor(args: list[str]) -> int:
             },
             "update_available": bool(getattr(upd_info, "update_available", False)) if upd_info else False,
             "latest_version": getattr(upd_info, "latest_version", None) if (upd_info and getattr(upd_info, "update_available", False)) else None,
+            "setup_readiness": readiness,
             "reset_radar": _radar_to_json(doctor_radar, now_ts=now_ts) if doctor_radar is not None else None,
             "machine": _capacity_doctor_json(cap_view),
         }
@@ -5903,6 +6019,22 @@ def _cmd_doctor(args: list[str]) -> int:
     print(
         f"     Claude Code: {cc_ver_lbl}  │  CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: {sup_lbl}  │  opt-in: {opt_lbl}"
     )
+    if readiness["ready"]:
+        print(
+            f"     {GREEN}✓ Setup readiness: {readiness['score']}/{readiness['total']} recommended protections active{RESET}"
+        )
+    else:
+        n_miss = len(readiness["missing"])
+        noun = "protection" if n_miss == 1 else "protections"
+        print(
+            f"     {GOLD}Setup readiness: {readiness['score']}/{readiness['total']}{RESET} "
+            f"{DIM}(missing: {', '.join(readiness['missing'])}){RESET}"
+        )
+        print(
+            f"       {GOLD}Run 'bswap setup' to enable {n_miss} recommended {noun}{RESET}"
+        )
+    cdx_on = bool(readiness.get("optional", {}).get("codex_autoswitch"))
+    print(f"     Codex auto-switch: {GREEN + 'ON' if cdx_on else DIM + 'OFF'}{RESET} {DIM}(optional){RESET}")
     print()
 
     # Section 4: Credit Cache, Runtime & Panel LaunchAgent
@@ -7532,9 +7664,10 @@ SHIMS_DIR = WIDGET_DIR / "shims"
 def _cmd_shim(args: list[str]) -> int:
     """Manage opt-in CLI wrapper shims (`claude` & `codex`) in `<WIDGET_DIR>/shims`."""
     action = (args[0].lower() if args else "status").strip()
-    claude_shim = SHIMS_DIR / "claude"
-    codex_shim = SHIMS_DIR / "codex"
-    path_export = f'export PATH="{SHIMS_DIR}:$PATH"'
+    shims_dir = _resolved_shims_dir()
+    claude_shim = shims_dir / "claude"
+    codex_shim = shims_dir / "codex"
+    path_export = f'export PATH="{shims_dir}:$PATH"'
 
     if action in {"off", "remove", "uninstall", "disable"}:
         for p in (claude_shim, codex_shim):
@@ -7542,15 +7675,15 @@ def _cmd_shim(args: list[str]) -> int:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
-        print(f"{GREEN}✓ Removed Belkins CLI shims from {SHIMS_DIR}{RESET}")
+        print(f"{GREEN}✓ Removed Belkins CLI shims from {shims_dir}{RESET}")
         # The panel shows whether the shims are on: tell it now, as the other changing commands do.
         _notify_panel_wake(("settings",))
         return 0
 
     if action in {"on", "install", "enable"}:
-        SHIMS_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+        shims_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
         bswap_py = _preferred_panel_python(WIDGET_DIR)
-        q_shim = shlex.quote(str(SHIMS_DIR))
+        q_shim = shlex.quote(str(shims_dir))
         q_widget = shlex.quote(str(WIDGET_DIR))
         q_py = shlex.quote(str(bswap_py))
         py_resolve_lines = [
@@ -7635,7 +7768,7 @@ def _cmd_shim(args: list[str]) -> int:
         )
         for path, content in ((claude_shim, claude_body), (codex_shim, codex_body)):
             _atomic_write_text_mode(path, content, 0o755)
-        print(f"{GREEN}✓ Installed Belkins wrapper shims in {SHIMS_DIR}:{RESET}")
+        print(f"{GREEN}✓ Installed Belkins wrapper shims in {shims_dir}:{RESET}")
         print(f"  • {BOLD}claude{RESET} → auto-isolates sessions via `bswap claude` (Fable-safe, recursion-safe)")
         print(f"  • {BOLD}codex{RESET}  → routes `CODEX_HOME` to healthiest seat via `codex_accounts best`")
         print(f"\n  {GOLD}Add to ~/.zshrc to activate:{RESET}\n    {ORANGE}{path_export}{RESET}")
@@ -7657,23 +7790,43 @@ def _cmd_shim(args: list[str]) -> int:
 
 
 def _cmd_hooks(args: list[str], *, settings_path: Path | None = None) -> int:
-    """Manage opt-in Claude Code PreCompact & SessionStart hooks in ``~/.claude/settings.json``."""
+    """Manage opt-in Claude Code PreCompact, SessionStart & Memory Gate hooks in ``~/.claude/settings.json``."""
     from . import hooks
 
-    action = (args[0].strip().lower() if args else "status")
     home = _data_home()
+    with_memory_gate = False
+    positional: list[str] = []
+    for arg in args:
+        low = arg.strip().lower()
+        if low in {"-h", "--help", "help"}:
+            print(
+                f"{BOLD}Usage:{RESET} {ORANGE}bswap hooks [on|off|status] [--with-memory-gate]{RESET}\n"
+                f"  {DIM}Installs/removes pure-POSIX PreCompact & SessionStart(compact) hooks in ~/.claude/settings.json.{RESET}\n"
+                f"  {DIM}--with-memory-gate  Also install/remove the PreToolUse (Agent|Task|Workflow) memory gate hook.{RESET}\n"
+                f"  {DIM}Marks file: {hooks.marks_file_path(home)} (0600, bounded 200 lines).{RESET}"
+            )
+            return 0
+        if low == "--with-memory-gate":
+            with_memory_gate = True
+        elif low.startswith("-"):
+            print(f"{RED}Usage: bswap hooks [on|off|status] [--with-memory-gate]{RESET}", file=sys.stderr)
+            return 2
+        else:
+            positional.append(low)
 
-    if action in {"-h", "--help", "help"}:
-        print(
-            f"{BOLD}Usage:{RESET} {ORANGE}bswap hooks [on|off|status]{RESET}\n"
-            f"  {DIM}Installs/removes pure-POSIX PreCompact & SessionStart(compact) hooks in ~/.claude/settings.json.{RESET}\n"
-            f"  {DIM}Marks file: {hooks.marks_file_path(home)} (0600, bounded 200 lines).{RESET}"
-        )
-        return 0
+    if len(positional) > 1:
+        print(f"{RED}Usage: bswap hooks [on|off|status] [--with-memory-gate]{RESET}", file=sys.stderr)
+        return 2
+    action = positional[0] if positional else "status"
 
     if action in {"on", "install", "enable"}:
         try:
             st = hooks.install_hooks(settings_path=settings_path, widget_home=home)
+            mg_st = (
+                hooks.install_memory_gate(settings_path=settings_path, widget_home=home)
+                if with_memory_gate
+                else None
+            )
         except Exception as exc:
             print(f"{RED}✗ Failed to install hooks: {exc}{RESET}", file=sys.stderr)
             return 1
@@ -7681,6 +7834,11 @@ def _cmd_hooks(args: list[str], *, settings_path: Path | None = None) -> int:
         events_s = ", ".join(st["events"]) or "none"
         verb = "Installed" if st.get("changed") else "Already installed"
         print(f"{GREEN}✓ {verb} Belkins Claude Code hooks ({events_s}){RESET}")
+        if mg_st is not None:
+            mg_verb = "Installed" if mg_st.get("changed") else "Already installed"
+            print(
+                f"{GREEN}✓ {mg_verb} Belkins Memory Gate hook ({hooks.MEMORY_GATE_MATCHER}){RESET}"
+            )
         print(f"  {DIM}Settings:{RESET} {st['settings_path']}")
         if st.get("backup_path"):
             print(f"  {DIM}Backup:{RESET}   {st['backup_path']}")
@@ -7689,6 +7847,11 @@ def _cmd_hooks(args: list[str], *, settings_path: Path | None = None) -> int:
 
     if action in {"off", "remove", "uninstall", "disable"}:
         try:
+            mg_st = (
+                hooks.uninstall_memory_gate(settings_path=settings_path, widget_home=home)
+                if with_memory_gate
+                else None
+            )
             st = hooks.uninstall_hooks(settings_path=settings_path, widget_home=home)
         except Exception as exc:
             print(f"{RED}✗ Failed to remove hooks: {exc}{RESET}", file=sys.stderr)
@@ -7699,13 +7862,24 @@ def _cmd_hooks(args: list[str], *, settings_path: Path | None = None) -> int:
             print(f"{GREEN}✓ Removed Belkins Claude Code hooks{extra}{RESET}")
         else:
             print(f"{DIM}Belkins Claude Code hooks were not installed.{RESET}")
+        if mg_st is not None:
+            if mg_st.get("changed"):
+                extra_mg = (
+                    " (restored byte-identical original)"
+                    if mg_st.get("restored_exact")
+                    else ""
+                )
+                print(f"{GREEN}✓ Removed Belkins Memory Gate hook{extra_mg}{RESET}")
+            else:
+                print(f"{DIM}Belkins Memory Gate hook was not installed.{RESET}")
         return 0
 
     if action not in {"status", "show", "check"}:
-        print(f"{RED}Usage: bswap hooks [on|off|status]{RESET}", file=sys.stderr)
+        print(f"{RED}Usage: bswap hooks [on|off|status] [--with-memory-gate]{RESET}", file=sys.stderr)
         return 2
 
     st = hooks.hooks_status(settings_path=settings_path, widget_home=home)
+    mg = hooks.memory_gate_status(settings_path=settings_path, widget_home=home)
     installed = bool(st["installed"])
     events_s = ", ".join(st["events"]) if st["events"] else "none"
     print(
@@ -7715,10 +7889,772 @@ def _cmd_hooks(args: list[str], *, settings_path: Path | None = None) -> int:
     )
     if installed and st.get("older"):
         print(f"  {GOLD}Older hook text: run `bswap hooks on` to replace it with this build's.{RESET}")
+    mg_installed = bool(mg["installed"])
+    mg_missing = mg_installed and not bool(mg["script_exists"])
+    mg_state = (
+        f"{GOLD}INSTALLED (script missing){RESET}"
+        if mg_missing
+        else (f"{GREEN}INSTALLED{RESET} {DIM}({hooks.MEMORY_GATE_MATCHER}){RESET}" if mg_installed else f"{DIM}NOT INSTALLED{RESET}")
+    )
+    print(f"  {BOLD}Memory Gate:{RESET}   {mg_state}")
     print(f"  {DIM}Settings:{RESET} {st['settings_path']}")
     print(f"  {DIM}Marks:{RESET}    {st['marks_path']}")
-    print(f"  {DIM}Enable:{RESET} {ORANGE}bswap hooks on{RESET}   {DIM}│  Disable:{RESET} {ORANGE}bswap hooks off{RESET}")
+    print(
+        f"  {DIM}Enable:{RESET} {ORANGE}bswap hooks on --with-memory-gate{RESET}   "
+        f"{DIM}│  Disable:{RESET} {ORANGE}bswap hooks off --with-memory-gate{RESET}"
+    )
     return 0
+
+
+_SETUP_RECOMMENDED_CSWAP_VERSION = "1.5.0"
+_SETUP_VALID_STRATEGIES: tuple[str, ...] = (
+    "weekly-first",
+    "consume-first",
+    "best",
+    "priority-consume-first",
+)
+_SETUP_STRATEGY_ALIASES: Mapping[str, str] = {
+    "weekly": "weekly-first",
+    "week": "weekly-first",
+    "consume": "consume-first",
+    "harvest": "consume-first",
+    "priority": "priority-consume-first",
+    "prio": "priority-consume-first",
+}
+
+
+def _inspect_handoff_skill_state(skills_root: Path | None = None) -> str:
+    """Read-only status of the opt-in ``/handoff`` skill: ``missing``, ``unchanged``, ``update``, or ``custom``."""
+    import hashlib
+
+    base = skills_root or (Path.home() / ".claude" / "skills")
+    target = base / "handoff" / "SKILL.md"
+    if not target.is_symlink() and not target.exists():
+        return "missing"
+    try:
+        raw = target.read_bytes()
+        current = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "custom"
+    if current == _HANDOFF_SKILL_MD:
+        return "unchanged"
+    if (
+        not target.is_symlink()
+        and target.is_file()
+        and hashlib.sha256(raw).hexdigest() in _HANDOFF_SKILL_MD_EARLIER_SHA256
+    ):
+        return "update"
+    return "custom"
+
+
+def _read_setup_strategy(bdir: Path) -> str:
+    """Read current claude-swap ``autoswitch.strategy`` safely (default ``'best'``)."""
+    from . import accounts
+
+    reader = getattr(accounts, "read_autoswitch_strategy", None)
+    if callable(reader):
+        try:
+            sig = inspect.signature(reader)
+            accepts_bdir = "backup_dir" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            val = str((reader(backup_dir=bdir) if accepts_bdir else reader()) or "").strip().lower()
+            if val:
+                return val
+        except Exception:
+            pass
+    try:
+        raw_s, _sp, _ex, _err = _read_effective_cswap_settings(bdir)
+        if isinstance(raw_s, Mapping) and isinstance(raw_s.get("autoswitch"), Mapping):
+            val = str(raw_s["autoswitch"].get("strategy") or "").strip().lower()
+            if val:
+                return val
+    except Exception:
+        pass
+    return "best"
+
+
+def _apply_setup_strategy(bdir: Path, wanted: str) -> tuple[bool, str]:
+    """Set ``autoswitch.strategy`` via ``accounts.set_autoswitch_strategy`` with bare-Python fallback."""
+    from . import accounts
+
+    ok = False
+    err_msg = ""
+    mod_setter = getattr(accounts, "set_autoswitch_strategy", None)
+    if callable(mod_setter):
+        try:
+            sig = inspect.signature(mod_setter)
+            accepts_bdir = "backup_dir" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            res = mod_setter(wanted, backup_dir=bdir) if accepts_bdir else mod_setter(wanted)
+            if isinstance(res, tuple) and len(res) >= 2:
+                ok, err_msg = bool(res[0]), str(res[1] or "")
+            else:
+                ok = bool(res)
+        except Exception as exc:
+            ok, err_msg = False, str(exc)
+
+    if not ok:
+        # When claude-swap is not installed (e.g. bare python3 / fresh host), persist cleanly via stdlib helper.
+        # When an old claude-swap (< 1.2.0) IS installed and refused the strategy, surface the upgrade message.
+        cswap_ver = _installed_claude_swap_version()
+        if cswap_ver is None or not _is_cswap_below_120(cswap_ver):
+            if _write_strategy_to_settings(bdir, wanted):
+                return True, ""
+    return ok, err_msg
+
+
+def _collect_setup_relogin_seats(src: Any, now_ts: float) -> dict[str, list[dict[str, Any]]]:
+    """Collect Claude & Codex seats needing browser re-login (slot/alias only, zero emails/paths)."""
+    claude_need: list[dict[str, Any]] = []
+    if src is not None:
+        try:
+            sentinels = src.sentinels() if callable(getattr(src, "sentinels", None)) else {}
+            for r in src.rows():
+                if r.slot < 0 or r.vendor != VENDOR_CLAUDE or r.disabled:
+                    continue
+                note = sentinels.get(r.slot) or getattr(r, "attention_note", "") or ""
+                if note or not r.switchable:
+                    alias = _sanitize_alias(r.alias, vendor=VENDOR_CLAUDE, slot=r.slot)
+                    reason = _scrub_emails(str(note or "missing credentials"))
+                    claude_need.append(
+                        {
+                            "slot": int(r.slot),
+                            "alias": alias,
+                            "reason": reason,
+                            "hint": f"bswap login {r.slot}",
+                        }
+                    )
+        except Exception:
+            pass
+
+    codex_need: list[dict[str, Any]] = []
+    try:
+        for r in _collect_codex_quota_rows(now=now_ts):
+            note_raw = str(getattr(r, "attention_note", "") or "")
+            if getattr(r, "attention_kind", "") == "warn" or any(
+                k in note_raw.lower() for k in ("relogin", "401", "unreadable", "expired")
+            ):
+                alias = _sanitize_alias(r.alias, vendor=VENDOR_CODEX, slot=r.slot)
+                codex_need.append(
+                    {
+                        "alias": alias,
+                        "reason": _scrub_emails(note_raw or "relogin"),
+                        "hint": f"bswap codex login {alias}",
+                    }
+                )
+    except Exception:
+        pass
+
+    return {"claude": claude_need, "codex": codex_need}
+
+
+def _cmd_setup(
+    args: list[str],
+    *,
+    settings_path: Path | None = None,
+    skills_root: Path | None = None,
+    confirm: Callable[[str], bool] | None = None,
+) -> int:
+    """One-command guided onboarding configuring shims, hooks, memory gate, handoff & strategy.
+
+    Codex auto-switch is opt-in: it changes only with ``--with-codex-auto`` / ``--no-codex-auto`` or a
+    yes to its own question. In a terminal the plan is printed before any question is asked."""
+    from . import accounts, hooks
+
+    want_apply = False
+    dry_run = False
+    as_json = False
+    wanted_strategy = "weekly-first"
+    with_memory_gate = True
+    with_dialog_off = False
+    explicit_no_dialog_off = False
+    with_codex_auto: bool | None = None  # None: left as it is (opt-in, not in the recommended set)
+    skip_runtime_update = False
+
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        low = arg.strip().lower()
+        if low in {"-h", "--help", "help"}:
+            print(
+                f"{BOLD}Usage:{RESET} {ORANGE}bswap setup [options]{RESET}\n"
+                f"  {DIM}One-command guided setup for individual & Belkins team onboarding.{RESET}\n"
+                f"  {DIM}--apply / --yes            Apply recommended protections non-interactively{RESET}\n"
+                f"  {DIM}--dry-run                  Show checklist & planned actions without modifying files{RESET}\n"
+                f"  {DIM}--json                     Machine-readable JSON output (zero ANSI/emails/tokens/paths){RESET}\n"
+                f"  {DIM}--strategy <name>          weekly-first (default) | consume-first | best{RESET}\n"
+                f"  {DIM}--with-memory-gate         Install Agent|Task|Workflow memory gate hook (default: ON){RESET}\n"
+                f"  {DIM}--no-memory-gate           Skip installing the memory gate hook{RESET}\n"
+                f"  {DIM}--with-codex-auto          Turn on Codex auto-switch (default: unchanged){RESET}\n"
+                f"  {DIM}--no-codex-auto            Turn off Codex auto-switch (default: unchanged){RESET}\n"
+                f"  {DIM}--with-dialog-off          Opt into account_dialog_off (requires Claude Code >= {hooks.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF}){RESET}\n"
+                f"  {DIM}--no-dialog-off            Keep/set account_dialog_off OFF (default){RESET}\n"
+                f"  {DIM}--skip-runtime-update      Skip claude-swap runtime version check/upgrade{RESET}"
+            )
+            return 0
+        if low in {"--apply", "--yes", "-y"}:
+            want_apply = True
+        elif low in {"--dry-run", "-n"}:
+            dry_run = True
+        elif low in {"--json", "-j"}:
+            as_json = True
+        elif low == "--with-memory-gate":
+            with_memory_gate = True
+        elif low == "--no-memory-gate":
+            with_memory_gate = False
+        elif low == "--with-dialog-off":
+            with_dialog_off = True
+            explicit_no_dialog_off = False
+        elif low == "--no-dialog-off":
+            with_dialog_off = False
+            explicit_no_dialog_off = True
+        elif low == "--with-codex-auto":
+            with_codex_auto = True
+        elif low == "--no-codex-auto":
+            with_codex_auto = False
+        elif low == "--skip-runtime-update":
+            skip_runtime_update = True
+        elif low == "--strategy" or low.startswith("--strategy="):
+            if low == "--strategy":
+                idx += 1
+                if idx >= len(args):
+                    print(f"{RED}✗ --strategy requires a value (weekly-first|consume-first|best){RESET}", file=sys.stderr)
+                    return 2
+                raw_strat = args[idx].strip().lower()
+            else:
+                raw_strat = arg.split("=", 1)[1].strip().lower()
+            raw_strat = _SETUP_STRATEGY_ALIASES.get(raw_strat, raw_strat)
+            if raw_strat not in _SETUP_VALID_STRATEGIES:
+                print(
+                    f"{RED}✗ Invalid strategy {raw_strat!r}. Choose from: weekly-first, consume-first, best{RESET}",
+                    file=sys.stderr,
+                )
+                return 2
+            wanted_strategy = raw_strat
+        else:
+            print(
+                f"{RED}✗ Unknown option for `bswap setup`: {arg!r}. Run `bswap setup --help` for usage.{RESET}",
+                file=sys.stderr,
+            )
+            return 2
+        idx += 1
+
+    user_home = Path.home()
+    w_home = _data_home()
+    bdir = _backup_dir()
+    shims_dir = _resolved_shims_dir()
+    s_path = settings_path or hooks.default_settings_path()
+    eff_skills_root = skills_root or (user_home / ".claude" / "skills")
+    now_ts = _now_ts()
+
+    store = _widget_settings_store()
+    claude_ver = hooks.claude_code_version()
+    dialog_off_supported = bool(accounts.account_dialog_off_supported(claude_ver))
+    cur_strategy = _read_setup_strategy(bdir)
+    shims_before = _shim_status()
+    hooks_before = hooks.hooks_status(settings_path=s_path, widget_home=w_home)
+    mg_before = hooks.memory_gate_status(settings_path=s_path, widget_home=w_home)
+    skill_before = _inspect_handoff_skill_state(eff_skills_root)
+
+    src: Any = None
+    try:
+        src = accounts.create_account_source()
+        src.refresh(force=False)
+    except Exception:
+        src = None
+    cfg_path = _claude_config_path(src)
+    stale_credit, stale_reason = _read_stale_credit_reason(cfg_path)
+    cswap_ver_before = None if skip_runtime_update else _installed_claude_swap_version()
+    cswap_parsed = _parse_semver(cswap_ver_before)
+    cswap_target = _parse_semver(_SETUP_RECOMMENDED_CSWAP_VERSION)
+    cswap_needs_upgrade = bool(
+        not skip_runtime_update
+        and cswap_ver_before is not None
+        and cswap_parsed is not None
+        and cswap_target is not None
+        and cswap_parsed < cswap_target
+    )
+
+    before_readiness = hooks.setup_readiness(
+        home=user_home,
+        widget_home=w_home,
+        settings=store.as_dict(),
+        strategy=cur_strategy,
+        claude_version=claude_ver,
+        shims_dir=shims_dir,
+        backup_dir=bdir,
+        shim_installed=bool(shims_before["installed"]),
+        hooks_installed=bool(hooks_before["installed"]),
+    )
+    # Keep custom settings_path / skills_root reflected accurately in readiness when injected in tests.
+    if settings_path is not None:
+        before_readiness["items"]["memory_gate"] = bool(mg_before["installed"])
+    if skills_root is not None:
+        before_readiness["items"]["handoff_skill"] = skill_before != "missing"
+    _recompute_setup_readiness_score(before_readiness)
+
+    actions: list[dict[str, str]] = []
+    caveats: list[str] = []
+    errors = 0
+
+    def _scrub_setup_detail(text: str) -> str:
+        clean = _scrub_emails(text)
+        for prefix in (str(user_home), str(w_home), str(bdir)):
+            if prefix and prefix != "/":
+                clean = clean.replace(prefix, "<redacted>")
+        return clean
+
+    def _rec(step_id: str, label: str, status: str, detail: str) -> None:
+        actions.append(
+            {
+                "id": step_id,
+                "label": label,
+                "status": status,
+                "detail": _scrub_setup_detail(detail),
+            }
+        )
+
+    def _run_steps(apply_core: bool, apply_codex: bool, apply_runtime: bool) -> None:
+        """Record every step, changing only what the answers allow.
+
+        Runs once with nothing allowed for the plan shown before any question, then again with
+        the answers, so the plan printed and the steps applied come from the same code."""
+        nonlocal errors
+        actions.clear()
+        caveats.clear()
+        errors = 0
+
+        # 1. CLI Shims (`bswap shim on`)
+        if shims_before["installed"]:
+            _rec("shim", "CLI shims (claude & codex)", "unchanged", "Already installed")
+        elif not apply_core:
+            _rec("shim", "CLI shims (claude & codex)", "planned", "Install pinned claude & codex shims")
+        else:
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_shim = _cmd_shim(["on"])
+                if rc_shim == 0:
+                    _rec("shim", "CLI shims (claude & codex)", "applied", "Installed pinned claude & codex shims")
+                else:
+                    errors += 1
+                    _rec("shim", "CLI shims (claude & codex)", "error", "Failed to install shims")
+            except Exception as exc:
+                errors += 1
+                _rec("shim", "CLI shims (claude & codex)", "error", f"Failed: {type(exc).__name__}")
+
+        # 2. Compaction Hooks (`bswap hooks on`)
+        if hooks_before.get("current"):
+            _rec("hooks", "Compaction hooks (PreCompact / SessionStart)", "unchanged", "Already installed")
+        elif not apply_core:
+            verb = "Upgrade older hook text" if hooks_before["installed"] else "Install PreCompact & SessionStart hooks"
+            _rec("hooks", "Compaction hooks (PreCompact / SessionStart)", "planned", verb)
+        else:
+            try:
+                hst = hooks.install_hooks(settings_path=s_path, widget_home=w_home)
+                _rec(
+                    "hooks",
+                    "Compaction hooks (PreCompact / SessionStart)",
+                    "applied" if hst.get("changed") else "unchanged",
+                    "Installed PreCompact & SessionStart hooks" if hst.get("changed") else "Already up to date",
+                )
+            except Exception as exc:
+                errors += 1
+                _rec("hooks", "Compaction hooks (PreCompact / SessionStart)", "error", f"Failed: {type(exc).__name__}")
+
+        # 3. Memory Gate Hook (`install_memory_gate`)
+        if not with_memory_gate:
+            _rec("memory_gate", "Memory gate hook (Agent|Task|Workflow)", "skipped", "Skipped (--no-memory-gate)")
+        elif mg_before["installed"]:
+            _rec("memory_gate", "Memory gate hook (Agent|Task|Workflow)", "unchanged", "Already installed")
+        elif not apply_core:
+            _rec(
+                "memory_gate",
+                "Memory gate hook (Agent|Task|Workflow)",
+                "planned",
+                "Install PreToolUse Agent|Task|Workflow memory gate hook",
+            )
+        else:
+            try:
+                mgst = hooks.install_memory_gate(settings_path=s_path, widget_home=w_home)
+                _rec(
+                    "memory_gate",
+                    "Memory gate hook (Agent|Task|Workflow)",
+                    "applied" if mgst.get("changed") else "unchanged",
+                    "Installed PreToolUse Agent|Task|Workflow memory gate hook" if mgst.get("changed") else "Already installed",
+                )
+            except Exception as exc:
+                errors += 1
+                _rec("memory_gate", "Memory gate hook (Agent|Task|Workflow)", "error", f"Failed: {type(exc).__name__}")
+
+        # 4. /handoff skill (`_install_handoff_skill`)
+        if skill_before == "unchanged":
+            _rec("handoff_skill", "/handoff skill", "unchanged", "Already installed")
+        elif skill_before == "custom":
+            _rec("handoff_skill", "/handoff skill", "skipped", "Custom user skill preserved untouched")
+        elif not apply_core:
+            msg = "Update /handoff skill to latest template" if skill_before == "update" else "Install /handoff skill"
+            _rec("handoff_skill", "/handoff skill", "planned", msg)
+        else:
+            try:
+                _sk_path, outcome = _install_handoff_skill(skills_root=eff_skills_root)
+                if outcome in {"installed", "updated"}:
+                    _rec("handoff_skill", "/handoff skill", "applied", f"Skill {outcome}")
+                elif outcome == "unchanged":
+                    _rec("handoff_skill", "/handoff skill", "unchanged", "Already installed")
+                else:
+                    _rec("handoff_skill", "/handoff skill", "skipped", "Custom user skill preserved untouched")
+            except Exception as exc:
+                errors += 1
+                _rec("handoff_skill", "/handoff skill", "error", f"Failed: {type(exc).__name__}")
+
+        # 5a. Auto-switch strategy (`weekly-first` default)
+        if cur_strategy == wanted_strategy:
+            _rec("strategy", f"Auto-switch strategy ({wanted_strategy})", "unchanged", f"Already {wanted_strategy}")
+        elif not apply_core:
+            _rec("strategy", f"Auto-switch strategy ({wanted_strategy})", "planned", f"Set autoswitch.strategy = {wanted_strategy}")
+        else:
+            ok_s, err_s = _apply_setup_strategy(bdir, wanted_strategy)
+            if ok_s:
+                _rec("strategy", f"Auto-switch strategy ({wanted_strategy})", "applied", f"Set autoswitch.strategy = {wanted_strategy}")
+            else:
+                errors += 1
+                _rec("strategy", f"Auto-switch strategy ({wanted_strategy})", "error", err_s or "Failed to set strategy")
+
+        # 5b. Fable Guard (`belkins_fable_guard = True`)
+        if bool(store.get("belkins_fable_guard", True)):
+            _rec("fable_guard", "Fable Guard", "unchanged", "Already enabled")
+        elif not apply_core:
+            _rec("fable_guard", "Fable Guard", "planned", "Enable belkins_fable_guard = True")
+        else:
+            store.set("belkins_fable_guard", True)
+            _rec("fable_guard", "Fable Guard", "applied", "Enabled belkins_fable_guard = True")
+
+        # 6. Codex auto-switch (`codex_autoswitch_enabled`): opt-in, changed only when asked for
+        codex_auto_before = bool(store.get("codex_autoswitch_enabled", False))
+        if codex_choice is None or codex_choice == codex_auto_before:
+            if codex_auto_before:
+                _rec("codex_autoswitch", "Codex auto-switch", "unchanged", "On (optional: --no-codex-auto turns it off)")
+            else:
+                _rec("codex_autoswitch", "Codex auto-switch", "unchanged", "Off (optional: --with-codex-auto turns it on)")
+        elif not apply_codex:
+            _rec(
+                "codex_autoswitch",
+                "Codex auto-switch",
+                "planned",
+                "Turn on: the panel then replaces the Codex login by itself when a seat fills"
+                if codex_choice
+                else "Turn off",
+            )
+        else:
+            store.set("codex_autoswitch_enabled", bool(codex_choice))
+            _rec("codex_autoswitch", "Codex auto-switch", "applied", "Turned on" if codex_choice else "Turned off")
+
+        # 7. Opt-in Account Dialog Off (ONLY when --with-dialog-off AND Claude Code >= 2.1.337)
+        dialog_before = bool(store.get("account_dialog_off", False))
+        if with_dialog_off:
+            if not dialog_off_supported:
+                ver_txt = claude_ver or "not found"
+                _rec(
+                    "account_dialog_off",
+                    "Account dialog off (opt-in)",
+                    "skipped",
+                    f"Requires Claude Code >= {hooks.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF} (found: {ver_txt})",
+                )
+            else:
+                caveats.append(_ACCOUNT_DIALOG_NOTICE)
+                if dialog_before:
+                    _rec("account_dialog_off", "Account dialog off (opt-in)", "unchanged", "Already enabled")
+                elif not apply_core:
+                    _rec("account_dialog_off", "Account dialog off (opt-in)", "planned", "Enable account_dialog_off = True (opt-in)")
+                else:
+                    store.set("account_dialog_off", True)
+                    _rec("account_dialog_off", "Account dialog off (opt-in)", "applied", "Enabled account_dialog_off = True (opt-in)")
+        elif explicit_no_dialog_off and dialog_before:
+            if not apply_core:
+                _rec("account_dialog_off", "Account dialog off (opt-in)", "planned", "Disable account_dialog_off")
+            else:
+                store.set("account_dialog_off", False)
+                _rec("account_dialog_off", "Account dialog off (opt-in)", "applied", "Disabled account_dialog_off")
+        else:
+            _rec(
+                "account_dialog_off",
+                "Account dialog off (opt-in)",
+                "skipped",
+                f"Opt-in OFF by default (pass --with-dialog-off on Claude Code >= {hooks.MIN_CLAUDE_CODE_VERSION_ACCOUNT_DIALOG_OFF})",
+            )
+
+        # 8. Clear stale cachedExtraUsageDisabledReason in .claude.json
+        if not stale_credit:
+            _rec("credit_cache", "Claude credit cache (.claude.json)", "unchanged", "Clean")
+        elif not apply_core:
+            _rec(
+                "credit_cache",
+                "Claude credit cache (.claude.json)",
+                "planned",
+                f"Clear stale cachedExtraUsageDisabledReason ({stale_reason})",
+            )
+        else:
+            cleared = _clear_credit_cache_file(cfg_path)
+            _rec(
+                "credit_cache",
+                "Claude credit cache (.claude.json)",
+                "applied" if cleared else "unchanged",
+                f"Cleared stale cachedExtraUsageDisabledReason ({stale_reason})" if cleared else "Already clean",
+            )
+
+        # 9. Runtime version check (claude-swap)
+        if skip_runtime_update:
+            _rec("runtime", "claude-swap runtime", "skipped", "Skipped (--skip-runtime-update)")
+        elif cswap_ver_before is None:
+            _rec("runtime", "claude-swap runtime", "skipped", "Not installed (optional)")
+        elif not cswap_needs_upgrade:
+            _rec("runtime", "claude-swap runtime", "unchanged", f"claude-swap v{cswap_ver_before} (up to date)")
+        elif not apply_runtime:
+            _rec(
+                "runtime",
+                "claude-swap runtime",
+                "planned",
+                f"Upgrade claude-swap v{cswap_ver_before} via `uv tool upgrade claude-swap`",
+            )
+        else:
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    _upgrade_runtime_engine()
+                after_ver = _installed_claude_swap_version()
+                if after_ver and after_ver != cswap_ver_before:
+                    _rec("runtime", "claude-swap runtime", "applied", f"Upgraded claude-swap v{cswap_ver_before} -> v{after_ver}")
+                else:
+                    _rec(
+                        "runtime",
+                        "claude-swap runtime",
+                        "skipped",
+                        f"claude-swap v{after_ver or cswap_ver_before} (run `uv tool upgrade claude-swap` manually if needed)",
+                    )
+            except Exception as exc:
+                _rec("runtime", "claude-swap runtime", "skipped", f"Upgrade skipped ({type(exc).__name__})")
+
+    codex_choice: bool | None = with_codex_auto
+    _run_steps(False, False, False)
+    planned_count = sum(
+        1 for a in actions if a["status"] == "planned" and a["id"] not in {"codex_autoswitch", "runtime"}
+    )
+
+    # Decide what to apply now. A terminal run shows the plan first, then asks.
+    apply_core = apply_codex = apply_runtime = False
+    if dry_run:
+        pass
+    elif want_apply:
+        apply_core = apply_codex = apply_runtime = True
+    elif as_json:
+        pass
+    elif confirm is not None or (sys.stdin.isatty() and sys.stdout.isatty()):
+
+        def _ask(prompt: str, *, default_yes: bool) -> bool:
+            if confirm is not None:
+                return bool(confirm(prompt))
+            try:
+                ans = input(prompt).strip().lower()
+            except EOFError:
+                return False
+            return ans in ({"", "y", "yes"} if default_yes else {"y", "yes"})
+
+        planned_rows = [a for a in actions if a["status"] == "planned"]
+        if planned_rows:
+            print(f"{BOLD}{CYAN}Planned changes:{RESET}")
+            for act in planned_rows:
+                print(f"  {GOLD}→{RESET} {act['label']}: {act['detail']}")
+            print()
+        proceed = True
+        if planned_count > 0:
+            proceed = apply_core = _ask(
+                f"Apply {planned_count} recommended setup change(s) now? [Y/n]: ", default_yes=True
+            )
+        if proceed:
+            codex_on = bool(store.get("codex_autoswitch_enabled", False))
+            if codex_choice is None and not codex_on:
+                if _ask(
+                    "Also turn on Codex auto-switch? The panel then replaces the Codex login "
+                    "(~/.codex/auth.json) by itself when a seat fills. [y/N]: ",
+                    default_yes=False,
+                ):
+                    codex_choice = True
+            apply_codex = codex_choice is not None and codex_choice != codex_on
+            if cswap_needs_upgrade:
+                apply_runtime = _ask(
+                    "Also upgrade the account runtime now (uv tool upgrade claude-swap, a network download)? [y/N]: ",
+                    default_yes=False,
+                )
+    should_apply = apply_core or apply_codex or apply_runtime
+    if should_apply:
+        _run_steps(apply_core, apply_codex, apply_runtime)
+
+    # 10. Wake live panel on apply, inspect Codex gate (read-only) & seats needing re-login
+    if should_apply:
+        _notify_panel_wake(("accounts", "codex", "settings"))
+
+    codex_gate = hooks.codex_gate_status(home=user_home)
+    codex_present = bool(
+        (user_home / ".codex").is_dir()
+        or shutil.which("codex") is not None
+        or _codex_registry_path().is_file()
+    )
+    relogin_needed = _collect_setup_relogin_seats(src, now_ts)
+
+    # Recompute post-run readiness
+    shims_after = _shim_status()
+    hooks_after = hooks.hooks_status(settings_path=s_path, widget_home=w_home)
+    mg_after = hooks.memory_gate_status(settings_path=s_path, widget_home=w_home)
+    skill_after = _inspect_handoff_skill_state(eff_skills_root)
+    strategy_after = _read_setup_strategy(bdir)
+    after_readiness = hooks.setup_readiness(
+        home=user_home,
+        widget_home=w_home,
+        settings=store.as_dict(),
+        strategy=strategy_after,
+        claude_version=claude_ver,
+        shims_dir=shims_dir,
+        backup_dir=bdir,
+        shim_installed=bool(shims_after["installed"]),
+        hooks_installed=bool(hooks_after["installed"]),
+    )
+    if settings_path is not None:
+        after_readiness["items"]["memory_gate"] = bool(mg_after["installed"])
+    if skills_root is not None:
+        after_readiness["items"]["handoff_skill"] = skill_after != "missing"
+    _recompute_setup_readiness_score(after_readiness)
+
+    if as_json:
+        payload = {
+            "mode": "apply" if should_apply else "dry-run",
+            "applied": bool(should_apply),
+            "strategy": wanted_strategy,
+            "before": before_readiness,
+            "after": after_readiness,
+            "actions": actions,
+            "codex_gate": codex_gate,
+            "relogin_needed": relogin_needed,
+            "caveats": caveats,
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if errors else 0
+
+    _print_banner()
+    mode_lbl = "APPLIED" if should_apply else ("DRY RUN" if dry_run else "PREVIEW")
+    print(f"{BOLD}{ORANGE}━━━ ⚡ BELKINS GUIDED SETUP ({mode_lbl}) ━━━{RESET}\n")
+
+    # Crisp Before -> After Readiness Table
+    print(f"  {BOLD}{CYAN}Readiness (Before → After):{RESET}")
+    rows_spec = (
+        ("shim", "CLI Shims (claude & codex)"),
+        ("hooks", "Compaction Hooks"),
+        ("memory_gate", "Memory Gate Hook"),
+        ("handoff_skill", "/handoff Skill"),
+        ("strategy_weekly_first", f"Strategy ({wanted_strategy})"),
+        ("fable_guard", "Fable Guard"),
+        ("account_dialog_off", "Account Dialog Off (opt-in)"),
+        ("codex_autoswitch", "Codex Auto-Switch (optional)"),
+    )
+    for key, label in rows_spec:
+        # Codex auto-switch is reported apart from the scored items: it never counts as missing.
+        part = "optional" if key == "codex_autoswitch" else "items"
+        b_val = bool(before_readiness.get(part, {}).get(key))
+        a_val = bool(after_readiness.get(part, {}).get(key))
+        if key == "strategy_weekly_first" and wanted_strategy != "weekly-first":
+            b_str = cur_strategy
+            a_str = strategy_after
+        else:
+            b_str = "ON " if b_val else "OFF"
+            a_str = "ON " if a_val else "OFF"
+        a_col = GREEN if a_val else (DIM if key in {"account_dialog_off", "codex_autoswitch"} else GOLD)
+        b_col = GREEN if b_val else DIM
+        print(f"    {label:<30} {b_col}{b_str:<6}{RESET} →  {a_col}{a_str}{RESET}")
+    print(
+        f"    {BOLD}Score:{RESET}                         "
+        f"{before_readiness['score']}/{before_readiness['total']}   →  "
+        f"{GREEN if after_readiness['ready'] else GOLD}{after_readiness['score']}/{after_readiness['total']}{RESET}\n"
+    )
+
+    # Action details
+    print(f"  {BOLD}{CYAN}Steps:{RESET}")
+    icon_map = {
+        "applied": f"{GREEN}✓{RESET}",
+        "unchanged": f"{GREEN}·{RESET}",
+        "planned": f"{GOLD}→{RESET}",
+        "skipped": f"{DIM}–{RESET}",
+        "error": f"{RED}✗{RESET}",
+    }
+    for act in actions:
+        icon = icon_map.get(act["status"], "·")
+        print(f"    {icon} {act['label']}: {act['detail']}")
+    print()
+
+    if shims_after["installed"] and not shims_after["in_path"]:
+        print(
+            f"  {GOLD}PATH:{RESET} Add shims to ~/.zshrc:\n"
+            f"    {ORANGE}export PATH=\"{shims_dir}:$PATH\"{RESET}\n"
+        )
+
+    for cav in caveats:
+        print(f"  {GOLD}Caveat:{RESET} {cav}\n")
+
+    if codex_present and not codex_gate["trusted"]:
+        print(f"  {BOLD}{CYAN}Codex Memory Gate (read-only check):{RESET}")
+        print(f"    {GOLD}ℹ{RESET} {codex_gate['note']}")
+        print(
+            f"    {DIM}Add an `agent_memory_gate.py --codex` PreToolUse entry (matcher `Bash|spawn_agent`) to "
+            f"`~/.codex/hooks.json`, then review & trust hooks in Codex (Belkins never modifies `~/.codex/config.toml`).{RESET}\n"
+        )
+
+    if relogin_needed["claude"] or relogin_needed["codex"]:
+        print(f"  {BOLD}{CYAN}Seats Needing Browser Re-Login:{RESET}")
+        for item in relogin_needed["claude"]:
+            print(
+                f"    {RED}⚠ Claude #{item['slot']} ({item['alias']}):{RESET} {item['reason']}  "
+                f"{DIM}→ run `{item['hint']}`{RESET}"
+            )
+        for item in relogin_needed["codex"]:
+            print(
+                f"    {RED}⚠ Codex ({item['alias']}):{RESET} {item['reason']}  "
+                f"{DIM}→ run `{item['hint']}`{RESET}"
+            )
+        print()
+
+    remaining = sum(1 for a in actions if a["status"] == "planned")
+    if remaining > 0:
+        # --apply alone leaves Codex auto-switch as it is: name the flag a planned Codex row needs.
+        apply_cmd = "bswap setup --apply"
+        if any(a["id"] == "codex_autoswitch" and a["status"] == "planned" for a in actions):
+            apply_cmd += " --with-codex-auto" if codex_choice else " --no-codex-auto"
+        # Every other flag of this run that changes what a plain --apply does goes with it, so the command
+        # applies the rows counted and nothing else: a plain --apply sets weekly-first, installs the memory
+        # gate and upgrades the runtime.
+        if wanted_strategy != "weekly-first":
+            apply_cmd += f" --strategy {wanted_strategy}"
+        if not with_memory_gate:
+            apply_cmd += " --no-memory-gate"
+        if any(a["id"] == "account_dialog_off" and a["status"] == "planned" for a in actions):
+            apply_cmd += " --with-dialog-off" if with_dialog_off else " --no-dialog-off"
+        if skip_runtime_update:
+            apply_cmd += " --skip-runtime-update"
+        print(f"  {GOLD}Run `{ORANGE}{apply_cmd}{GOLD}` to apply {remaining} planned change(s).{RESET}\n")
+    elif after_readiness["ready"] and errors == 0:
+        print(f"  {GREEN}✓ Belkins Usage Panel setup complete ({after_readiness['score']}/{after_readiness['total']} protections active).{RESET}\n")
+    return 1 if errors else 0
+
+
+def _recompute_setup_readiness_score(readiness: dict[str, Any]) -> None:
+    """Recompute ``missing``, ``score``, ``total``, and ``ready`` after overriding injected test paths."""
+    from . import hooks
+
+    items = readiness["items"]
+    missing = [k for k in hooks.SETUP_RECOMMENDED_KEYS if not items.get(k)]
+    total = len(hooks.SETUP_RECOMMENDED_KEYS)
+    readiness["missing"] = missing
+    readiness["total"] = total
+    readiness["score"] = total - len(missing)
+    readiness["ready"] = len(missing) == 0
 
 
 _ACCOUNT_DIALOG_NOTICE = (
@@ -14989,7 +15925,21 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "fable-guard": ("on", "off", "status"),
     "fable": ("on", "off", "status"),
     "shim": ("on", "off", "status"),
-    "hooks": ("on", "off", "status"),
+    "hooks": ("on", "off", "status", "--with-memory-gate"),
+    "setup": (
+        "--apply",
+        "--yes",
+        "--dry-run",
+        "--json",
+        "--strategy",
+        "--with-memory-gate",
+        "--no-memory-gate",
+        "--with-dialog-off",
+        "--no-dialog-off",
+        "--with-codex-auto",
+        "--no-codex-auto",
+        "--skip-runtime-update",
+    ),
     "handoff": ("--install-skill", "--note", "--slot"),
     "account-dialog": ("on", "off", "status"),
     "doctor": ("--fix", "--json", "--strict"),
@@ -15150,6 +16100,7 @@ def _cmd_help() -> int:
     print(f"  {ORANGE}bswap enable|disable <s|a>{RESET} Enable or disable a Claude slot for auto-switch")
     print()
     print(f"{BOLD}Panel & System:{RESET}")
+    print(f"  {ORANGE}bswap setup [--apply|--dry-run] [--json]{RESET}   One-command guided setup (shims, hooks, memory gate, handoff & strategy; Codex auto-switch only when asked)")
     print(f"  {ORANGE}bswap bar{RESET} [status|on|off|restart|reload|refresh|logs|open|check-update]  Control {APP_BRAND}")
     print(f"  {ORANGE}bswap dashboard [--no-open] [--path <file>]{RESET} Build fresh HTML Command Center & open in browser")
     print(f"  {ORANGE}bswap doctor [--fix] [--json] [--strict]{RESET}   Diagnose & auto-heal fleet, permissions, LaunchAgent & sessions")
@@ -15178,7 +16129,7 @@ def _cmd_help() -> int:
     print(f"  {ORANGE}bswap priority [slot] [0..1000|--unset]{RESET} List or set per-account priority tiers (auto-switch policy)")
     print(f"  {ORANGE}bswap claude [slot] [--no-share-history] [args]{RESET} Launch Claude Code in a Fable-safe org-locked profile")
     print(f"  {ORANGE}bswap shim [on|off|status]{RESET} Install/remove auto-isolating `claude` & `codex` CLI shims")
-    print(f"  {ORANGE}bswap hooks [on|off|status]{RESET} Install/remove opt-in Claude Code PreCompact & SessionStart hooks")
+    print(f"  {ORANGE}bswap hooks [on|off|status] [--with-memory-gate]{RESET} Install/remove Claude Code PreCompact, SessionStart & Memory Gate hooks")
     print(f"  {ORANGE}bswap handoff <session> [--note <file>] [--slot <N>] [--install-skill]{RESET} Hand off a session cleanly to a fresh pinned slot")
     print(f"  {ORANGE}bswap account-dialog [on|off|status]{RESET} Opt-in toggle for CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG (>= 2.1.337)")
     print(f"  {ORANGE}bswap sessions{RESET} / {ORANGE}bswap fix-thinking{RESET} Inspect & restore live Claude Preserved-Thinking orgs")
@@ -15338,6 +16289,8 @@ def _dispatch_command(args: list[str]) -> tuple[int, bool]:
         return _cmd_agy(args[1:]), True
     if cmd == "best":
         return _cmd_best(args[1:]), True
+    if cmd == "setup":
+        return _cmd_setup(args[1:]), False
     if cmd in {"doctor", "diag", "diagnose", "health"}:
         return _cmd_doctor(args[1:]), True
     if cmd in {"capacity", "cap", "machine"}:

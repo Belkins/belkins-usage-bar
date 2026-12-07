@@ -1434,20 +1434,81 @@ def ownership_summary(
     }
 
 
-def _ownership_section(sessions: Sequence[Any] = (), *, rereads: int | None = None) -> str:
-    """Follower-vs-pinned breakdown plus ownership forensics, or ``""``.
+def _setup_readiness_block(setup_readiness: Mapping[str, Any] | None) -> str:
+    """Zero-PII Setup Readiness & Codex Auto-Switch badge strip, or ``""``.
 
-    Absent when there is no live session and no re-read counter: an empty
-    table would read as "nothing is wrong" rather than "nothing was read".
-    Renders slot numbers (``#7``) and counts only — never an alias, email,
-    folder or session id.
+    Reads strictly boolean flags and the ``score``/``total`` of ``hooks.setup_readiness``
+    from *setup_readiness* — never echoes paths, emails, aliases or raw strings. Codex
+    Auto is shown as optional and never lowers the verdict.
     """
+    if not isinstance(setup_readiness, Mapping):
+        return ""
+    shim = bool(setup_readiness.get("shim_active", False))
+    hooks = bool(setup_readiness.get("hooks_installed", False))
+    gate = bool(setup_readiness.get("memory_gate_installed", False))
+    cdx_auto = bool(setup_readiness.get("codex_autoswitch_enabled", False))
+    dialog_off = bool(setup_readiness.get("account_dialog_off", False))
+    try:
+        score = max(0, int(setup_readiness.get("score", 0) or 0))
+        total = max(0, int(setup_readiness.get("total", 0) or 0))
+    except (TypeError, ValueError):
+        score = total = 0
+
+    all_core = total > 0 and score >= total
+    badges = (
+        ("Shim", shim, "on" if shim else "warn"),
+        ("Hooks", hooks, "on" if hooks else "warn"),
+        ("Memory Gate", gate, "on" if gate else "warn"),
+        ("Codex Auto (optional)", cdx_auto, "on" if cdx_auto else "muted"),
+        ("Dialog Off", dialog_off, "on" if dialog_off else "muted"),
+    )
+    badge_html = "".join(
+        f'<span class="own-badge own-badge-{cls}">'
+        f'<span class="own-dot" aria-hidden="true"></span>'
+        f'{_esc(label)}: {"ON" if flag else "OFF"}</span>'
+        for label, flag, cls in badges
+    )
+    status_cls = "own-readiness-ok" if all_core else "own-readiness-warn"
+    if total <= 0:
+        status_txt = "Run bswap doctor to check setup"
+    elif all_core:
+        status_txt = f"All protections active · {score}/{total}"
+    else:
+        status_txt = f"{score}/{total} active · Run bswap setup to enable missing protections"
+    return (
+        '<div class="own-readiness" aria-label="Setup Readiness">'
+        '<div class="own-readiness-head">'
+        "<strong>Setup Readiness</strong>"
+        f'<span class="own-readiness-status {status_cls}">{_esc(status_txt)}</span>'
+        "</div>"
+        f'<div class="own-badges">{badge_html}</div>'
+        "</div>"
+    )
+
+
+def _ownership_section(
+    sessions: Sequence[Any] = (),
+    *,
+    rereads: int | None = None,
+    setup_readiness: Mapping[str, Any] | None = None,
+) -> str:
+    """Follower-vs-pinned breakdown plus ownership forensics and setup readiness, or ``""``.
+
+    Absent when there is no live session, no re-read counter, and no setup
+    readiness mapping: an empty table would read as "nothing is wrong" rather
+    than "nothing was read". Renders slot numbers (``#7``), counts, and boolean
+    readiness flags only — never an alias, email, folder or session id.
+    """
+    readiness_html = _setup_readiness_block(setup_readiness)
     try:
         summary = ownership_summary(sessions, rereads=rereads)
     except Exception:
+        return readiness_html
+    has_fleet = bool(summary["total"]) or summary["rereads"] is not None
+    if not has_fleet and not readiness_html:
         return ""
-    if not summary["total"] and summary["rereads"] is None:
-        return ""
+    if not has_fleet:
+        return readiness_html
 
     def _owner_label(slot: int | None) -> str:
         return f"#{slot}" if isinstance(slot, int) and slot > 0 else "unattributed"
@@ -1478,7 +1539,8 @@ def _ownership_section(sessions: Sequence[Any] = (), *, rereads: int | None = No
         for label, value, kind in kpis
     )
     body = (
-        '<div class="windows ownership">'
+        readiness_html
+        + '<div class="windows ownership">'
         '<div class="window"><h3>Fleet ownership</h3>'
         '<table><thead><tr><th>Signal</th><th class="num">Sessions</th></tr></thead>'
         f"<tbody>{kpi_rows}</tbody></table></div>"
@@ -3848,6 +3910,19 @@ def _style() -> str:
         ".agy-tag-retired{background:var(--agy-crit-bg);color:var(--agy-crit)}"
         ".agy-row-retired{opacity:.78}"
         ".agy-quota-pct{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;margin-left:4px}"
+        ".own-readiness{background:var(--rr-card);border:1px solid var(--rule);border-radius:8px;"
+        "padding:10px 12px;margin:0 0 14px}"
+        ".own-readiness-head{display:flex;flex-wrap:wrap;justify-content:space-between;"
+        "align-items:baseline;gap:8px;margin-bottom:8px;font-size:12px}"
+        ".own-readiness-status{font-size:11px;font-weight:600}"
+        ".own-readiness-ok{color:var(--agy-ready)}.own-readiness-warn{color:var(--agy-warn)}"
+        ".own-badges{display:flex;flex-wrap:wrap;gap:6px}"
+        ".own-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;"
+        "font-size:11px;font-weight:600;white-space:nowrap}"
+        ".own-badge-on{background:var(--agy-ready-bg);color:var(--agy-ready)}"
+        ".own-badge-warn{background:var(--agy-warn-bg);color:var(--agy-warn)}"
+        ".own-badge-muted{background:var(--agy-muted-bg);color:var(--dim)}"
+        ".own-dot{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block}"
         "footer{padding:8px 20px 32px;color:var(--dim);font-size:11px}"
         "footer p{margin:2px 0}"
         "@media print{:root{color-scheme:light;--bg:#ffffff;--panel:#ffffff;--ink:#111111;"
@@ -3863,7 +3938,7 @@ def _style() -> str:
         + "}body{background:#ffffff;color:#111111}"
         ".toc,.skip{display:none!important}"
         "section,.card,.rr-gantt-wrap,.rr-kpi,.agy-kpi,.agy-bucket,.account,.bk-hero,.bk-boss,"
-        ".bk-stage,.bk-badge{break-inside:avoid;page-break-inside:avoid}"
+        ".bk-stage,.bk-badge,.own-readiness{break-inside:avoid;page-break-inside:avoid}"
         "section{border-color:#d4d4d0}svg.rr-gantt{min-width:0}}"
     )
 
@@ -3890,6 +3965,7 @@ def render_dashboard(
     antigravity: Any = None,
     sessions: Sequence[Any] = (),
     ownership_rereads: int | None = None,
+    setup_readiness: Mapping[str, Any] | None = None,
 ) -> str:
     """One self-contained HTML document describing what the stores hold.
 
@@ -3974,7 +4050,11 @@ def render_dashboard(
             "Ownership",
             _section(
                 OWNERSHIP_HEADING,
-                _ownership_section(sessions, rereads=ownership_rereads),
+                _ownership_section(
+                    sessions,
+                    rereads=ownership_rereads,
+                    setup_readiness=setup_readiness,
+                ),
                 note=OWNERSHIP_NOTE,
                 ident="ownership",
             ),
@@ -4207,6 +4287,7 @@ def build_dashboard(
     antigravity: Any = None,
     sessions: Sequence[Any] = (),
     ownership_rereads: int | None = None,
+    setup_readiness: Mapping[str, Any] | None = None,
 ) -> Path:
     """Render and write in one call. Returns the file written.
 
@@ -4232,6 +4313,7 @@ def build_dashboard(
         antigravity=antigravity,
         sessions=sessions,
         ownership_rereads=ownership_rereads,
+        setup_readiness=setup_readiness,
     )
     destination = (
         Path(path)

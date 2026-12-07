@@ -167,6 +167,15 @@ except Exception:  # pragma: no cover - codex_accounts is optional at import tim
     best_codex_row = None  # type: ignore[assignment]
     safe_switch_codex_auth = None  # type: ignore[assignment]
 
+_ORIG_BEST_CODEX_ROW = best_codex_row
+_ORIG_SAFE_SWITCH_CODEX_AUTH = safe_switch_codex_auth
+
+try:  # Track 1: proactive Codex autoswitch engine, optional at import time
+    from .codex_accounts import CodexAutoSwitchState, evaluate_codex_autoswitch
+except Exception:  # pragma: no cover - optional before Track 1 merges
+    CodexAutoSwitchState = None  # type: ignore[assignment]
+    evaluate_codex_autoswitch = None  # type: ignore[assignment]
+
 
 try:  # CX-5/CX-7b: Codex relogin UX, optional the same way
     from . import codex_login as _codex_login
@@ -225,6 +234,11 @@ AUTOSWITCH_WAKE_FLOOR_SECONDS = 15.0
 """Floor on an engine-only wake-up. The adapter clamps its own tick delay to
 the same 15 s, so this only guards against a surprising `next_tick_in()` (a
 test double, a future upstream) turning the worker into a spin loop."""
+
+_LIMIT_HIT_REWAKE_S = 300.0
+"""While a session stays rate-limited and the accounts source holds the switch
+for its followers (usage API 429), the worker wakes the switch again this often
+(monotonic). The first wake for a newly limited session is immediate."""
 
 ROLLUP_SAVE_MIN_INTERVAL_SECONDS = 5.0
 """Throttle on ``RollupStore.save()`` during a chunked first index, so a few
@@ -1703,6 +1717,100 @@ def _probe_hooks_installed(
         return False
 
 
+def _settings_has_memory_gate(text: str) -> bool:
+    """Whether Claude Code ``settings.json`` *text* registers ``agent_memory_gate``."""
+    try:
+        data = json.loads(text) if text else None
+    except (ValueError, TypeError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict) or not hooks:
+        return False
+    groups = hooks.get("PreToolUse")
+    if not isinstance(groups, list) or not groups:
+        return False
+    try:
+        blob = json.dumps(groups).lower()
+    except (TypeError, ValueError):
+        return False
+    return "agent_memory_gate" in blob
+
+
+def _probe_memory_gate_installed(
+    *, home: Path | None = None, widget_home: Path | None = None
+) -> bool:
+    """Whether Belkins ``agent_memory_gate`` PreToolUse hook is installed. Worker only; fail-soft.
+
+    Prefers ``hooks.memory_gate_status()`` (or ``hooks.setup_readiness()``) when available and
+    sandbox-safe; otherwise reads ``~/.claude/settings.json`` directly (zero subprocesses).
+    """
+    s_path = (home / ".claude" / "settings.json") if home is not None else None
+    try:
+        from . import hooks as hooks_mod  # type: ignore[attr-defined]
+
+        status_fn = getattr(hooks_mod, "memory_gate_status", None)
+        if callable(status_fn):
+            try:
+                sig = inspect.signature(status_fn)
+            except (TypeError, ValueError):
+                sig = None
+            params = sig.parameters if sig is not None else {}
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw: dict[str, Any] = {}
+            if "settings_path" in params or has_varkw:
+                kw["settings_path"] = s_path
+            if "home" in params:
+                kw["home"] = home
+            if "widget_home" in params:
+                kw["widget_home"] = widget_home
+            can_call = bool(kw) or (home is None and not params)
+            if can_call:
+                status = status_fn(**kw) if kw else status_fn()
+                if isinstance(status, Mapping):
+                    for key in ("installed", "memory_gate_installed", "claude_installed", "active", "ok"):
+                        if key in status:
+                            return bool(status[key])
+                elif isinstance(status, bool):
+                    return status
+
+        readiness_fn = getattr(hooks_mod, "setup_readiness", None)
+        if callable(readiness_fn):
+            try:
+                sig = inspect.signature(readiness_fn)
+            except (TypeError, ValueError):
+                sig = None
+            params = sig.parameters if sig is not None else {}
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw_r: dict[str, Any] = {}
+            if "settings_path" in params or has_varkw:
+                kw_r["settings_path"] = s_path
+            if "home" in params:
+                kw_r["home"] = home
+            if "widget_home" in params:
+                kw_r["widget_home"] = widget_home
+            if bool(kw_r) or (home is None and not params):
+                readiness = readiness_fn(**kw_r) if kw_r else readiness_fn()
+                if isinstance(readiness, Mapping):
+                    items_map = readiness.get("items")
+                    if isinstance(items_map, Mapping) and "memory_gate" in items_map:
+                        return bool(items_map["memory_gate"])
+                    for key in ("memory_gate_installed", "memory_gate"):
+                        if key in readiness:
+                            val = readiness[key]
+                            if isinstance(val, Mapping):
+                                if "installed" in val:
+                                    return bool(val["installed"])
+                            else:
+                                return bool(val)
+    except Exception:
+        pass
+    try:
+        root = home if home is not None else Path.home()
+        return _settings_has_memory_gate(_read_capped(root / ".claude" / "settings.json"))
+    except Exception:
+        return False
+
+
 def _account_dialog_off_supported(version: str) -> bool:
     """``True`` only for a KNOWN version the ONE gate accepts
     (:func:`accounts.account_dialog_off_supported`); refuses on any failure."""
@@ -1789,9 +1897,11 @@ class OwnershipEnvProbe:
         clock: Callable[[], float] = time.monotonic,
         version_probe: Callable[[], str] | None = None,
         allow_subprocess: bool = True,
+        backup_dir: Callable[[], Path | None] | None = None,
     ) -> None:
         self._home = home
         self._widget_home = widget_home
+        self._backup_dir = backup_dir
         self._clock = clock
         self._version_probe = version_probe
         self._allow_subprocess = allow_subprocess
@@ -1831,20 +1941,61 @@ class OwnershipEnvProbe:
         except Exception:
             out["hooks_installed"] = False
         try:
+            wh = self._widget_home if self._widget_home is not None else self._home
+            out["memory_gate_installed"] = _probe_memory_gate_installed(home=self._home, widget_home=wh)
+        except Exception:
+            out["memory_gate_installed"] = False
+        try:
             version = self._claude_version()
         except Exception:
             version = ""
         out["claude_code_version"] = version
         out["account_dialog_off_supported"] = _account_dialog_off_supported(version)
+        try:
+            # The one readiness score `bswap doctor` and `bswap setup` print (file reads only).
+            from . import hooks as hooks_mod  # type: ignore[attr-defined]
+
+            readiness = hooks_mod.setup_readiness(
+                home=self._home,
+                widget_home=self._widget_home,
+                claude_version=version,
+                shims_dir=_shims_dir(),
+                backup_dir=self._backup_dir() if self._backup_dir is not None else None,
+            )
+            out["setup_readiness_score"] = int(readiness["score"])
+            out["setup_readiness_total"] = int(readiness["total"])
+        except Exception:
+            pass
         return out
 
 
 _OWNERSHIP_ENV_FIELDS: Final[tuple[str, ...]] = (
     "shim_active",
     "hooks_installed",
+    "memory_gate_installed",
     "account_dialog_off_supported",
     "claude_code_version",
+    "setup_readiness_score",
+    "setup_readiness_total",
 )
+
+
+def _active_stale_held_followers_of(source: Any) -> int:
+    """Count of live followers currently held safe during Usage API 429 / stale readings.
+
+    Worker thread only; fail-soft ``0`` when *source* does not expose
+    ``active_stale_held_followers`` or raises.
+    """
+    if source is None:
+        return 0
+    getter = getattr(source, "active_stale_held_followers", None)
+    try:
+        raw = getter() if callable(getter) else getter
+    except Exception:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return max(0, raw)
 
 
 def _cached_nonneg_float_of(source: Any, method: str) -> float | None:
@@ -2169,6 +2320,19 @@ class UiSnapshot:
     found. Cached on the worker; at most one ``claude --version`` per
     :data:`CLAUDE_VERSION_PROBE_TTL_SECONDS`, and only when the session registry
     did not already name a version."""
+    active_stale_held_followers: int = 0
+    """Live follower sessions currently held safe against unnecessary switches
+    while the Usage API is returning 429 / stale readings. Worker thread only."""
+    memory_gate_installed: bool = False
+    """The Belkins ``agent_memory_gate.py`` PreToolUse hook is registered in
+    Claude Code's ``settings.json``. Probed on the worker, cached."""
+    codex_autoswitch_enabled: bool = False
+    """Whether automatic Codex ``~/.codex/auth.json`` rotation is enabled."""
+    setup_readiness_score: int = 0
+    """Recommended protections active, from ``hooks.setup_readiness`` (the score ``bswap doctor``
+    prints). Probed on the worker, cached."""
+    setup_readiness_total: int = 0
+    """How many protections that score counts; ``0`` while not probed."""
     control: Any = None
     """Latest :class:`~cc_usage_widget.control.ControlRoom` (SPEC-CAPACITY 13.2):
     every live session joined with its account, spend, memory and state, and the
@@ -3609,6 +3773,33 @@ def _telegram_credentials_present() -> bool:
     return credentials is not None
 
 
+def _codex_source_context(
+    sources: Sequence[Any],
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """Extract optional ``(auth_path, fetch_states_copy)`` from a Codex quota source."""
+    for source in sources:
+        if getattr(source, "vendor", None) != VENDOR_CODEX:
+            continue
+        creds = getattr(source, "_credentials", None)
+        raw_auth = getattr(creds, "auth_path", None) if creds is not None else None
+        auth_path = Path(raw_auth) if isinstance(raw_auth, (str, Path)) else None
+        raw_states = getattr(source, "_states", None)
+        states_copy: dict[str, Any] | None = None
+        if isinstance(raw_states, Mapping):
+            lock = getattr(source, "_lock", None)
+            try:
+                if lock is not None and hasattr(lock, "__enter__"):
+                    with lock:
+                        states_copy = dict(raw_states)
+                else:
+                    states_copy = dict(raw_states)
+            except Exception:
+                states_copy = None
+        if auth_path is not None or states_copy is not None:
+            return auth_path, states_copy
+    return None, None
+
+
 def _codex_registry(sources: Sequence[Any]) -> Any | None:
     """The first source's account registry, or ``None`` when none is wired.
 
@@ -3945,6 +4136,9 @@ class BackgroundWorker:
         self._engine_not_before: float = 0.0  # W6
         self._last_quota_sample_at: float = 0.0
         self._last_codex_autoswitch_at: float = 0.0
+        self._codex_autoswitch_state: Any = (
+            CodexAutoSwitchState() if callable(CodexAutoSwitchState) else None
+        )
         self._last_tg_poll_at: float = 0.0
         self._tg_poll_inflight: bool = False
         self._antigravity: Any | None = antigravity
@@ -4071,10 +4265,27 @@ class BackgroundWorker:
         self._updater_auto_wire: bool = False
         self._next_update_check: float = 0.0
         self._cached_strategy: str | None = None
+        self._limit_hit_monotonic: Callable[[], float] = time.monotonic
+        self._limit_hit_last_wake_at: float | None = None
+        """Monotonic time of the last local limit-hit wake, first or repeated."""
         self._seen_rate_limit_sessions: set[tuple[int, str, int | None]] = set()
         """In-memory dedup set of ``(pid, session_id, active_slot)`` keys currently observed
         with ``hit_rate_limit=True`` so reactive local limit-hit wakeups fire
         once per episode per active slot rather than every accounts tick."""
+        self._limit_hit_wall: Callable[[], float] = time.time
+        self._limit_hit_slot: int | None = None
+        """The active account the limit-hit block last saw; ``None`` until one is known."""
+        self._limit_hit_slot_lost: bool = False
+        """A pass since then found the login on no known account: the account it
+        comes back to, even the same one, starts a new :attr:`_limit_hit_slot_seen_at`."""
+        self._limit_hit_slot_seen_at: float = float("inf")
+        """Wall time this worker saw :attr:`_limit_hit_slot` become active. A stop at a
+        limit written at or after it happened on that account; an older one
+        happened on the account the login was on then."""
+        self._limit_hit_slot_initial: bool = True
+        """True while the active account is the first one this worker saw: nothing
+        tells when it became active, so an older stop still wakes the switch
+        once, as before, and is never repeated."""
         """Earliest monotonic time the engine may be ticked again from the
         engine-only path. Held HERE, not in the loop-local deadline, because
         the top of every iteration is free to pull that deadline in to
@@ -4806,6 +5017,21 @@ class BackgroundWorker:
                     dash_kwargs["sessions"] = tuple(snapshot.sessions or ())
                 if "ownership_rereads" in sig.parameters or has_varkw:
                     dash_kwargs["ownership_rereads"] = _ownership_reread_count_of(self._accounts)
+                if "setup_readiness" in sig.parameters or has_varkw:
+                    cur_s = self._settings()
+                    dash_kwargs["setup_readiness"] = {
+                        "shim_active": bool(snapshot.shim_active),
+                        "hooks_installed": bool(snapshot.hooks_installed),
+                        "memory_gate_installed": bool(snapshot.memory_gate_installed),
+                        "codex_autoswitch_enabled": bool(
+                            snapshot.codex_autoswitch_enabled
+                            or cur_s.get("codex_autoswitch_enabled", False)
+                        ),
+                        "account_dialog_off": bool(cur_s.get("account_dialog_off", False)),
+                        "account_dialog_off_supported": bool(snapshot.account_dialog_off_supported),
+                        "score": int(snapshot.setup_readiness_score),
+                        "total": int(snapshot.setup_readiness_total),
+                    }
             except (TypeError, ValueError):
                 pass
             path = build_dashboard(
@@ -5144,7 +5370,12 @@ class BackgroundWorker:
                     if key not in fresh:
                         continue
                     value = fresh[key]
-                    merged[key] = str(value or "") if key == "claude_code_version" else bool(value)
+                    if key == "claude_code_version":
+                        merged[key] = str(value or "")
+                    elif key in ("setup_readiness_score", "setup_readiness_total"):
+                        merged[key] = int(value or 0)
+                    else:
+                        merged[key] = bool(value)
                 self._ownership_env = merged
         out.update(self._ownership_env)
         return out
@@ -5768,6 +5999,9 @@ class BackgroundWorker:
                 _log(f"autoswitch -> {switched}")
                 accounts.refresh(force=True)
                 rows = tuple(accounts.rows())
+                # The login moved here, between two UI passes: a stop at a limit
+                # written before now happened on the previous account.
+                self._note_limit_hit_slot(getattr(accounts.active(), "slot", None))
                 # Same diagnosis the UI job runs, so a switch published from
                 # here cannot sit next to a stale error banner for a minute.
                 error = self._accounts_diagnosis(rows)
@@ -7383,6 +7617,10 @@ class BackgroundWorker:
                     self._next_update_check = float("inf")
                 elif self._next_update_check == float("inf"):
                     self._next_update_check = 0.0
+                snap = replace(
+                    snap,
+                    codex_autoswitch_enabled=bool(fresh.get("codex_autoswitch_enabled", False)),
+                )
                 self._snapshot = snap
                 self._apply_source_pause()
                 need_publish = True
@@ -7416,7 +7654,11 @@ class BackgroundWorker:
         if (want_all or "codex" in scopes) and not ran_accounts:
             quota = self._maybe_autoswitch_codex(self._collect_quota_rows())
             self._maybe_record_quota_samples(self._snapshot.accounts, quota)
-            self._snapshot = replace(self._snapshot, quota_rows=quota)
+            self._snapshot = replace(
+                self._snapshot,
+                quota_rows=quota,
+                codex_autoswitch_enabled=bool(self._settings().get("codex_autoswitch_enabled", False)),
+            )
             need_publish = True
 
         if want_all or "antigravity" in scopes:
@@ -7695,7 +7937,15 @@ class BackgroundWorker:
 
     def _set_setting(self, key: str, value: Any) -> None:
         settings = self._merge_settings(key, value)
-        snapshot = replace(self._snapshot, settings=settings)
+        snapshot = replace(
+            self._snapshot,
+            settings=settings,
+            codex_autoswitch_enabled=bool(settings.get("codex_autoswitch_enabled", False)),
+        )
+        if key == "codex_autoswitch_enabled" and bool(settings.get("codex_autoswitch_enabled", False)):
+            self._last_codex_autoswitch_at = 0.0
+            if self._codex_autoswitch_state is not None:
+                self._codex_autoswitch_state.last_switch_at = None
         if key == "codex_tracking_enabled":
             # Publish the snapshot the settings imply AND stop the requests.
             # Hiding the rows while a poller kept fetching would leave the
@@ -8101,14 +8351,118 @@ class BackgroundWorker:
         if not (
             bool(settings.get("codex_autoswitch_enabled", False))
             and bool(settings.get("codex_tracking_enabled", True))
-            and callable(best_codex_row)
-            and callable(safe_switch_codex_auth)
         ):
             return quota_rows
         now_mono = time.monotonic()
         if now_mono - self._last_codex_autoswitch_at < 30.0:
             return quota_rows
         live = [r for r in quota_rows if r.vendor == VENDOR_CODEX and r.slot < 0]
+        if not live:
+            return quota_rows
+
+        legacy_patched = (
+            safe_switch_codex_auth is not _ORIG_SAFE_SWITCH_CODEX_AUTH
+            or best_codex_row is not _ORIG_BEST_CODEX_ROW
+        )
+        eval_fn = None if legacy_patched else evaluate_codex_autoswitch
+        if eval_fn is None and not legacy_patched:
+            cdx_mod = _import_optional("codex_accounts")
+            cand_fn = getattr(cdx_mod, "evaluate_codex_autoswitch", None) if cdx_mod is not None else None
+            if callable(cand_fn):
+                eval_fn = cand_fn
+
+        if callable(eval_fn):
+            try:
+                registry = _codex_registry(self._sources)
+                accounts_dir = Path(
+                    _codex_login.accounts_dir_for(self._sources)
+                    if _codex_login is not None
+                    else CODEX_ACCOUNTS_REGISTRY_PATH.parent / "codex-accounts"
+                )
+                reg_path = (
+                    getattr(registry, "path", None)
+                    if registry is not None
+                    else CODEX_ACCOUNTS_REGISTRY_PATH
+                )
+                auth_path, fetch_states = _codex_source_context(self._sources)
+                if self._codex_autoswitch_state is None and callable(CodexAutoSwitchState):
+                    self._codex_autoswitch_state = CodexAutoSwitchState()
+                try:
+                    sig = inspect.signature(eval_fn)
+                except (TypeError, ValueError):
+                    sig = None
+                params = sig.parameters if sig is not None else {}
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                call_kw: dict[str, Any] = {}
+                pos_args: list[Any] = []
+                if "rows" in params:
+                    call_kw["rows"] = tuple(live)
+                elif "quota_rows" in params:
+                    call_kw["quota_rows"] = tuple(live)
+                elif params:
+                    pos_args.append(tuple(live))
+                if "settings" in params or has_varkw:
+                    call_kw["settings"] = settings
+                if "accounts_dir" in params or has_varkw:
+                    call_kw["accounts_dir"] = accounts_dir
+                if "auth_path" in params and auth_path is not None:
+                    call_kw["auth_path"] = auth_path
+                if "registry_path" in params or has_varkw:
+                    call_kw["registry_path"] = reg_path
+                if "fetch_states" in params and fetch_states:
+                    call_kw["fetch_states"] = fetch_states
+                if "state" in params and self._codex_autoswitch_state is not None:
+                    call_kw["state"] = self._codex_autoswitch_state
+                if "now" in params:
+                    call_kw["now"] = time.time()
+                if "live_sessions" in params:
+                    call_kw["live_sessions"] = self._codex_rows if self._codex_rows else None
+                if "enabled" in params:
+                    call_kw["enabled"] = True
+                res = eval_fn(*pos_args, **call_kw)
+                switched_target: str | None = None
+                switched_reason: str = ""
+                if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], bool):
+                    if res[0]:
+                        switched_target = str(res[1]) if len(res) > 1 and res[1] else "target"
+                        switched_reason = str(res[2]) if len(res) > 2 and res[2] else ""
+                elif isinstance(res, Mapping):
+                    if bool(res.get("switched") or res.get("ok")):
+                        switched_target = str(
+                            res.get("target_alias") or res.get("target") or res.get("alias") or "target"
+                        )
+                        switched_reason = str(res.get("trigger") or res.get("reason") or "")
+                elif isinstance(res, str):
+                    if res.strip():
+                        switched_target = res.strip()
+                elif isinstance(res, bool):
+                    if res:
+                        switched_target = "target"
+                elif res is not None:
+                    if bool(getattr(res, "switched", False) or getattr(res, "ok", False)):
+                        switched_target = str(
+                            getattr(res, "target_alias", None)
+                            or getattr(res, "target", None)
+                            or getattr(res, "alias", None)
+                            or "target"
+                        )
+                        switched_reason = str(
+                            getattr(res, "trigger", "") or getattr(res, "reason", "") or ""
+                        )
+                if switched_target:
+                    self._last_codex_autoswitch_at = now_mono
+                    self._drop_codex_aliases()
+                    suffix = f" ({switched_reason})" if switched_reason else ""
+                    _log(f"codex autoswitch -> {switched_target}{suffix}")
+                    self._force_sources_due()
+                    return self._collect_quota_rows()
+                return quota_rows
+            except Exception as exc:
+                _log(f"codex autoswitch engine failed: {_describe(exc)}")
+                return quota_rows
+
+        if not (callable(best_codex_row) and callable(safe_switch_codex_auth)):
+            return quota_rows
         active_row = next((r for r in live if r.is_active), None)
         if active_row is None:
             return quota_rows
@@ -8158,6 +8512,27 @@ class BackgroundWorker:
             _log(f"codex autoswitch failed: {_describe(exc)}")
         return quota_rows
 
+    def _note_limit_hit_slot(self, active_slot: int | None) -> tuple[float, bool]:
+        """``(seen_at, initial)`` of the active account, for the limit-hit block.
+
+        ``seen_at`` is the wall time this worker saw *active_slot* become the
+        active account, whoever moved the login there (this job, the engine's
+        own tick, a manual switch; another tool's switch counts from the next
+        pass). ``initial`` says it is the first account the worker ever saw.
+        While the login is on no known account nothing can be placed on one:
+        every stop keeps its one first wake, none repeats, and the account the
+        login comes back to, even the same one, starts a new time.
+        """
+        if active_slot is None:
+            self._limit_hit_slot_lost = self._limit_hit_slot is not None
+            return float("inf"), True
+        if active_slot != self._limit_hit_slot or self._limit_hit_slot_lost:
+            self._limit_hit_slot_initial = self._limit_hit_slot is None
+            self._limit_hit_slot = active_slot
+            self._limit_hit_slot_lost = False
+            self._limit_hit_slot_seen_at = float(self._limit_hit_wall())
+        return self._limit_hit_slot_seen_at, self._limit_hit_slot_initial
+
     def _run_accounts_job(self, *, force: bool, error_override: str | None = None) -> None:
         """Read claude-swap's usage store and (if enabled) tick autoswitch.
 
@@ -8169,11 +8544,21 @@ class BackgroundWorker:
         the 300 s cost cadence - and what makes it appear on a machine that has
         no ``claude_swap`` at all (SPEC-CODEX 5.5).
         """
+        cdx_autoswitch = bool(self._settings().get("codex_autoswitch_enabled", False))
         if self._accounts is None:
             quota = self._maybe_autoswitch_codex(self._collect_quota_rows())
             self._maybe_record_quota_samples((), quota)
-            if quota != self._snapshot.quota_rows:
-                self._publish(replace(self._snapshot, quota_rows=quota))
+            if (
+                quota != self._snapshot.quota_rows
+                or cdx_autoswitch != self._snapshot.codex_autoswitch_enabled
+            ):
+                self._publish(
+                    replace(
+                        self._snapshot,
+                        quota_rows=quota,
+                        codex_autoswitch_enabled=cdx_autoswitch,
+                    )
+                )
             return
         try:
             self._accounts.refresh(force=force)
@@ -8204,53 +8589,82 @@ class BackgroundWorker:
             fleet_snapshot = self._collect_fleet(rows, active)  # W3
             self._note_fleet_sessions(fleet_snapshot.sessions)
             active_slot = getattr(active, "slot", None) if active is not None else None
-            limited_keys = {
-                _session_limit_key(sess, active_slot)
-                for sess in fleet_snapshot.sessions
-                if bool(getattr(sess, "hit_rate_limit", False))
-                and (
-                    active_slot is None
-                    or getattr(sess, "owner_slot", None) is None
-                    or getattr(sess, "owner_slot", None) == active_slot
-                )
-            }
+            slot_seen_at, slot_initial = self._note_limit_hit_slot(active_slot)
+            limited_keys: set[tuple[int, str, int | None]] = set()
+            limited_here = False
+            for sess in fleet_snapshot.sessions:
+                if not bool(getattr(sess, "hit_rate_limit", False)):
+                    continue
+                owner_slot = getattr(sess, "owner_slot", None)
+                if not (active_slot is None or owner_slot is None or owner_slot == active_slot):
+                    continue
+                since = getattr(sess, "limit_since", None)
+                here = isinstance(since, (int, float)) and float(since) >= slot_seen_at
+                # A stop written before this account became active happened on the
+                # account the login was on then: it says nothing about this one.
+                # Only the first account this worker saw still counts an older
+                # stop, and only for the first wake; so does a stop with no time.
+                if not (here or slot_initial or since is None):
+                    continue
+                limited_keys.add(_session_limit_key(sess, active_slot))
+                limited_here = limited_here or here
             fleet_ok = not any(
                 "fleet unreadable" in str(note) for note in (fleet_snapshot.notes or ())
             )
             if fleet_ok:
                 self._seen_rate_limit_sessions.intersection_update(limited_keys)
             new_limited = limited_keys - self._seen_rate_limit_sessions
+            wake_label: str | None = None
             if new_limited and autoswitch:
                 self._seen_rate_limit_sessions.update(new_limited)
                 if not already_switched:
-                    notify_fn = getattr(self._accounts, "notify_local_limit_hit", None)
-                    if callable(notify_fn):
-                        try:
-                            notify_fn(kind="rate_limit")
-                        except Exception as exc:
-                            _log(f"notify_local_limit_hit failed: {_describe(exc)}")
-                    reactive_switched = self._accounts.evaluate_autoswitch()
-                    if reactive_switched:
-                        _log(f"autoswitch (local limit-hit) -> {reactive_switched}")
-                        self._accounts.refresh(force=True)
-                        rows = tuple(self._accounts.rows())
-                        active = self._accounts.active()
-                        if not error_override:
-                            error_override = self._accounts_diagnosis(rows)
-                        fleet_snapshot = self._collect_fleet(rows, active)
-                        self._note_fleet_sessions(fleet_snapshot.sessions)
-                        new_active_slot = getattr(active, "slot", None) if active is not None else None
-                        if new_active_slot != active_slot:
-                            self._seen_rate_limit_sessions.update(
-                                _session_limit_key(sess, new_active_slot)
-                                for sess in fleet_snapshot.sessions
-                                if bool(getattr(sess, "hit_rate_limit", False))
-                                and (
-                                    new_active_slot is None
-                                    or getattr(sess, "owner_slot", None) is None
-                                    or getattr(sess, "owner_slot", None) == new_active_slot
-                                )
+                    wake_label = "local limit-hit"
+            elif (
+                limited_here
+                and autoswitch
+                and not already_switched
+                and _active_stale_held_followers_of(self._accounts) > 0
+            ):
+                # A session that stays limited is seen once; while the 429 hold
+                # keeps the login in place, wake the switch again every 300 s,
+                # and only for a stop that happened on this account.
+                last_wake = self._limit_hit_last_wake_at
+                if last_wake is None or (
+                    self._limit_hit_monotonic() - last_wake >= _LIMIT_HIT_REWAKE_S
+                ):
+                    wake_label = "local limit-hit, repeat"
+            if wake_label is not None:
+                self._limit_hit_last_wake_at = self._limit_hit_monotonic()
+                notify_fn = getattr(self._accounts, "notify_local_limit_hit", None)
+                if callable(notify_fn):
+                    try:
+                        notify_fn(kind="rate_limit")
+                    except Exception as exc:
+                        _log(f"notify_local_limit_hit failed: {_describe(exc)}")
+                reactive_switched = self._accounts.evaluate_autoswitch()
+                if reactive_switched:
+                    _log(f"autoswitch ({wake_label}) -> {reactive_switched}")
+                    self._accounts.refresh(force=True)
+                    rows = tuple(self._accounts.rows())
+                    active = self._accounts.active()
+                    if not error_override:
+                        error_override = self._accounts_diagnosis(rows)
+                    fleet_snapshot = self._collect_fleet(rows, active)
+                    self._note_fleet_sessions(fleet_snapshot.sessions)
+                    new_active_slot = getattr(active, "slot", None) if active is not None else None
+                    if new_active_slot != active_slot:
+                        # The login moved now: a later stop happens on the new account.
+                        self._note_limit_hit_slot(new_active_slot)
+                        self._seen_rate_limit_sessions.update(
+                            _session_limit_key(sess, new_active_slot)
+                            for sess in fleet_snapshot.sessions
+                            if bool(getattr(sess, "hit_rate_limit", False))
+                            and (
+                                new_active_slot is None
+                                or getattr(sess, "owner_slot", None) is None
+                                or getattr(sess, "owner_slot", None) == new_active_slot
                             )
+                        )
             quota = self._maybe_autoswitch_codex(self._collect_quota_rows())
             self._maybe_record_quota_samples(rows, quota)
             self._publish(
@@ -8278,6 +8692,8 @@ class BackgroundWorker:
                     fable_burn_eta_minutes=_fable_burn_eta_minutes_of(self._accounts),
                     fable_burn_rate_pct_per_min=_fable_burn_rate_pct_per_min_of(self._accounts),
                     autoswitch_strategy=self._read_autoswitch_strategy(),
+                    active_stale_held_followers=_active_stale_held_followers_of(self._accounts),
+                    codex_autoswitch_enabled=cdx_autoswitch,
                     **self._ownership_env_fields(),
                 )
             )
@@ -9666,6 +10082,7 @@ class CCUsageWidgetApp(rumps.App):
         self._snapshot = UiSnapshot(
             settings=normalized,
             autoswitch_enabled=bool(normalized["autoswitch_enabled"]),
+            codex_autoswitch_enabled=bool(normalized.get("codex_autoswitch_enabled", False)),
             wiring_errors=tuple(wiring_errors),
         )
         self._dirty = False
@@ -9783,7 +10200,7 @@ class CCUsageWidgetApp(rumps.App):
         self._worker.attach_notifier(
             notify_mod.build_notifier(settings=lambda: self.snapshot().settings, log=_log)
         )
-        self._worker.attach_ownership_env_probe(OwnershipEnvProbe())
+        self._worker.attach_ownership_env_probe(OwnershipEnvProbe(backup_dir=self._worker._backup_dir))
         self._attach_self_restart()
         self._worker.submit(_CMD_WIRE_SOURCES, None)
         self._worker.start()
@@ -14847,7 +15264,12 @@ class CCUsageWidgetApp(rumps.App):
                 self._worker.submit(_CMD_SET_SETTING, (k, v))
             return
         with self._lock:
-            self._snapshot = replace(self._snapshot, settings=dict(new_settings))
+            snap_kw: dict[str, Any] = {"settings": dict(new_settings)}
+            if "codex_autoswitch_enabled" in new_settings:
+                snap_kw["codex_autoswitch_enabled"] = bool(
+                    new_settings.get("codex_autoswitch_enabled", False)
+                )
+            self._snapshot = replace(self._snapshot, **snap_kw)
             snap_now = self._snapshot
         self._sync_status_icon(snap_now)
         self.title = self.render_title(snap_now)

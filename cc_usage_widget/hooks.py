@@ -31,9 +31,14 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib as _tomllib
+except Exception:  # pragma: no cover - Python 3.11+ stdlib
+    _tomllib = None  # type: ignore[assignment]
 
 # The ONE version gate for CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG lives in accounts
 # (review SHOULD 5): these names are that function and that constant, re-exported
@@ -54,6 +59,25 @@ HOOK_MARKER_PREFIX = "# belkins-compact-hook:"
 PRECOMPACT_MARKER = f"{HOOK_MARKER_PREFIX}PreCompact"
 SESSIONSTART_MARKER = f"{HOOK_MARKER_PREFIX}SessionStart"
 
+MEMORY_GATE_MATCHER = "Agent|Task|Workflow"
+MEMORY_GATE_MARKER_PREFIX = "# belkins-memory-gate:"
+MEMORY_GATE_MARKER = f"{MEMORY_GATE_MARKER_PREFIX}PreToolUse"
+MEMORY_GATE_TIMEOUT = 120
+MEMORY_GATE_SCRIPT_NAME = "agent_memory_gate.py"
+
+SETUP_RECOMMENDED_KEYS: tuple[str, ...] = (
+    "shim",
+    "hooks",
+    "memory_gate",
+    "handoff_skill",
+    "strategy_weekly_first",
+    "fable_guard",
+)
+"""The recommended protections ``setup_readiness`` scores. Codex auto-switch is not one of them: it
+lets the panel replace the Codex login by itself, so it stays opt-in and is reported under
+``optional``, never as missing."""
+
+_MAX_READONLY_BYTES = 512 * 1024
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
@@ -83,6 +107,25 @@ def armed_file_path(widget_home: Path | None = None) -> Path:
 def backup_settings_path(settings_path: Path) -> Path:
     """Return the backup path for *settings_path* written before first edit."""
     return settings_path.with_name(f"{settings_path.name}.belkins.bak")
+
+
+def backup_memory_gate_path(settings_path: Path) -> Path:
+    """Return the memory-gate backup path for *settings_path* written before first edit."""
+    return settings_path.with_name(f"{settings_path.name}.belkins-gate.bak")
+
+
+def default_memory_gate_script(widget_home: Path | None = None) -> Path:
+    """Resolve ``tools/agent_memory_gate.py`` preferring an existing script under
+    *widget_home* or the installed package root."""
+    if widget_home is not None:
+        candidate = Path(widget_home).expanduser() / "tools" / MEMORY_GATE_SCRIPT_NAME
+        if candidate.is_file():
+            return candidate
+    repo_candidate = Path(__file__).resolve().parents[1] / "tools" / MEMORY_GATE_SCRIPT_NAME
+    if repo_candidate.is_file():
+        return repo_candidate
+    base = Path(widget_home).expanduser() if widget_home is not None else default_widget_home()
+    return base / "tools" / MEMORY_GATE_SCRIPT_NAME
 
 
 def parse_semver(version: str | None) -> tuple[int, int, int] | None:
@@ -533,8 +576,10 @@ def install_hooks(
         if already_had_belkins and merged == data:
             return None
         # Save backup before first edit (only when transitioning from uninstalled -> installed).
+        # Never overwrite an existing pristine backup while the memory gate hook is installed.
         if orig_bytes is not None and not already_had_belkins:
-            _atomic_write_bytes(bak_path, orig_bytes, mode=0o600)
+            if not _has_memory_gate_hooks(data) or not bak_path.is_file():
+                _atomic_write_bytes(bak_path, orig_bytes, mode=0o600)
         rendered = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         return rendered, orig_mode
 
@@ -572,21 +617,10 @@ def uninstall_hooks(
         stripped, removed = _strip_belkins_hooks(cur_data)
         if not removed:
             return None
-        if bak_path.is_file():
-            try:
-                bak_bytes = bak_path.read_bytes()
-                bak_data = json.loads(bak_bytes.decode("utf-8"))
-                if isinstance(bak_data, dict):
-                    bak_without_empty_hooks = (
-                        {k: v for k, v in bak_data.items() if k != "hooks"}
-                        if bak_data.get("hooks") == {}
-                        else bak_data
-                    )
-                    if stripped == bak_data or stripped == bak_without_empty_hooks:
-                        restored[0] = True
-                        return bak_bytes, cur_mode
-            except Exception:
-                restored[0] = False
+        exact = _matching_backup_bytes(stripped, (bak_path, backup_memory_gate_path(s_path)))
+        if exact is not None:
+            restored[0] = True
+            return exact, cur_mode
         rendered = (json.dumps(stripped, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         return rendered, cur_mode
 
@@ -595,3 +629,618 @@ def uninstall_hooks(
     status["changed"] = changed
     status["restored_exact"] = bool(changed and restored[0])
     return status
+
+
+# ---------------------------------------------------------------------------
+# Agent Memory Gate PreToolUse Hook, Codex Gate Inspector & Setup Readiness
+# ---------------------------------------------------------------------------
+
+
+def _matching_backup_bytes(
+    stripped: dict[str, Any],
+    candidates: tuple[Path, ...],
+) -> bytes | None:
+    """Return the exact backup bytes when any candidate backup equals *stripped*."""
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            bak_bytes = cand.read_bytes()
+            bak_data = json.loads(bak_bytes.decode("utf-8"))
+            if isinstance(bak_data, dict):
+                bak_without_empty_hooks = (
+                    {k: v for k, v in bak_data.items() if k != "hooks"}
+                    if bak_data.get("hooks") == {}
+                    else bak_data
+                )
+                if stripped == bak_data or stripped == bak_without_empty_hooks:
+                    return bak_bytes
+        except Exception:
+            continue
+    return None
+
+
+def _coerce_settings_path(settings_path: Path | str | None) -> Path:
+    return Path(settings_path).expanduser() if settings_path is not None else default_settings_path()
+
+
+def _is_memory_gate_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    cmd = entry.get("command")
+    if not isinstance(cmd, str):
+        return False
+    return MEMORY_GATE_MARKER_PREFIX in cmd or MEMORY_GATE_SCRIPT_NAME in cmd
+
+
+def _has_belkins_compact_hooks(data: dict[str, Any]) -> bool:
+    hooks_obj = data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False
+    for event_name in ("PreCompact", "SessionStart"):
+        groups = hooks_obj.get(event_name)
+        if isinstance(groups, list) and any(_group_contains_belkins_hook(g) for g in groups):
+            return True
+    return False
+
+
+def _has_memory_gate_hooks(data: dict[str, Any]) -> bool:
+    hooks_obj = data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False
+    groups = hooks_obj.get("PreToolUse")
+    return isinstance(groups, list) and bool(_memory_gate_commands(groups))
+
+
+def _memory_gate_commands(groups: list[Any]) -> list[str]:
+    out: list[str] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        inner = group.get("hooks")
+        items = inner if isinstance(inner, list) else [group]
+        out.extend(item["command"] for item in items if _is_memory_gate_entry(item))
+    return out
+
+
+def _extract_memory_gate_script(cmd: str) -> Path | None:
+    """Extract the script path from an installed memory-gate shell command."""
+    try:
+        tokens = shlex.split(cmd, comments=True)
+    except ValueError:
+        tokens = cmd.split()
+    for token in reversed(tokens):
+        cleaned = token.rstrip(";")
+        if cleaned.endswith(MEMORY_GATE_SCRIPT_NAME):
+            return Path(cleaned).expanduser()
+    return None
+
+
+def build_memory_gate_command(
+    script_path: Path | str | None = None,
+    *,
+    widget_home: Path | None = None,
+) -> str:
+    """Build the fail-open PreToolUse command calling ``tools/agent_memory_gate.py``."""
+    script = (
+        Path(script_path).expanduser()
+        if script_path is not None
+        else default_memory_gate_script(widget_home)
+    )
+    q_script = shlex.quote(str(script))
+    return f"test -f {q_script} || exit 0; python3 -I {q_script} {MEMORY_GATE_MARKER}"
+
+
+def _desired_memory_gate_group(
+    script_path: Path | str | None = None,
+    *,
+    widget_home: Path | None = None,
+) -> dict[str, Any]:
+    return {
+        "matcher": MEMORY_GATE_MATCHER,
+        "hooks": [
+            {
+                "type": "command",
+                "command": build_memory_gate_command(script_path, widget_home=widget_home),
+                "timeout": MEMORY_GATE_TIMEOUT,
+            }
+        ],
+    }
+
+
+def _strip_memory_gate_hooks(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Return a deep-copied dict with ONLY Belkins' ``PreToolUse`` memory-gate entry removed."""
+    cloned = json.loads(json.dumps(data))
+    hooks_obj = cloned.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return cloned, False
+
+    groups = hooks_obj.get("PreToolUse")
+    if not isinstance(groups, list):
+        return cloned, False
+
+    removed = False
+    new_groups: list[Any] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            new_groups.append(group)
+            continue
+        if _is_memory_gate_entry(group):
+            removed = True
+            continue
+        inner = group.get("hooks")
+        if isinstance(inner, list):
+            filtered = [item for item in inner if not _is_memory_gate_entry(item)]
+            if len(filtered) != len(inner):
+                removed = True
+            if filtered:
+                g_copy = dict(group)
+                g_copy["hooks"] = filtered
+                new_groups.append(g_copy)
+            elif len(filtered) == len(inner):
+                new_groups.append(group)
+        else:
+            new_groups.append(group)
+
+    if new_groups:
+        hooks_obj["PreToolUse"] = new_groups
+    elif removed:
+        hooks_obj.pop("PreToolUse", None)
+
+    if removed and not hooks_obj:
+        cloned.pop("hooks", None)
+    return cloned, removed
+
+
+def memory_gate_status(
+    settings_path: Path | str | None = None,
+    *,
+    script_path: Path | str | None = None,
+    widget_home: Path | None = None,
+) -> dict[str, Any]:
+    """Zero-subprocess, fail-soft inspection of the Claude Code memory-gate hook."""
+    s_path = _coerce_settings_path(settings_path)
+    installed = False
+    detected_script: Path | None = None
+
+    try:
+        if s_path.is_file():
+            raw_bytes = s_path.read_bytes()
+            if len(raw_bytes) <= _MAX_READONLY_BYTES:
+                raw = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(raw, dict):
+                    hooks_obj = raw.get("hooks")
+                    if isinstance(hooks_obj, dict):
+                        groups = hooks_obj.get("PreToolUse")
+                        if isinstance(groups, list):
+                            cmds = _memory_gate_commands(groups)
+                            if cmds:
+                                installed = True
+                                detected_script = _extract_memory_gate_script(cmds[0])
+    except Exception:
+        installed = False
+        detected_script = None
+
+    if script_path is not None:
+        resolved_script = Path(script_path).expanduser()
+    elif detected_script is not None:
+        resolved_script = detected_script
+    else:
+        resolved_script = default_memory_gate_script(widget_home)
+
+    try:
+        script_exists = resolved_script.is_file()
+    except OSError:
+        script_exists = False
+
+    return {
+        "installed": installed,
+        "script_exists": script_exists,
+        "script_path": str(resolved_script),
+    }
+
+
+def install_memory_gate(
+    settings_path: Path | str | None = None,
+    script_path: Path | str | None = None,
+    *,
+    widget_home: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically install the ``PreToolUse`` Agent/Task/Workflow memory-gate hook.
+
+    Uses the same symlink-following, bounded-lock, 3-read CAS, backup-first protocol
+    as :func:`install_hooks`. Idempotent and preserves all user & compaction hooks.
+    """
+    s_path = _coerce_settings_path(settings_path)
+    home = widget_home or default_widget_home()
+    resolved_script = (
+        Path(script_path).expanduser()
+        if script_path is not None
+        else default_memory_gate_script(home)
+    )
+    bak_path = backup_settings_path(s_path)
+    gate_bak_path = backup_memory_gate_path(s_path)
+    desired_group = _desired_memory_gate_group(resolved_script, widget_home=home)
+
+    def plan(orig_bytes: bytes | None, target: Path) -> tuple[bytes, int] | None:
+        data = _parse_settings(orig_bytes, s_path) if orig_bytes is not None else {}
+        orig_mode = _file_mode(target) if orig_bytes is not None else 0o600
+        stripped, already_had_gate = _strip_memory_gate_hooks(data)
+
+        merged = json.loads(json.dumps(stripped))
+        hooks_obj = merged.get("hooks")
+        if not isinstance(hooks_obj, dict):
+            hooks_obj = {}
+            merged["hooks"] = hooks_obj
+        existing_groups = hooks_obj.get("PreToolUse")
+        if not isinstance(existing_groups, list):
+            existing_groups = []
+        existing_groups.append(desired_group)
+        hooks_obj["PreToolUse"] = existing_groups
+
+        if already_had_gate and merged == data:
+            return None
+        if orig_bytes is not None and not already_had_gate:
+            _atomic_write_bytes(gate_bak_path, orig_bytes, mode=0o600)
+            if not _has_belkins_compact_hooks(data) and not bak_path.is_file():
+                _atomic_write_bytes(bak_path, orig_bytes, mode=0o600)
+        rendered = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        return rendered, orig_mode
+
+    changed = _edit_settings(s_path, plan)
+    status = memory_gate_status(s_path, script_path=resolved_script, widget_home=home)
+    status["changed"] = changed
+    status["settings_path"] = str(s_path)
+    status["backup_path"] = (
+        str(gate_bak_path)
+        if gate_bak_path.is_file()
+        else (str(bak_path) if bak_path.is_file() else None)
+    )
+    return status
+
+
+def uninstall_memory_gate(
+    settings_path: Path | str | None = None,
+    *,
+    script_path: Path | str | None = None,
+    widget_home: Path | None = None,
+) -> dict[str, Any]:
+    """Remove ONLY Belkins' memory-gate ``PreToolUse`` entry cleanly.
+
+    Preserves all user hooks and compaction hooks, restoring byte-identical original
+    bytes whenever no other keys changed between install and uninstall.
+    """
+    s_path = _coerce_settings_path(settings_path)
+    home = widget_home or default_widget_home()
+    bak_path = backup_settings_path(s_path)
+    gate_bak_path = backup_memory_gate_path(s_path)
+
+    if not s_path.is_file():
+        status = memory_gate_status(s_path, script_path=script_path, widget_home=home)
+        status["changed"] = False
+        status["restored_exact"] = False
+        return status
+
+    restored: list[bool] = [False]
+
+    def plan(cur_bytes: bytes | None, target: Path) -> tuple[bytes, int] | None:
+        restored[0] = False
+        if cur_bytes is None:
+            return None
+        cur_mode = _file_mode(target)
+        cur_data = _parse_settings(cur_bytes, s_path)
+        stripped, removed = _strip_memory_gate_hooks(cur_data)
+        if not removed:
+            return None
+        exact = _matching_backup_bytes(stripped, (gate_bak_path, bak_path))
+        if exact is not None:
+            restored[0] = True
+            return exact, cur_mode
+        rendered = (json.dumps(stripped, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        return rendered, cur_mode
+
+    changed = _edit_settings(s_path, plan)
+    status = memory_gate_status(s_path, script_path=script_path, widget_home=home)
+    status["changed"] = changed
+    status["restored_exact"] = bool(changed and restored[0])
+    return status
+
+
+def _count_codex_hook_entries(hooks_doc: Mapping[str, Any]) -> tuple[bool, int]:
+    """Return ``(has_memory_gate, total_command_hooks)`` from parsed Codex ``hooks.json``."""
+    hooks_obj = hooks_doc.get("hooks")
+    if not isinstance(hooks_obj, Mapping):
+        return False, 0
+    has_gate = False
+    total = 0
+    for event_name, groups in hooks_obj.items():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, Mapping):
+                continue
+            inner = group.get("hooks")
+            items = inner if isinstance(inner, list) else [group]
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                cmd = item.get("command")
+                if isinstance(cmd, str) and cmd.strip():
+                    total += 1
+                    if event_name == "PreToolUse" and MEMORY_GATE_SCRIPT_NAME in cmd:
+                        has_gate = True
+    return has_gate, total
+
+
+def _inspect_codex_trust_state(hooks_state: Any, *, depth: int = 0) -> tuple[int, bool]:
+    """Walk Codex ``[hooks.state]`` table read-only.
+
+    Returns ``(trusted_hash_count, explicit_gate_trusted)``.
+    """
+    if depth > 4 or not isinstance(hooks_state, Mapping):
+        return 0, False
+    count = 0
+    explicit_gate = False
+    for key, val in hooks_state.items():
+        k_low = str(key).lower()
+        if k_low == "trusted_hash" and isinstance(val, str) and val.strip():
+            count += 1
+        elif k_low == "trusted_hashes" and isinstance(val, list):
+            count += sum(1 for v in val if isinstance(v, str) and v.strip())
+        elif isinstance(val, Mapping):
+            sub_count, sub_explicit = _inspect_codex_trust_state(val, depth=depth + 1)
+            count += sub_count
+            if sub_explicit or (sub_count > 0 and "agent_memory_gate" in k_low):
+                explicit_gate = True
+            else:
+                cmd_val = val.get("command")
+                if sub_count > 0 and isinstance(cmd_val, str) and MEMORY_GATE_SCRIPT_NAME in cmd_val:
+                    explicit_gate = True
+    return count, explicit_gate
+
+
+def codex_gate_status(home: Path | str | None = None) -> dict[str, Any]:
+    """READ-ONLY inspection of Codex ``hooks.json`` and ``config.toml`` ``[hooks.state]``.
+
+    Never writes ``[hooks.state]`` trust hashes (SPEC-CAPACITY section 20), runs zero
+    subprocesses, and emits no filesystem paths or PII in ``note``.
+    """
+    base_home = Path(home).expanduser() if home is not None else Path.home()
+    codex_dir = base_home / ".codex"
+    hooks_json = codex_dir / "hooks.json"
+    config_toml = codex_dir / "config.toml"
+
+    try:
+        if not codex_dir.is_dir():
+            return {
+                "hooks_configured": False,
+                "trusted": False,
+                "note": "Codex config directory not found.",
+            }
+    except OSError:
+        return {
+            "hooks_configured": False,
+            "trusted": False,
+            "note": "Codex config directory unreadable.",
+        }
+
+    hooks_configured = False
+    total_hooks = 0
+    try:
+        if hooks_json.is_file():
+            raw = hooks_json.read_bytes()
+            if len(raw) <= _MAX_READONLY_BYTES:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, Mapping):
+                    hooks_configured, total_hooks = _count_codex_hook_entries(parsed)
+    except Exception:
+        hooks_configured = False
+        total_hooks = 0
+
+    if not hooks_configured:
+        return {
+            "hooks_configured": False,
+            "trusted": False,
+            "note": (
+                "Memory gate not configured in Codex hooks.json; add "
+                "agent_memory_gate.py --codex manually and review hooks in Codex."
+            ),
+        }
+
+    trusted = False
+    try:
+        if config_toml.is_file() and _tomllib is not None:
+            raw_toml = config_toml.read_bytes()
+            if len(raw_toml) <= _MAX_READONLY_BYTES:
+                toml_doc = _tomllib.loads(raw_toml.decode("utf-8"))
+                if isinstance(toml_doc, Mapping):
+                    hooks_tbl = toml_doc.get("hooks")
+                    state_tbl = hooks_tbl.get("state") if isinstance(hooks_tbl, Mapping) else None
+                    trust_count, explicit_gate = _inspect_codex_trust_state(state_tbl)
+                    if explicit_gate or (trust_count > 0 and (total_hooks == 0 or trust_count >= total_hooks)):
+                        trusted = True
+    except Exception:
+        trusted = False
+
+    if trusted:
+        return {
+            "hooks_configured": True,
+            "trusted": True,
+            "note": "Codex memory gate configured and [hooks.state] trust records present in config.toml.",
+        }
+    return {
+        "hooks_configured": True,
+        "trusted": False,
+        "note": (
+            "Codex memory gate configured in hooks.json, but [hooks.state] trust record is "
+            "missing or incomplete — review and trust hooks in Codex (Belkins never writes config.toml)."
+        ),
+    }
+
+
+def _read_registry_claude_version(user_home: Path, *, limit: int = 64) -> str | None:
+    """Zero-subprocess read of highest ``version`` in ``~/.claude/sessions/*.json``."""
+    try:
+        sessions_dir = user_home / ".claude" / "sessions"
+        if not sessions_dir.is_dir():
+            return None
+        best: tuple[int, int, int] | None = None
+        for idx, path in enumerate(sorted(sessions_dir.glob("*.json"))):
+            if idx >= limit:
+                break
+            try:
+                raw = path.read_bytes()
+                if len(raw) > 65536:
+                    continue
+                doc = json.loads(raw.decode("utf-8"))
+            except Exception:
+                continue
+            parsed = parse_semver(doc.get("version")) if isinstance(doc, Mapping) else None
+            if parsed is not None and (best is None or parsed > best):
+                best = parsed
+        return None if best is None else f"{best[0]}.{best[1]}.{best[2]}"
+    except Exception:
+        return None
+
+
+def _read_cswap_strategy(backup_dir: Path) -> str:
+    """Zero-subprocess, fail-soft read of ``autoswitch.strategy`` with local overlay."""
+    strategy = "best"
+    for name in ("settings.json", "settings.local.json"):
+        path = backup_dir / name
+        try:
+            if not path.is_file():
+                continue
+            raw = path.read_bytes()
+            if len(raw) > _MAX_READONLY_BYTES:
+                continue
+            text = raw.decode("utf-8").strip()
+            if not text:
+                continue
+            doc = json.loads(text)
+            if isinstance(doc, Mapping):
+                auto = doc.get("autoswitch")
+                if isinstance(auto, Mapping):
+                    val = auto.get("strategy")
+                    if isinstance(val, str) and val.strip():
+                        strategy = val.strip().lower()
+        except Exception:
+            continue
+    return strategy
+
+
+def _read_widget_settings_readonly(widget_home: Path) -> dict[str, Any]:
+    """Zero-subprocess, fail-soft read of ``WIDGET_HOME/settings.json``."""
+    path = widget_home / "settings.json"
+    try:
+        if not path.is_file():
+            return {}
+        raw = path.read_bytes()
+        if len(raw) > _MAX_READONLY_BYTES:
+            return {}
+        doc = json.loads(raw.decode("utf-8"))
+        return dict(doc) if isinstance(doc, Mapping) else {}
+    except Exception:
+        return {}
+
+
+def setup_readiness(
+    home: Path | str | None = None,
+    widget_home: Path | str | None = None,
+    settings: Mapping[str, Any] | None = None,
+    strategy: str | None = None,
+    *,
+    claude_version: str | None = None,
+    shims_dir: Path | str | None = None,
+    backup_dir: Path | str | None = None,
+    shim_installed: bool | None = None,
+    hooks_installed: bool | None = None,
+) -> dict[str, Any]:
+    """Return a pure, zero-PII, zero-subprocess readiness checklist dict.
+
+    Inspects the 6 recommended Belkins protections (``shim``, ``hooks``, ``memory_gate``,
+    ``handoff_skill``, ``strategy_weekly_first``, ``fable_guard``) plus the opt-in
+    ``account_dialog_off`` state and ``account_dialog_supported`` capability. Codex
+    auto-switch is reported under ``optional`` and never counts toward the score.
+    """
+    user_home = Path(home).expanduser() if home is not None else Path.home()
+    if widget_home is not None:
+        w_home = Path(widget_home).expanduser()
+    elif home is not None:
+        w_home = user_home / ".claude" / "cc-usage-widget"
+    else:
+        w_home = default_widget_home()
+
+    claude_settings = user_home / ".claude" / "settings.json"
+
+    if shim_installed is not None:
+        shim_ok = bool(shim_installed)
+    else:
+        try:
+            sdir = Path(shims_dir).expanduser() if shims_dir is not None else (w_home / "shims")
+            # Both shims, as `bswap doctor` and `bswap setup` count them, so every surface agrees.
+            shim_ok = (sdir / "claude").is_file() and (sdir / "codex").is_file()
+        except OSError:
+            shim_ok = False
+
+    if hooks_installed is not None:
+        hooks_ok = bool(hooks_installed)
+    else:
+        try:
+            hst = hooks_status(settings_path=claude_settings, widget_home=w_home)
+            hooks_ok = bool(hst.get("installed"))
+        except Exception:
+            hooks_ok = False
+
+    try:
+        mg = memory_gate_status(settings_path=claude_settings, widget_home=w_home)
+        gate_ok = bool(mg.get("installed"))
+    except Exception:
+        gate_ok = False
+
+    try:
+        handoff_ok = (user_home / ".claude" / "skills" / "handoff" / "SKILL.md").is_file()
+    except OSError:
+        handoff_ok = False
+
+    if strategy is not None:
+        eff_strategy = str(strategy).strip().lower()
+    else:
+        bdir = Path(backup_dir).expanduser() if backup_dir is not None else (user_home / ".claude-swap-backup")
+        eff_strategy = _read_cswap_strategy(bdir)
+    weekly_first_ok = eff_strategy == "weekly-first"
+
+    cfg: Mapping[str, Any] = (
+        settings if settings is not None else _read_widget_settings_readonly(w_home)
+    )
+    fable_ok = bool(cfg.get("belkins_fable_guard", True))
+    codex_auto_ok = bool(cfg.get("codex_autoswitch_enabled", False))
+    dialog_off_ok = bool(cfg.get("account_dialog_off", False))
+
+    eff_ver = claude_version if claude_version is not None else _read_registry_claude_version(user_home)
+    try:
+        dialog_sup_ok = bool(account_dialog_off_supported(eff_ver))
+    except Exception:
+        dialog_sup_ok = False
+
+    items: dict[str, bool] = {
+        "shim": shim_ok,
+        "hooks": hooks_ok,
+        "memory_gate": gate_ok,
+        "handoff_skill": handoff_ok,
+        "strategy_weekly_first": weekly_first_ok,
+        "fable_guard": fable_ok,
+        "account_dialog_off": dialog_off_ok,
+        "account_dialog_supported": dialog_sup_ok,
+    }
+    missing = [key for key in SETUP_RECOMMENDED_KEYS if not items[key]]
+    total = len(SETUP_RECOMMENDED_KEYS)
+    score = total - len(missing)
+    return {
+        "ready": len(missing) == 0,
+        "score": score,
+        "total": total,
+        "missing": missing,
+        "items": items,
+        "optional": {"codex_autoswitch": codex_auto_ok},
+    }
