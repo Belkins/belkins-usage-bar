@@ -59,7 +59,7 @@ coming before it lands.
 bars, with real reset times and an *ahead of pace* warning when you're burning
 faster than the window refills. Click any account to switch to it. Optional
 auto-switch moves you off an account before it hits the wall.
-*Account features need [claude-swap](https://github.com/realiti4/claude-swap) (compatible through `v1.3.0`, including non-disruptive scratch-profile `bswap login [slot]`, `settings.local.json` overlays, `40%` 5h threshold floor, expired-window guards, priority tiers, all 4 rotation strategies, Ultra/lapsed plan detection, and corporate proxy/CA forwarding); everything else works without it.*
+*Account features need [claude-swap](https://github.com/realiti4/claude-swap) (tested through `v1.5.0`, including non-disruptive scratch-profile `bswap login [slot]`, `settings.local.json` overlays, `40%` 5h threshold floor, expired-window guards, priority tiers, all 4 rotation strategies, Ultra/lapsed plan detection, and corporate proxy/CA forwarding); everything else works without it.*
 
 **Codex** — your weekly subscription quota, read from the local rollout logs.
 Optionally, one live row **per Codex account** — see below.
@@ -103,7 +103,7 @@ bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refres
 Check your installed **Belkins Usage Panel** and runtime versions anytime:
 
 ```bash
-bswap version          # e.g. Belkins Usage Panel v1.6.2 (runtime v1.5.0)
+bswap version          # e.g. Belkins Usage Panel v1.6.3 (runtime v1.5.0)
 bswap --version        # or: bswap -V
 bswap version --json   # structured JSON (never prints update notices on stderr)
 ```
@@ -134,7 +134,7 @@ The bar draws five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`. `Evo` and `V
 
 - **`Hub` (Minimalist Party Showcase & Telemetry)**:
   - **Conditional Update Banner**: When a newer Belkins Usage Panel (or runtime) release is ready, a compact `36pt` **`Update Ready · Belkins Usage Panel vX.Y.Z`** banner appears at the top of `Hub` across all 4 Hub views with a one-click **`Update ▸`** pill (clicking the text opens the release notes). Hidden completely when up to date or disabled.
-  - **Belkins Companion Hero & Slim Hero Mode**: Calm, minimalist companion showcase (`Belkins Prime  Lv.89`, `Apex Sovereign · ✦ 12.7K`, and an uninterrupted `178pt` gold XP bar) paired with a glowing hexagonal game medallion — or flip **`Slim Hero`** (`belkins_slim_hero`) in `Settings` to collapse the hero into an ultra-compact `38pt` single-line bar for small laptop screens.
+  - **Belkins Companion Hero & Slim Hero Mode**: by default the hero is an ultra-compact `34pt` single-line bar (**`Slim Hero`**, `belkins_slim_hero`, on by default). Switch it off, with `Slim` in `Settings` or the hero's own pill, for the `68pt` calm, minimalist companion showcase (`Belkins Prime  Lv.89`, `Apex Sovereign · ✦ 12.7K`, and an uninterrupted `178pt` gold XP bar) paired with a glowing hexagonal game medallion; on the Luxury Hub the hero stays slim while the update banner, the Antigravity strip and Reset Radar are all showing.
   - **Claude & Codex Party Cards + Antigravity Summary Strip**: Single-line header (`✦ Claude · 3/9` + `[⚡ Best]` + `[⚡ Auto 85% ▾]`), recessed active account showcase (`● podol` + `45% free` + `5.5pt` stamina gauge + concise window summary), up to 2 ready standby accounts (`● callowayrupert NEXT  100% free`), a 1-line summary footer (`4 need re-login · +2 more  All ▸`), and a compact `36pt` Antigravity & Gemini availability strip (shown across all 4 Hub views, clicking straight into `AGY`).
   - **Sleek Telemetry Strip**: Two single-line glass pills at the bottom of the Hub (`⚡ Today  $388` and `✦ 30d  $58.1K`).
   - **4 Switchable Hub View Styles**: Switch anytime in `Settings` between **`Luxury`** (`luxury`, Minimalist Party Showcase, default), **`Full Party`** (`detailed`, Full Party Roster), **`2×2 Bento`** (`bento`, 2-Column Game Deck), and **`CleanMac`** (`cleanmymac`, Clean Gauge Rings).
@@ -156,8 +156,8 @@ The bar draws five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`. `Evo` and `V
   - **`⚔️ Relics & Lab`**: `Cool-Down Cell`, repeatable `Overclock Serum` (`+60K XP & +20 ATK` per serum), `Deal Closer Visor`, `Plasma Token Blade`, `Sovereign Crown`, and `Prismatic Core` (mutates your Companion into its ★ Prismatic gold/violet/cyan palette!).
   - **`🎨 Skins & Bots`**: `Solar Forge Pad`, `Emerald Grove Pad`, `Void Nebula Pad`, `Cyber Halo Aura`, `Mini-Drone Sidekick`, and `Cyber Arcade UI Skin` (reskins all menu cards into a Gold Arcade Console!).
 - **`Settings` Tab (Compact 2-Sub-Tab Control Center: `Display` | `Engine & Updates`)**:
-  - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`) + `Slim Hero` toggle (`belkins_slim_hero`), **`THEME`** 5-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller default, `Bolt`, `Crown`, `Flame`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
-  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.6.2` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
+  - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`), **`THEME`** 6-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Glance`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller, `Sprite`, `Bolt` default, `Crown`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
+  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, `Slim: ON/OFF` (`belkins_slim_hero`), `Tail: ON/OFF` (`belkins_native_tail`, the classic menu tail at the bottom of the dropdown), a compact **Version & Update Row** (`Belkins Usage Panel v1.6.3` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
 
 ### `bswap` / `belkins` Interactive TUI & CLI Reference
 
@@ -281,7 +281,7 @@ tools. Every reset reads the same way everywhere: `↺ 14:50` today, `↺ Thu
 bars are one submenu away (**All Claude bars ▸**, **All Codex bars ▸**).
 
 **Settings ▸ Theme** (`menu_theme`) picks how the dropdown is drawn:
-**Belkins ⚡ (Companion & Party)** (default: Minimalist Luxury Companion Hero, Claude & Codex Party Showcase with 4 switchable Hub views, Antigravity & Gemini Models Availability (`AGY`), Boss Raid Arena, 14-Trophy Hall of Fame, Spark Vault `✦ CR`, and **7 interactive in-menu tabs** — `Hub`, `Claude`, `Codex`, `AGY`, `Evo`, `Vault`, and `Settings`), **Cards** (one rounded panel per provider, the active account large,
+**Belkins ⚡ (Companion & Party)** (default: Minimalist Luxury Companion Hero, Claude & Codex Party Showcase with 4 switchable Hub views, Antigravity & Gemini Models Availability (`AGY`), Boss Raid Arena, 14-Trophy Hall of Fame, Spark Vault `✦ CR`, and five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`, with `Evo` and `Vault` behind the header pills and `Settings` behind the dock's gear), **Cards** (one rounded panel per provider, the active account large,
 the others one line each), **Apple** (the
 language of Control Center: hero lines, section headers, symbols, two-line
 rows), **Dense** (every account on one aligned line; the shortest menu), or the
@@ -531,7 +531,7 @@ It notifies on:
 | a model with **no published rate** reaching `unpriced_alert_min_tokens` today (default 1,000,000; 0 = off) | `Usage Bar · unpriced model · Codex gpt-… · 2.0M tokens today, counted at $0 (no published rate)` |
 | a Codex **reset credit** becoming usable | `Codex reset available · vlad: 1 reset credit usable now — weekly 87%` |
 | **all accounts exhausted** or an **unmanaged login** blocking auto-switch | standing alert verdict (`all accounts exhausted · soonest …` / `… isn't in the pool`) |
-| **Use-It-Or-Lose-It** (`expiring_quota_alert_enabled`, off by default) | a weekly window resetting within 12 h with ≥ 40 % unused capacity |
+| **Use-It-Or-Lose-It** (`expiring_quota_alert_enabled`, on by default) | a weekly window resetting within 12 h with ≥ 35 % unused capacity |
 | a live Claude Code session **asks which account to use** (`notify_session_asking`, on), once per ask | `… · session asks for an account`: `Session <folder> is waiting for you to pick an account — answer it in that session` |
 | a live session **lost its thinking** to an account change (`notify_thinking_dropped`, on), once per drop | `… · session lost its thinking`: `Session <folder> cannot use its thinking from another organization and goes on without it` |
 | **Belkins Usage Panel update ready** (`update_check_enabled`, once per release; skipped for `BELKINS_MOCK_UPDATE_VERSION` previews) | `Belkins Usage Panel vX.Y.Z ready · New version available · Run bswap update or click Update in Belkins Usage Panel` |
@@ -571,8 +571,9 @@ PY=$(sed -n 's/^PY=//p' run.sh | head -n 1 | sed "s/^['\"]//;s/['\"]$//")
 
 `setup` writes `notify.json` at `0600` (and the running widget picks up changes
 to `notify.json` automatically without a restart). The widget refuses to send from a
-credential file that anyone else on the machine can read, and the Telegram
-switch in Settings stays greyed out until the file is there. The token goes into
+credential file that anyone else on the machine can read, and until the file is
+there Settings shows a line saying to run `notify setup` in place of the Telegram
+switches. The token goes into
 exactly one URL and is never logged, never rendered and never written anywhere
 else — there is a test that plants a canary token and asserts it, plus a
 companion test proving that check can fail.
@@ -581,6 +582,20 @@ When `telegram_commands_enabled` is explicitly switched on (**off by default**),
 the widget also polls `getUpdates` for commands from your configured `chat_id`
 only (`/status`, `/best`, `/switch <slot>`, `/codex <alias>`), ignoring any
 other sender and never echoing emails, tokens, or transcript text.
+
+The switch is `Telegram commands (/status, /best)` under **Settings ▸
+Notifications**, shown once Telegram is set up (a `notify.json` that only you
+can read). The layouts other than Belkins have that menu. The Belkins Settings
+tab has no switch for it: there, switch on `Tail` under Settings ▸ Engine &
+Updates, which adds the classic menu tail with its Settings, or set
+`"telegram_commands_enabled": true` in `settings.json`.
+
+It is off by default since v1.6.3. From v1.1.0 to v1.6.2 the code had it on by
+default. The panel writes every setting into `settings.json` on its first run
+and at each change, so an install that first ran, or changed a setting, under
+one of those versions has it saved as on, and a saved value is kept: switch it
+off if you do not use the commands. It never ran unless Telegram was set up and
+its notifications were on.
 
 Sends happen on their own short-lived thread: a Telegram request that times out
 cannot delay the widget's tick.

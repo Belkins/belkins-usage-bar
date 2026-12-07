@@ -759,7 +759,7 @@ group/world-readable files are refused). Never stored in ``settings.json``."""
 APP_BRAND: Final[str] = "Belkins Usage Panel"
 """Canonical user-facing product name across CLI, menu-bar UI, and notifications."""
 
-WIDGET_VERSION: Final[str] = "1.6.2"
+WIDGET_VERSION: Final[str] = "1.6.3"
 """Canonical semantic version of this Belkins Usage Panel build."""
 
 APP_REPO: Final[str] = "Belkins/belkins-usage-bar"
@@ -3005,7 +3005,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "codex_autoswitch_enabled": False,
     "expiring_quota_alert_enabled": True,
     "reset_imminent_alert_enabled": True,
-    "telegram_commands_enabled": True,
+    "telegram_commands_enabled": False,
     "global_hotkeys_enabled": False,
     "monthly_subscription_usd": 0,
     # --- Antigravity & Gemini models availability -------------------------

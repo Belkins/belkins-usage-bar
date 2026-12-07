@@ -1018,6 +1018,49 @@ def test_belkins_theme_slim_hero_best_pill_chevron_and_org_shifted_session() -> 
             belkins_game._shop_save_path = orig_path
 
 
+def test_telegram_commands_are_off_until_switched_on() -> None:
+    """The README promises that the bot takes commands only after the user switches them on.
+
+    A new install that sets Telegram up and turns its notifications on, and nothing else, must
+    make no ``getUpdates`` request: ``telegram_commands_enabled`` is off unless it was switched
+    on. A value an install already saved is kept, whichever it is.
+    """
+    settings = normalize_settings(
+        {"notifications_enabled": True, "telegram_notifications_enabled": True}
+    )
+    assert settings["telegram_commands_enabled"] is False, settings["telegram_commands_enabled"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cred_path = root / "notify.json"
+        cred_path.write_text(
+            json.dumps({"token": "123456789:AAH_CANARY_TOKEN_DEFAULT_OFF", "chat_id": "777000"}),
+            encoding="utf-8",
+        )
+        os.chmod(cred_path, 0o600)
+        notifier = notify.Notifier(
+            ledger_path=root / "notify_state.json",
+            settings=lambda: settings,
+            credentials_path=cred_path,
+            mac_sender=SimpleNamespace(send=lambda _e: True),
+            log=lambda _line: None,
+        )
+        assert notifier._telegram() is not None  # Telegram itself is set up and switched on
+        called_urls: list[str] = []
+
+        def _forbid_opener(req: Any, timeout: float = 4.0) -> Any:
+            called_urls.append(req.full_url)
+            raise AssertionError("getUpdates was requested although nobody switched Telegram commands on")
+
+        snap = SimpleNamespace(settings=settings, accounts=(), quota_rows=(), alert=None)
+        assert notifier.poll_telegram_commands(snap, opener=_forbid_opener) == 0
+        assert not called_urls, called_urls
+
+    for saved in (True, False):
+        kept = normalize_settings({"telegram_commands_enabled": saved})
+        assert kept["telegram_commands_enabled"] is saved, (saved, kept["telegram_commands_enabled"])
+
+
 def test_notify_dynamic_reload_standing_alerts_expiring_quota_and_telegram_commands() -> None:
     now = 1_760_000_000.0
     soon_reset = _iso(now + 6 * 3600)
