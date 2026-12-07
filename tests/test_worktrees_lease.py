@@ -621,32 +621,37 @@ def test_every_session_of_the_walk_is_read_not_only_the_last() -> None:
 
 
 class _ShortSecondList:
-    """A table whose first listing answers and whose later ones come back empty, as a reader
-    that failed without raising. Everything else is the table it wraps."""
+    """A table whose first listing answers and whose later ones come back short, as a reader
+    that failed without raising: *later* is what they hold (nothing by default). Everything
+    else is the table it wraps."""
 
-    def __init__(self, inner: StaticTable) -> None:
+    def __init__(self, inner: StaticTable, later: tuple[int, ...] = ()) -> None:
         self._inner = inner
+        self._later = later
         self.listed = 0
 
     def pids(self) -> Any:
         self.listed += 1
-        return self._inner.pids() if self.listed == 1 else ()
+        return self._inner.pids() if self.listed == 1 else self._later
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
 
-def test_a_process_list_that_comes_back_empty_at_the_session_walk_keeps_the_folder() -> None:
-    """Rule 8's listing answered and the session walk's own came back empty: a list without the
+def test_a_process_list_that_comes_back_short_at_the_session_walk_keeps_the_folder() -> None:
+    """Rule 8's listing answered and the session walk's own came back short: empty, or with
+    other processes in it and neither the panel's own nor the session's. A list without the
     panel's own process is a walk that failed, so a session of unknown repository and start,
-    never "no session at all"."""
+    never "no session at all": whatever its length."""
     repo, lane, token, made = _fixture()
-    table = _ShortSecondList(_table((repo.main.parent, made - 60)))
-    eng = repo.engine(table, after=3 * HOUR)  # type: ignore[arg-type]
-    table.listed = 0  # count from the judge: its first listing is rule 8's, its second the walk's
-    verdict = eng.judge(token)
-    assert table.listed == 2, table.listed
-    assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), verdict
+    for later in ((), (8000,), (8000, 8001)):  # 8000 and 8001 are the plain processes of the fixture table
+        table = _ShortSecondList(_table((repo.main.parent, made - 60), other=(repo.trash, repo.trash)), later)
+        assert {8000, 8001} <= set(table._inner.pids()) and os.getpid() not in later  # noqa: SLF001
+        eng = repo.engine(table, after=3 * HOUR)  # type: ignore[arg-type]
+        table.listed = 0  # count from the judge: its first listing is rule 8's, its second the walk's
+        verdict = eng.judge(token)
+        assert table.listed == 2, (later, table.listed)
+        assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), (later, verdict)
 
 
 def test_two_spellings_of_one_name_are_one_folder() -> None:
@@ -662,16 +667,38 @@ def test_two_spellings_of_one_name_are_one_folder() -> None:
     assert composed != decomposed and len(composed) == len(decomposed) - 1
     assert worktrees._fold(f"/p/{composed}/r") == worktrees._fold(f"/p/{decomposed}/r")  # noqa: SLF001
     assert worktrees._fold("/p/Cafe/r") != worktrees._fold(f"/p/{composed}/r")  # noqa: SLF001
+    assert worktrees._fold("/P/Work/R") == worktrees._fold("/p/work/r")  # noqa: SLF001  (case, on the plain-letter path)
+    assert worktrees._fold(f"/p/{composed.upper()}/r") == worktrees._fold(f"/p/{decomposed}/r")  # noqa: SLF001  (case, with an accent)
+    marks = "a" + chr(0x345) + chr(0x301)  # two marks whose order the composed spelling changes
+    recomposed = unicodedata.normalize("NFC", marks)
+    assert recomposed != marks
+    assert worktrees._fold(f"/p/{marks}/r") == worktrees._fold(f"/p/{recomposed}/r")  # noqa: SLF001
     repo = _Repo(composed)
     lane = repo.add()
     token, made = token_for(_admin(lane)), _created(lane)
     other_spelling = str(repo.main.parent / decomposed)
     if not os.path.isdir(other_spelling):  # a volume that tells the two spellings apart: nothing to read
+        print("note: this volume tells the two spellings apart: the registry half was not read")
         return
     elsewhere = _Repo("comet")
     verdict = _with_sessions(repo, _table((elsewhere.main, made - 60)), [(other_spelling, made - 60)],
                              after=3 * HOUR).judge(token)
     assert verdict.refusal == "live_session", verdict
+
+
+def test_a_session_folder_typed_in_another_case_is_the_same_folder() -> None:
+    """APFS is case-insensitive by default and a path keeps the case that was typed: a registry
+    session above the repository whose folder is spelled in the other case holds it all the
+    same. On a volume that tells the two spellings apart there is nothing to read."""
+    repo, lane, token, made = _fixture()
+    typed = str(repo.main.parent)
+    other_case = typed.swapcase()
+    if other_case == typed or not os.path.isdir(other_case):
+        print("note: this volume tells the two cases apart, or the path has no letters: nothing was read")
+        return
+    elsewhere = _Repo("comet")
+    verdict = _with_sessions(repo, _table((elsewhere.main, made - 60)), [(other_case, made - 60)], after=3 * HOUR).judge(token)
+    assert (verdict.offered, verdict.tier, verdict.refusal) == (False, "", "live_session"), verdict
 
 
 def test_the_sentence_at_the_move_names_a_session_above_too() -> None:
@@ -686,8 +713,8 @@ def test_the_sentence_at_the_move_names_a_session_above_too() -> None:
         rc = bswap_cli._cmd_worktrees_why([token], engine_factory=lambda: eng)  # noqa: SLF001
     said = " ".join(out.getvalue().split())
     assert rc == 0, out.getvalue()
-    assert ("It was made in a live session of this repository, or of a folder above it, less than 24 hours ago, "
-            "and that session may still need it.") in said, said
+    assert ("It was made in a live session of this repository, or of a folder that holds the repository or this "
+            "folder, less than 24 hours ago, and that session may still need it.") in said, said
     assert str(repo.top) not in out.getvalue(), "a path reached the why output"
 
 

@@ -94,7 +94,7 @@ def _pypi_response(version: str, *, status: int = 200) -> updater.HttpResponse:
 
 def test_contracts_exports_and_settings_defaults() -> None:
     assert contracts.APP_BRAND == "Belkins Usage Panel"
-    assert contracts.WIDGET_VERSION == "1.6.1"
+    assert contracts.WIDGET_VERSION == "1.6.2"
     assert contracts.APP_REPO == "Belkins/belkins-usage-bar"
     assert contracts.UPDATE_CHECK_PATH.name == "update_check.json"
     assert contracts.UPDATE_CHECK_TTL_SECONDS == 21_600.0

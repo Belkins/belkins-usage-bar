@@ -103,7 +103,7 @@ bswap update          # Pull latest Belkins Usage Panel, upgrade runtime, refres
 Check your installed **Belkins Usage Panel** and runtime versions anytime:
 
 ```bash
-bswap version          # e.g. Belkins Usage Panel v1.6.1 (runtime v1.5.0)
+bswap version          # e.g. Belkins Usage Panel v1.6.2 (runtime v1.5.0)
 bswap --version        # or: bswap -V
 bswap version --json   # structured JSON (never prints update notices on stderr)
 ```
@@ -157,7 +157,7 @@ The bar draws five tabs: `Hub`, `Claude`, `Codex`, `Mac` and `AGY`. `Evo` and `V
   - **`🎨 Skins & Bots`**: `Solar Forge Pad`, `Emerald Grove Pad`, `Void Nebula Pad`, `Cyber Halo Aura`, `Mini-Drone Sidekick`, and `Cyber Arcade UI Skin` (reskins all menu cards into a Gold Arcade Console!).
 - **`Settings` Tab (Compact 2-Sub-Tab Control Center: `Display` | `Engine & Updates`)**:
   - **`Display` sub-tab**: Live Menu-Bar Preview Strip (`LIVE MENU BAR` + active icon + live rendered title text), clamped header confirmation pill, **`HUB VIEW`** 4-segment picker (`Luxury`, `Full Party`, `2×2 Bento`, `CleanMac`) + `Slim Hero` toggle (`belkins_slim_hero`), **`THEME`** 5-segment picker (`Belkins`, `Cards`, `Apple`, `Dense`, `Classic`), **`HEADER ICON`** 6-segment picker (`Game` controller default, `Bolt`, `Crown`, `Flame`, `Bars`, `None`), **`HEADER PRESET`** & **`HEADER STATS`** toggles (including `title_show_antigravity` and `title_show_next_unlock`), all with WCAG 2.1 AA (`≥ 4.5:1`) contrast across Obsidian Dark and Pearl Alabaster Light plus keyboard/VoiceOver segmented cycling.
-  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.6.1` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
+  - **`Engine & Updates` sub-tab**: One-click controls for Claude & opt-in Codex Auto-Switch (`codex_autoswitch_enabled`), 4-segment **`STRATEGY`** picker (`Best`, `Weekly`, `Consume`, `Prio`), 5-segment **`AGY PLAN`** picker (`Auto`, `Free`, `Pro`, `Ultra`, `Ent`), `AGY: ON/OFF` (`antigravity_enabled`), a Mac row of four segments (`Capacity: ON/OFF` for `capacity_enabled`, `Asks: ON/OFF` for `notify_session_asking`, `Think: ON/OFF` for `notify_thinking_dropped`, and the worktree folder, which opens the system's folder picker and shows the chosen folder's name, never its path), Desktop Notifications (`Bell ON ✓` + `1m`..`15m`), 12h Use-It-Or-Lose-It Reminder (`expiring_quota_alert_enabled`), opt-in 2-Way Telegram Commands (`telegram_commands_enabled`), opt-in Global Hotkeys (`⌃⌥U` / `⌃⌥B`, `global_hotkeys_enabled`), `update_check_enabled`, `Codex Live`, `Cost Track`, `Idle Anim`, a compact **Version & Update Row** (`Belkins Usage Panel v1.6.2` + `Check` or `Belkins Usage Panel · vX.Y.Z Ready` + `Update ▸`), and `Cmd Center` / `Export CSV` tools — alongside the bottom dock's **`Open Command Center`** button.
 
 ### `bswap` / `belkins` Interactive TUI & CLI Reference
 
@@ -1447,7 +1447,7 @@ An agent makes a worktree with no lock and often works in it with no process of
 its own inside, so after 120 quiet minutes rule 9 alone would let it go. A
 worktree made less than 24 hours ago is kept, with the words `made in a live
 session` on the quiet line (`bswap worktrees why` says `made in a live session
-of this repository, or of a folder above it`), when a live Claude Code session
+of this repository, or of a folder that holds the repository or this folder`), when a live Claude Code session
 of the same repository (its main checkout or any of its worktrees) started
 before the worktree was made, or its start is not known. A session whose own
 folder holds the repository's git folder, or the worktree itself, counts the
@@ -1569,7 +1569,7 @@ Measured against a 1.4 GB Claude corpus and a 15 GB Codex corpus:
 
 | | |
 |---|---|
-| Idle CPU | **~0%** before Capacity (August 2026) — unchanged files are never opened; with Capacity on, 3.8% of one core on average over 25 minutes while ten sessions ran (6 December 2026) |
+| Idle CPU | **~0%** before Capacity (August 2026) — unchanged files are never opened; with Capacity on, 4.0% of one core on average over 46 minutes of v1.6.0 and 2.3% from its start over three and a half hours of v1.6.1 (6 December 2026; the panel's log named ten sessions at every turn of its answer that day) |
 | Memory | ~55–85 MB before Capacity (August 2026); with Capacity and the control room on, 100 to 126 MB of footprint over three hour-long runs on 5 and 6 December 2026 (one reading every five minutes, 39 readings; one of them was 164 MB, and the next 115 MB) (`SPEC-CAPACITY.md` 20) |
 | Steady tick | ~19 ms |
 | First index | seconds to under a minute, in the background — the menu never blocks |
@@ -1584,9 +1584,10 @@ footprint above it is a doctor issue; when its footprint stays above
 ([Capacity](#capacity-how-full-this-mac-is)).
 In the default Belkins layout only the tab you are looking at is built, at each
 rebuild of the menu; another tab is built when you open it, and its items are
-inserted into the open menu. A test fails when 200 rebuilds of the whole menu
-leave more than 64 KB behind, run on the default tab, on the Mac tab's Memory and
-Sessions pages, and with a tab switched in the open menu at every rebuild. The
+inserted into the open menu. A test runs 200 rebuilds of the whole menu twice and
+fails when both runs leave more than 64 KB behind, on the default tab, on the Mac
+tab's Memory and Sessions pages, and with a tab switched in the open menu at every
+rebuild. The
 design record gives no measured figure for what building one tab saves.
 
 ## Privacy

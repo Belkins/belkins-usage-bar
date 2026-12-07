@@ -2072,23 +2072,30 @@ with no process inside. Going through the owner's list item by item after the re
   folder and a path keeps the spelling that was typed, so `_fold` folds both to one. It is the engine's one folding,
   so every comparison that refuses reads them alike.
 * The code stays `live_session` and the quiet line `made in a live session`. The sentence at the move and in `bswap
-  worktrees why` reads `It was made in a live session of this repository, or of a folder above it, less than 24
-  hours ago, and that session may still need it.`
+  worktrees why` reads `It was made in a live session of this repository, or of a folder that holds the repository
+  or this folder, less than 24 hours ago, and that session may still need it.` v1.6.1 said `or of a folder above
+  it`, which did not say above what; the rule reads the repository and the worktree both (reworded after the second
+  check, section 20).
 
 **What it costs.** While a session whose folder holds a repository runs (a home session holds every repository under
 the home folder), no worktree made after it started is offered in its first 24 hours. On the build Mac that night,
-with 151 worktrees in 84 repositories read to the end by both builds, the release held 51 as made in a live session
-and this rule holds 59. The 8 more are in one repository, under a folder where live sessions run, and each had its
+with 151 worktrees in 16 of 84 repositories read to the end by both builds (the release's read listed one more, a
+folder already gone), the release held 51 as made in a live session and this rule holds 59. The 8 more are in one repository, under a folder where live sessions run, and each had its
 own `Move…` until then (5 in the `local` group, 3 in `yours`). The one folder in the bulk Safe offer stayed offered.
 
 **Not covered, with the reason.** A session in an unrelated folder that makes a worktree in a repository elsewhere:
-nothing on disk ties the two, and the other rules (a process inside, a change in the last two hours, changes,
-commits not merged) are what keep its folder. A session whose folder reaches the repository only through a symbolic
+nothing the panel reads ties the two (the item asked for a marker or a journal of the session; none is read), and
+the other rules (a process inside, a change in the last two hours, changes, commits not merged) are what keep its
+folder. What can then be offered is a clean, merged folder that has been quiet for two hours, and a move puts it in
+the Trash, from where the panel can put it back while the Trash still holds it and git's registration still names
+its place (14.5). A session whose folder reaches the repository only through a symbolic
 link below it: the kernel names the session's folder by its real path and the repository by its own. A registry
 folder that is itself a link the panel cannot resolve is compared as spelled; the process table, the second source,
 names the same session's folder resolved. A process that gives neither a path nor arguments is not counted as an
 unread session: on the build Mac the reader gave a path for 764 of 764 processes, and the walk counts a process as
-unread when reading it raises.
+unread when reading it raises. Two worktrees whose paths differ only in case, on a volume that tells them apart:
+the list of who works where is keyed by the folded path and keeps one of them, so the other's row can show its
+state from git while its verdict still refuses, since rule 8 compares each worktree separately at the verdict.
 
 **Checked.** 11 new tests in `tests/test_worktrees_lease.py` (29 in the module) and 16 planted bugs, one per route,
 each caught by its own test. One independent review (0 MUST, 2 SHOULD, 6 CONSIDER) and a second read by a model of
@@ -2408,12 +2415,13 @@ proven does: the process's own open files.
   measure at most once in 2 s as the others do.
 * `_SEEN_FAILURES` and `_DRAW_ERRORS` hold at most 256 entries each, the oldest dropped.
 * The rebuild's remaining allocations (99 blocks per 200 rebuilds, measured on 5 December) are found with the
-  probe in `.research/probes` and removed where they are the panel's own.
+  probe in `.research/probes` and removed where they are the panel's own. (What the search found: section 20.)
 * Names nothing writes or sends are deleted (`SessionLoad.waiting_minutes`, `_CMD_REFRESH_CAPACITY`).
 * The 15-minute load and the performance and efficiency core counts reach `Machine`, the Machine rows and
   `bswap capacity`.
 * `bswap doctor` compares the panel's footprint with a budget (`capacity_self_budget_mb`, default 150) and says so
-  in one line; a test fails when 200 rebuilds of the whole menu leave more than 64 KB behind.
+  in one line; a test fails when 200 rebuilds of the whole menu leave more than 64 KB behind. (As built it runs two
+  windows of 200 and fails when both are over: 19.9.)
 
 ### 19.6 Privacy and bookkeeping
 
@@ -2527,9 +2535,9 @@ Mac's own name and its logical cores, fastest first, empty when the Mac has one 
 names its kinds Super and Performance, and the first build's two fields would have printed performance and
 efficiency there. They are in the CPU row's tooltip and in `bswap capacity` (`on 18 cores: 6 Super, 12
 Performance`); there is no Cores row. `capacity_self_budget_mb` is 150 by default and is held to 32 to 8192. A
-footprint over the budget and under the cap is one issue of `bswap doctor`. The 64 KB guard runs its 200 rebuilds
-four ways (the default tab, the Mac tab's Memory page, its Sessions page, and a tab switched to in a menu at every
-rebuild).
+footprint over the budget and under the cap is one issue of `bswap doctor`. The 64 KB guard runs two windows of 200
+rebuilds four ways (the default tab, the Mac tab's Memory page, its Sessions page, and a tab switched to in a menu
+at every rebuild) and fails when both windows of a way are over.
 
 **Privacy and bookkeeping (19.6).** A session's name passes `control.safe_name` where the worker keeps the fleet
 rows and where each command of `bswap` gets its rows, so a name that is a path reaches no row, tooltip, sheet, log
@@ -2568,20 +2576,38 @@ added to it, each item against the tree at a0dcf7e: what the item said was missi
 test that would fail without it, or the sentence of this record that closed it. The first close-out had said that
 all 52 were built; the count is this.
 
-* **Done: 42.** Two of them only after this check: 17.6's hold covered less than its item asked (17.11), and the
-  four real-screen checks that had stayed owed were run with the owner at the Mac (below).
-* **Done except one part that was decided against: 4.** A separate flag for a subagent's refusals (17.8: no surface
+* **Done: 42.** Three of them only after this check: the search for the rebuild's remaining allocations, whose record
+  is completed below, the four real-screen checks that had stayed owed, run with the owner at the Mac (below), and the
+  24-hour audit, whose record came in on 7 December.
+* **Done except one part left out with a reason: 5.** A separate flag for a subagent's refusals (17.8: no surface
   would read it). The compressed share per session and tool (19.6). The context size changing a switch threshold
   (17.8: it lengthens the hold and nothing else). A test in CI that guards the panel's tick time or resident size:
-  both depend on the machine, and the guards are the doctor's budget line, the panel's own notice above its cap and
-  the test that 200 rebuilds leave at most 64 KB behind.
+  both depend on the machine, and the guards are the doctor's budget line, the panel's restart of itself above its
+  cap (a problem line when a second trip comes inside six hours) and the test of what 200 rebuilds leave behind
+  (below). The worktree of an agent whose session's folder is elsewhere: 17.6's hold read only sessions inside the
+  repository, and 17.11, built after this check, added the session whose folder holds the repository or the
+  worktree. No marker or journal of a session is read, as the item asked, so a session in an unrelated folder is
+  still not seen (17.11: not covered, with the reason).
 * **Closed by a decision: 5.** The Mac tab's place, the orphaned shell and the queue snippet (17.9); the untick of
   every Codex account, where the README was corrected (18.6); the launch record, built and taken out (18.7).
-* **Open: 1.** The 24-hour audit of the start-another answer: a job joins the panel's log of the answer's turns with
-  the Mac's load recorder over the 24 hours from the wave 7 build's first answer (01:10 UTC on 6 December) and
-  writes its record when that window ends. Its first 1.4 hours gave 171 samples: `yes` at the kernel's normal level
-  in 132, `tight` in 37, and `yes` under a warning level in 2 samples of one 28-second stretch, which is the panel's
-  own reading interval.
+* **Open: none.** The 24-hour audit of the start-another answer came in on 7 December: a job joined the panel's log of
+  the answer's turns with the Mac's load recorder over the 24 hours from the wave 7 build's first answer (01:10 UTC on
+  6 December). Five builds of the panel ran in that window, the wave 7 build and the four installed after it (v1.6.0,
+  the worktree fix, v1.6.1 and the second check's corrections); between the first and the last the code differs in the
+  worktree hold, the version and the account runtime's tested range, not in the rule that gives the answer. It read
+  2,880 samples of the recorder, with no gap of more than two minutes. The answer was `yes` at the kernel's normal
+  level in 1,980 samples and `yes` while the kernel signalled a warning or worse in 5 samples of 4 stretches, the
+  longest 28 seconds from its first reading to its last. Measured from the reading or turn before a stretch to the
+  reading or turn after it, none can have lasted more than about 74 seconds, so none reached two minutes. The first of
+  those stretches is two readings of the recorder, which reads about every 30 seconds, and the other three are one
+  reading each. Each ended with the panel's own turn to `tight` on the kernel's warning, 12 to 42 seconds after the
+  stretch's first reading; the panel's log keeps the turns of its answer, not each reading. The answer turned 97 times
+  in the 24 hours, 5 of them the unknown of a restart of the panel (the five installs), and stood at `yes` for 68.9%,
+  `tight` for 18.3%, `no` for 12.8% of the time. The recorder read the kernel's critical level in none of its samples,
+  so the audit says nothing about it. The job's first read skipped the day the recorder had compressed at midnight: it
+  covered 141 samples and still called itself complete. It was corrected before this was written. A reader who had not
+  seen the job derived the same counts, stretches, turns and shares from the two records, and a second reader derived
+  the 74-second bound and the times of the turns again with a script of its own.
 
 **Seen on the real screen (6 December 2026, 12:05 to 12:18 UTC, the owner at the Mac and hands off).** On the live
 panel's own menu, driven by real clicks. A Stop click on a leftover (a throwaway process started for the check)
@@ -2590,8 +2616,10 @@ brought up `Quit Docker Desktop?` and `Restart Docker Desktop?`. End on a throwa
 been idle for 16 minutes brought up `End throwaway-session-06?` with its resume sentence. Each sheet was cancelled
 by its own Cancel button and the panel logged it as declined (`capacity stop declined`, `app quit declined`, `app
 restart declined`, `session end declined`): nothing was stopped, quit or ended. On 14.10's open point, a `Show 56
-more` row (a view-based row with a native submenu) opened its rows when pointed at. A group row of the Worktrees
-page does not open on hover: it shows its tooltip (`Click to see them`) and a click opens the group's own page.
+more` row (a view-based row with a native submenu) opened its rows when pointed at: in that run the menu was opened
+through accessibility while the pointer rested on the row, and nothing was clicked. A group row of the Worktrees
+page does not open on hover: it shows its tooltip (the group's name, count and size, its line, then `Click to see
+them.`) and a click opens the group's own page.
 
 **The Codex gate under live Codex turns (6 December 2026).** With the owner's yes the gate's entry was added to
 `~/.codex/hooks.json`, a backup beside it, and three real `codex exec` turns were run, each with one shell command.
@@ -2603,11 +2631,37 @@ record. The file was put back byte for byte. So 18.3's entry point has still not
 live turn, and README and the script's own text now say what Codex needs first.
 
 Two records are completed here. 19.5 says the rebuild's remaining allocations are found and removed where they are
-the panel's own: the search found no leak of the panel's own. About 18 KB stay over 200 traced rebuilds (the lane's
-measurement: 17,576 to 17,772 bytes), in clock strings, the menu library's own registry of items and closures of
-the menu that is still alive, which do not pile up (452 alive after 30 rebuilds and after 100 more), and the 64 KB
-test holds that bound. And the README's memory row had kept its figure from the control room's first 25 minutes. It
+the panel's own. The search (wave 7's lane) found none of the panel's own to remove beyond building only the shown
+tab, and could not attribute what stays: about 18 KB over 200 traced rebuilds (17,576 to 17,772 bytes; 12,899 to
+14,273 before the lazy build, the same order). Its largest lines are clock strings made at the panel's own
+`render.py` and `resets.py` (a probe that tagged them found none held by a Python referrer), the menu library's
+own registry of items, and closures of the theme, most likely of the menu that is still alive; closures do not pile
+up (452 alive after 30 rebuilds and after 100 more). Python's count of blocks left
+per rebuild went from 0.18 to 0.09. The test runs two windows of 200 rebuilds four ways and fails when both windows
+of a way leave more than 64 KB behind, which a steady leak of 330 bytes a rebuild does; one window alone may be
+over. On 6 December the first windows read 27,061 to 90,386 bytes and the second 2,316 to 15,593, but for the tab
+inserted late, whose second window held 1.9 MB in one block (CPython's table of interned strings resizing). And the
+README's memory row had kept its figure from the control room's first 25 minutes. It
 now carries three hour-long runs of the December builds, one reading every five minutes: 115 to 126 MB of footprint
 for wave 5, 106 to 121 MB for wave 6 with one reading of 164 MB and 115 MB five minutes later, 100 to 121 MB for
 wave 7. A fourth run, on the release build, read 101 to 111 MB (13 readings, 02:21 to 03:21 UTC on 6 December). The
-panel's CPU with Capacity on was 3.8% of one core on average over 25 minutes while ten sessions ran.
+panel's CPU with Capacity on was 4.0% of one core on average over 46 minutes of the same process (111.83 s of CPU
+in the 2,778 s between its readings at 02:39:24 and 03:25:42 UTC; 3.8% over the first 25 of those minutes, the
+figure v1.6.1 printed), and 2.3% from its start over the first three and a half hours of v1.6.1 (289.29 s in
+12,678 s, to 16:11:56 UTC). The panel's log names ten sessions at every turn of its answer that day; none of those
+turns falls inside the 46 minutes.
+
+**A second check of this record (6 December 2026, after v1.6.1).** Three more readers who had not written it went
+through v1.6.1: the 78 statements its docs added, each against the code and the measurements; the fix's code and
+tests; and the list above, row by row. 70 of the 78 held. Corrected here and in 17.11: the count above (the
+worktree hold had been counted as done, and by this list's own headings it is done except one part), the census
+(151 worktrees in 16 of 84 repositories, not in 84), the audit's 28-second stretch (two readings of the recorder,
+not the panel's interval), the rebuild test's bound (both of two windows, not one), the panel's restart above its
+cap, the tooltip's words, and the CPU figure, which now names its readings and uses all three of that run. In the code the review found no wrong
+verdict (one row's state can be lost where two paths fold alike on a volume that tells them apart: 17.11, not
+covered). It found two tests that a planted bug passed (a short process list was tested only empty; no test spelled a
+folder in another case) and a sentence at the move that did not say above what: the tests are added and the sentence is
+reworded (17.11). A fourth reader then went through these corrections: 49 of 60 statements held as written, none
+was wrong, and the rest are worded more exactly here; it named two more planted bugs that the new tests passed (an
+accented name in another case; a short list of two processes), and both are caught now, 24 in all, each by its own
+test.

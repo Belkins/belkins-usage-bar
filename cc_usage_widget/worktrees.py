@@ -111,7 +111,10 @@ SESSION_SCAN_SECONDS = 5.0
 of one slice, by the engine's monotonic clock; past it the next verdict walks the table again."""
 
 EVIDENCE_LIVE_SESSION = "made in a live session of this repository"
-"""The reason a folder kept by SPEC 17.6 gives, in the words every surface prints."""
+"""SPEC 17.6's own words for the reason, kept as the contract's name for it. No surface prints this
+constant: a row's quiet line comes from the theme (``made in a live session``) and the sentence at
+the move from ``worktrees_trash``, which names a folder that holds the repository or the worktree
+too (SPEC 17.11)."""
 
 WORKTREE_TIERS = ("safe", "yours", "local", "work")
 """Which action may move a folder (SPEC 15.2); ``""`` means kept. Read from one fresh verdict,
@@ -452,9 +455,11 @@ def _real(path: str) -> str:
 
 def _fold(path: str) -> str:
     """For comparing paths: real, and case-folded because APFS is case-insensitive by
-    default. Folding makes more paths look alike, so it is used only where a match refuses
-    (the main checkout, a leased folder, a process or another worktree inside). Where a match
-    grants, as the maker test does for rule 2, paths are compared without folding: on a
+    default. Folding makes more paths look alike, so it is used where a match refuses (the
+    main checkout, a leased folder, a process or another worktree inside), as the key of the
+    lookups those tests read, for the walk up from a folder the desktop app lists, and for the
+    labels ``codex`` and ``app`` of who made a folder, which grant nothing; never where a match
+    grants. There, as the maker test does for rule 2, paths are compared without folding: on a
     case-sensitive volume ``.Claude/Worktrees`` is another folder than Claude Code's.
 
     APFS also takes the composed and the decomposed spelling of a name for one folder (``é`` as
